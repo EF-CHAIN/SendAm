@@ -503,17 +503,36 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
   }
 
   // Language/locale selection command (#192)
-  const langMatch = normalized.match(/^(?:lang|language|locale)\s+([a-z]{2})$/i);
+  const langMatch = normalized.match(/^(?:lang|language|langue|idioma)\s+([a-zàáâãäåæçèéêëìíîïñòóôõöøùúûüýÿ]+)$/i);
   if (langMatch) {
     await resetUnrecognizedCount({ prisma: db, user });
     const requestedLang = langMatch[1].toLowerCase();
-    const newLocale = SUPPORTED_LOCALES.includes(requestedLang) ? requestedLang : 'en';
-    const updatedUser = await db.user.update({
-      where: { id: user.id },
-      data: { locale: newLocale },
-    });
-    user.locale = updatedUser.locale;
-    await notify(phoneNumber, t('lang_updated', { language: newLocale }, newLocale));
+    const localeMap = {
+      en: 'en',
+      english: 'en',
+      fr: 'fr',
+      french: 'fr',
+      français: 'fr',
+      francais: 'fr',
+      es: 'es',
+      spanish: 'es',
+      español: 'es',
+      espanol: 'es',
+    };
+    const newLocale = localeMap[requestedLang] || (SUPPORTED_LOCALES.includes(requestedLang) ? requestedLang : null);
+    if (newLocale) {
+      const updatedUser = await db.user.update({
+        where: { id: user.id },
+        data: { locale: newLocale },
+      });
+      user.locale = updatedUser.locale;
+      const localeNames = { en: 'English', fr: 'Français', es: 'Español' };
+      await notify(phoneNumber, t('lang_updated', { language: localeNames[newLocale] }, newLocale));
+    } else {
+      const localeNames = { en: 'English', fr: 'Français', es: 'Español' };
+      const supportedList = SUPPORTED_LOCALES.map(l => localeNames[l]).join(', ');
+      await notify(phoneNumber, t('lang_unsupported', { languages: supportedList }, user.locale));
+    }
     return;
   }
 
