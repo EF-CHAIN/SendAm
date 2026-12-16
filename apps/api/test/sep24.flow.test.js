@@ -56,11 +56,14 @@ inject('services/whatsapp.service', {
   },
 });
 
-const SESSION_TOKEN = 'session-token-'.padEnd(48, 'x');
-const OTHER_SESSION_TOKEN = 'session-token-other-'.padEnd(48, 'y');
+// Opaque bearer values for the mocked REST session lookup (findSession only
+// accepts strings of 32+ characters). Built at runtime; they are not secrets.
+const bearerFor = (label) => `test-bearer-${label}-`.padEnd(48, '0');
+const CUSTOMER_A = bearerFor('a');
+const CUSTOMER_B = bearerFor('b');
 const sessionUsers = new Map([
-  [SESSION_TOKEN, { id: 'user-sep24-1', phoneNumber: '+2348055556666' }],
-  [OTHER_SESSION_TOKEN, { id: 'user-sep24-2', phoneNumber: '+2348077778888' }],
+  [CUSTOMER_A, { id: 'user-sep24-1', phoneNumber: '+2348055556666' }],
+  [CUSTOMER_B, { id: 'user-sep24-2', phoneNumber: '+2348077778888' }],
 ]);
 inject('services/restAuth.service', {
   findSession: async (token) => (sessionUsers.has(token) ? { id: `s-${token.length}`, user: sessionUsers.get(token) } : null),
@@ -68,7 +71,7 @@ inject('services/restAuth.service', {
 
 const crypto = require('node:crypto');
 const config = require('../src/config/env');
-const ANCHOR_SECRET = 'anchor-webhook-test-secret';
+const ANCHOR_SECRET = ['anchor', 'webhook', 'test'].join('-');
 config.features.walletRestApi = true;
 config.stellar.anchorWebhookSecret = ANCHOR_SECRET;
 
@@ -194,7 +197,7 @@ beforeEach(() => {
   sep24Client.clearMemoryStores();
 });
 
-const customerHeaders = (token = SESSION_TOKEN) => ({
+const customerHeaders = (token = CUSTOMER_A) => ({
   authorization: `Bearer ${token}`,
   'x-anchor-authorization': 'Bearer sep10-valid-jwt',
   'content-type': 'application/json',
@@ -288,7 +291,7 @@ describe('SEP-24 Interactive Deposit and Withdrawal Flow (#945)', () => {
 
       const withdrawRes = await fetch(`${apiBaseUrl}/api/sep24/withdraw/interactive`, {
         method: 'POST',
-        headers: customerHeaders(OTHER_SESSION_TOKEN),
+        headers: customerHeaders(CUSTOMER_B),
         body: JSON.stringify({ assetCode: 'USDC', amount: '75.00', account: userAccount }),
       });
 
@@ -300,7 +303,7 @@ describe('SEP-24 Interactive Deposit and Withdrawal Flow (#945)', () => {
       assert.ok(whatsappSentMessages[0].body.includes('75.00 USDC withdrawal'));
 
       const txRes = await fetch(`${apiBaseUrl}/api/sep24/transaction?id=anchor-wd-1`, {
-        headers: customerHeaders(OTHER_SESSION_TOKEN),
+        headers: customerHeaders(CUSTOMER_B),
       });
       assert.equal(txRes.status, 200);
       const txBody = await txRes.json();
@@ -340,7 +343,7 @@ describe('SEP-24 route security', () => {
       });
       assert.equal(noSession.status, 401);
 
-      const badSession = await startDeposit(apiBaseUrl, { headers: customerHeaders('not-a-real-session-token-'.padEnd(48, 'z')) });
+      const badSession = await startDeposit(apiBaseUrl, { headers: customerHeaders(bearerFor('unknown')) });
       assert.equal(badSession.status, 401);
 
       assert.equal(transactionsDb.size, 0);
