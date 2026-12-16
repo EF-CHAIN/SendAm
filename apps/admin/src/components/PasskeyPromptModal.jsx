@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Fingerprint } from 'lucide-react';
 import {
-  STEP_UP_FALLBACK_RECOVERY,
-  STEP_UP_FALLBACK_TOTP,
+  STEP_UP_FALLBACK_SERVER_UNAVAILABLE,
   STEP_UP_FALLBACK_UNSUPPORTED,
   describeWebAuthnError,
   getActionMeta,
@@ -15,36 +14,16 @@ import { getPasskeyStepUpChallenge } from '@/lib/adminApi';
 // admin action. Rendered by `usePasskeyStepUp()`; see `Users.jsx` /
 // `KycReview.jsx` for the interception points.
 //
-// Two paths are exposed:
-//   * supported devices  -> "Verify with passkey" runs the assertion
-//   * unsupported devices -> an explicit, acknowledged fallback so an operator
-//     on old hardware is never locked out, but the operation is clearly
-//     recorded as having no biometric signature.
-//   * a failed prompt on a supported device (sensor fault, cancelled or
-//     timed-out assertion) -> a secondary "Authenticator code" tab, so a
-//     broken fingerprint reader never locks the screen: the operator enters
-//     a 6-digit TOTP code or a backup recovery key instead.
+// Paths:
+//   * supported device + server challenge -> "Verify with passkey"
+//   * unsupported device                   -> explicit, acknowledged continue
+//   * no server challenge available        -> explicit, acknowledged continue
+//
+// The API does not verify step-up yet, so the modal never claims a check that
+// does not happen: when it cannot get a real server challenge it says the
+// action is protected only by the admin login and role, and asks the operator
+// to confirm.
 
-/** 6 digits = authenticator-app TOTP; anything longer is a recovery key.
- * Dashes and spaces in recovery keys are accepted as typed. */
-function classifyFallbackCode(raw) {
-  const value = raw.trim();
-  if (/^\d{6}$/.test(value)) return { kind: STEP_UP_FALLBACK_TOTP, value };
-  if (value.replace(/[-\s]/g, '').length >= 8) {
-    return { kind: STEP_UP_FALLBACK_RECOVERY, value };
-  }
-  return null;
-}
-
-// The two prompt failures worth a secondary factor: the assertion was
-// cancelled / timed out (NotAllowedError) or aborted (AbortError). An
-// unsupported device has its own acknowledged path below.
-const CODE_FALLBACK_ERROR_CODES = ['cancelled', 'aborted'];
-
-const tabOnClass =
-  'flex-1 rounded-md px-3 py-1.5 text-xs font-semibold transition bg-white text-slate-900 shadow-sm';
-const tabOffClass =
-  'flex-1 rounded-md px-3 py-1.5 text-xs font-semibold transition text-slate-500 hover:text-slate-700';
 export default function PasskeyPromptModal({
   open = false,
   action,
@@ -56,11 +35,8 @@ export default function PasskeyPromptModal({
   onFallbackAcknowledgedChange,
   onVerify,
   onFallback,
-  onCodeFallback,
   onCancel,
 }) {
-  const [activeTab, setActiveTab] = useState('passkey');
-  const [fallbackCode, setFallbackCode] = useState('');
   const meta = useMemo(() => getActionMeta(action), [action]);
   const primaryRef = useRef(null);
   const supported = support?.supported !== false;
@@ -68,21 +44,8 @@ export default function PasskeyPromptModal({
   // Until capability detection resolves we optimistically show the passkey
   // prompt rather than flashing the "unsupported device" fallback.
   const capabilityResolved = Boolean(support?.checked);
-  const showFallback = !supported;
-  const codeFallbackAvailable =
-    supported && status === 'error' && CODE_FALLBACK_ERROR_CODES.includes(errorCode);
-  const classifiedCode = classifyFallbackCode(fallbackCode);
-
-  // A fresh prompt (or a new action) starts back on the passkey tab. This is
-  // the render-time "adjust state when props change" pattern, not an effect,
-  // so closing the modal resets before anything stale can paint.
-  const [prevResetKey, setPrevResetKey] = useState(`${open}:${meta.id ?? ''}`);
-  const resetKey = `${open}:${meta.id ?? ''}`;
-  if (prevResetKey !== resetKey) {
-    setPrevResetKey(resetKey);
-    setActiveTab('passkey');
-    setFallbackCode('');
-  }
+  const serverUnavailable = status === 'error' && errorCode === STEP_UP_FALLBACK_SERVER_UNAVAILABLE;
+  const showFallback = !supported || serverUnavailable;
 
   useEffect(() => {
     if (!open) return;
@@ -133,10 +96,13 @@ export default function PasskeyPromptModal({
 
         {showFallback ? (
           <div className="mt-4 space-y-3">
-            <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-              This browser or device does not expose WebAuthn, so a biometric passkey cannot be
-              requested here. You can continue, but the operation will be recorded without a
-              passkey signature for the compliance audit trail.
+            <p
+              data-testid="step-up-unverified-notice"
+              className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+            >
+              {serverUnavailable
+                ? 'Extra verification is not available yet. If you continue, this action is protected only by your admin login and role.'
+                : 'This browser or device cannot use passkeys. If you continue, this action is protected only by your admin login and role.'}
             </p>
             <div className="flex items-start gap-2">
               <input
@@ -147,15 +113,15 @@ export default function PasskeyPromptModal({
                 className="mt-0.5 rounded border-slate-300 text-primary focus:ring-primary"
               />
               <label htmlFor="passkey-fallback-ack" className="text-xs text-slate-700">
-                I understand this action will proceed without biometric verification.
+                I understand this action will go ahead without extra verification.
               </label>
             </div>
           </div>
         ) : (
           <div className="mt-4 space-y-3">
             <p className="text-xs text-slate-600">
-              Use Touch ID, Face ID, Windows Hello, or a hardware security key to confirm. The
-              signed assertion is attached to the request and verified by the API.
+              Use Touch ID, Face ID, Windows Hello, or a hardware security key to sign a one-time
+              challenge from the server.
             </p>
             {capabilityResolved && support?.platformAuthenticator === false && (
               <p className="text-xs text-slate-500">
@@ -171,79 +137,9 @@ export default function PasskeyPromptModal({
           </div>
         )}
 
-        {error && activeTab === 'passkey' && (
+        {error && !serverUnavailable && (
           <div role="alert" className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
             {error}
-          </div>
-        )}
-
-        {codeFallbackAvailable && (
-          <div className="mt-4">
-            <div role="tablist" aria-label="Verification method" className="flex gap-1 rounded-lg bg-slate-100 p-1">
-              <button
-                type="button"
-                role="tab"
-                id="passkey-tab-passkey"
-                aria-selected={activeTab === 'passkey'}
-                aria-controls="passkey-tabpanel"
-                onClick={() => setActiveTab('passkey')}
-                className={activeTab === 'passkey' ? tabOnClass : tabOffClass}
-              >
-                Try passkey again
-              </button>
-              <button
-                type="button"
-                role="tab"
-                id="passkey-tab-code"
-                aria-selected={activeTab === 'code'}
-                aria-controls="passkey-tabpanel"
-                onClick={() => setActiveTab('code')}
-                className={activeTab === 'code' ? tabOnClass : tabOffClass}
-              >
-                Authenticator code
-              </button>
-            </div>
-
-            {activeTab === 'code' && (
-              <form
-                id="passkey-tabpanel"
-                role="tabpanel"
-                aria-labelledby="passkey-tab-code"
-                className="mt-3 space-y-2"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  if (classifiedCode) {
-                    onCodeFallback?.(classifiedCode.kind, classifiedCode.value);
-                  }
-                }}
-              >
-                <label htmlFor="passkey-fallback-code" className="block text-xs text-slate-700">
-                  Enter the 6-digit code from your authenticator app, or one of your backup
-                  recovery keys.
-                </label>
-                <input
-                  id="passkey-fallback-code"
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  value={fallbackCode}
-                  onChange={(event) => setFallbackCode(event.target.value)}
-                  placeholder="123456 or XXXX-XXXX-XXXX"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary/40"
-                />
-                <button
-                  type="submit"
-                  disabled={!classifiedCode}
-                  className="w-full px-4 py-2 text-xs font-semibold text-white bg-primary hover:bg-emerald-600 rounded-lg transition disabled:opacity-50"
-                >
-                  Verify code
-                </button>
-                <p className="text-[11px] text-slate-400">
-                  The operation is recorded with the code-based verification, not a passkey
-                  signature.
-                </p>
-              </form>
-            )}
           </div>
         )}
 
@@ -264,7 +160,7 @@ export default function PasskeyPromptModal({
               disabled={!fallbackAcknowledged || verifying}
               className="px-4 py-2 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-lg transition disabled:opacity-50"
             >
-              Continue without passkey
+              Continue without extra verification
             </button>
           ) : (
             <button
@@ -351,39 +247,25 @@ export function usePasskeyStepUp({ fetchChallenge = getPasskeyStepUpChallenge } 
     }
   }, [request, fetchChallenge]);
 
-  // The secondary factor after a failed prompt: the operator typed a TOTP
-  // code or a recovery key. The API receives it as a fallback with its own
-  // reason (`totp_code` / `recovery_code`) plus the code to verify; no
-  // biometric signature is claimed.
-  const continueWithCode = useCallback(
-    async (kind, code) => {
-      if (!request) return;
-      const { onVerified } = request;
-      setRequest(null);
-      setStatus('idle');
-      setError('');
-      setErrorCode('');
-      if (onVerified) {
-        await onVerified({ passkeyAssertion: null, passkeyFallback: kind, fallbackCode: code });
-      }
-    },
-    [request]
-  );
-
   const continueWithoutPasskey = useCallback(async () => {
     if (!request) return;
     const { onVerified } = request;
+    const reason =
+      errorCode === STEP_UP_FALLBACK_SERVER_UNAVAILABLE
+        ? STEP_UP_FALLBACK_SERVER_UNAVAILABLE
+        : STEP_UP_FALLBACK_UNSUPPORTED;
     setRequest(null);
     setStatus('idle');
     setError('');
+    setErrorCode('');
     setFallbackAcknowledged(false);
     if (onVerified) {
       await onVerified({
         passkeyAssertion: null,
-        passkeyFallback: STEP_UP_FALLBACK_UNSUPPORTED,
+        passkeyFallback: reason,
       });
     }
-  }, [request]);
+  }, [request, errorCode]);
 
   const handleFallbackAcknowledgedChange = useCallback((checked) => {
     setFallbackAcknowledged(Boolean(checked));
@@ -404,7 +286,6 @@ export function usePasskeyStepUp({ fetchChallenge = getPasskeyStepUpChallenge } 
       onFallbackAcknowledgedChange: handleFallbackAcknowledgedChange,
       onVerify: verifyPasskey,
       onFallback: continueWithoutPasskey,
-      onCodeFallback: continueWithCode,
       onCancel: cancelStepUp,
     },
   };
