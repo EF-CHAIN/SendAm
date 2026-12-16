@@ -56,6 +56,24 @@ inject('services/whatsapp.service', {
   },
 });
 
+const SESSION_TOKEN = 'session-token-'.padEnd(48, 'x');
+const OTHER_SESSION_TOKEN = 'session-token-other-'.padEnd(48, 'y');
+const sessionUsers = new Map([
+  [SESSION_TOKEN, { id: 'user-sep24-1', phoneNumber: '+2348055556666' }],
+  [OTHER_SESSION_TOKEN, { id: 'user-sep24-2', phoneNumber: '+2348077778888' }],
+]);
+inject('services/restAuth.service', {
+  findSession: async (token) => (sessionUsers.has(token) ? { id: `s-${token.length}`, user: sessionUsers.get(token) } : null),
+});
+
+const crypto = require('node:crypto');
+const config = require('../src/config/env');
+const ANCHOR_SECRET = 'anchor-webhook-test-secret';
+config.features.walletRestApi = true;
+config.stellar.anchorWebhookSecret = ANCHOR_SECRET;
+
+const sign = (body, secret = ANCHOR_SECRET) => crypto.createHmac('sha256', secret).update(body).digest('hex');
+
 const sep24Client = require('../src/services/sep24.client');
 const sep24Routes = require('../src/routes/sep24.routes');
 
@@ -154,9 +172,16 @@ const withTestServers = async (run) => {
   await new Promise((resolve) => apiServer.listen(0, resolve));
   const apiBaseUrl = `http://127.0.0.1:${apiServer.address().port}`;
 
+  const previousSep24Url = config.stellar.sep24Url;
+  const previousBase = process.env.PUBLIC_BASE_URL;
+  config.stellar.sep24Url = anchorUrl;
+  process.env.PUBLIC_BASE_URL = apiBaseUrl;
   try {
     await run({ anchorUrl, apiBaseUrl });
   } finally {
+    config.stellar.sep24Url = previousSep24Url;
+    if (previousBase === undefined) delete process.env.PUBLIC_BASE_URL;
+    else process.env.PUBLIC_BASE_URL = previousBase;
     await new Promise((resolve) => apiServer.close(resolve));
     await new Promise((resolve) => anchorServer.close(resolve));
   }
@@ -169,25 +194,32 @@ beforeEach(() => {
   sep24Client.clearMemoryStores();
 });
 
+const customerHeaders = (token = SESSION_TOKEN) => ({
+  authorization: `Bearer ${token}`,
+  'x-anchor-authorization': 'Bearer sep10-valid-jwt',
+  'content-type': 'application/json',
+});
+
+const postCallback = (apiBaseUrl, payload, { signature, headers = {} } = {}) => {
+  const body = JSON.stringify(payload);
+  return fetch(`${apiBaseUrl}/api/sep24/callback`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...(signature === null ? {} : { 'x-sep24-signature': signature || sign(body) }),
+      ...headers,
+    },
+    body,
+  });
+};
+
 describe('SEP-24 Interactive Deposit and Withdrawal Flow (#945)', () => {
-  test('end-to-end interactive deposit: initiates session, sends short URL via WhatsApp, redirects user to anchor webview, and processes anchor callback confirmation', async () => {
-    await withTestServers(async ({ anchorUrl, apiBaseUrl }) => {
-      // 1. Initiate interactive deposit via POST /api/sep24/deposit/interactive
+  test('end-to-end interactive deposit: initiates session, sends short URL via WhatsApp, redirects user to anchor webview, and processes a signed anchor callback', async () => {
+    await withTestServers(async ({ apiBaseUrl }) => {
       const initRes = await fetch(`${apiBaseUrl}/api/sep24/deposit/interactive`, {
         method: 'POST',
-        headers: {
-          authorization: 'Bearer sep10-valid-jwt',
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          transferServerUrl: anchorUrl,
-          publicBaseUrl: apiBaseUrl,
-          assetCode: 'USDC',
-          amount: '150.00',
-          account: userAccount,
-          userId: 'user-sep24-1',
-          phoneNumber: '+2348055556666',
-        }),
+        headers: customerHeaders(),
+        body: JSON.stringify({ assetCode: 'USDC', amount: '150.00', account: userAccount }),
       });
 
       assert.equal(initRes.status, 200);
@@ -198,41 +230,34 @@ describe('SEP-24 Interactive Deposit and Withdrawal Flow (#945)', () => {
       assert.ok(initBody.shortUrl.startsWith(`${apiBaseUrl}/api/sep24/r/`));
       assert.ok(initBody.shortCode);
 
-      // Verify WhatsApp message with short URL was sent to the user
       assert.equal(whatsappSentMessages.length, 1);
       assert.equal(whatsappSentMessages[0].to, '+2348055556666');
       assert.ok(whatsappSentMessages[0].body.includes(initBody.shortUrl));
       assert.ok(whatsappSentMessages[0].body.includes('150.00 USDC deposit'));
 
-      // Verify pending Transaction was created in database
       const localTx = transactionsDb.get(initBody.data.transactionId);
       assert.ok(localTx);
+      assert.equal(localTx.userId, 'user-sep24-1');
       assert.equal(localTx.providerTransactionId, 'anchor-dep-1');
       assert.equal(localTx.status, 'pending');
       assert.equal(localTx.rail, 'sep24');
 
-      // 2. User taps short URL in WhatsApp -> GET /api/sep24/r/:code redirects (302) to anchor interactive webview
       const redirectRes = await fetch(initBody.shortUrl, { redirect: 'manual' });
       assert.equal(redirectRes.status, 302);
       assert.equal(redirectRes.headers.get('location'), initBody.url);
 
-      // 3. Anchor completes flow and posts transaction confirmation to POST /api/sep24/callback
-      const callbackRes = await fetch(`${apiBaseUrl}/api/sep24/callback`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          transaction: {
-            id: 'anchor-dep-1',
-            kind: 'deposit',
-            status: 'completed',
-            amount_in: '150.00',
-            amount_out: '149.25',
-            amount_fee: '0.75',
-            asset_code: 'USDC',
-            stellar_transaction_id: 'stellar-tx-hash-999',
-            external_transaction_id: 'paystack-ref-100',
-          },
-        }),
+      const callbackRes = await postCallback(apiBaseUrl, {
+        transaction: {
+          id: 'anchor-dep-1',
+          kind: 'deposit',
+          status: 'completed',
+          amount_in: '150.00',
+          amount_out: '149.25',
+          amount_fee: '0.75',
+          asset_code: 'USDC',
+          stellar_transaction_id: 'stellar-tx-hash-999',
+          external_transaction_id: 'paystack-ref-100',
+        },
       });
 
       assert.equal(callbackRes.status, 200);
@@ -242,14 +267,12 @@ describe('SEP-24 Interactive Deposit and Withdrawal Flow (#945)', () => {
       assert.equal(callbackBody.data.stellarTransactionId, 'stellar-tx-hash-999');
       assert.equal(callbackBody.data.notified, true);
 
-      // Verify local Transaction was updated to 'completed' with txHash
       const updatedTx = transactionsDb.get(localTx.id);
       assert.equal(updatedTx.status, 'completed');
       assert.equal(updatedTx.txHash, 'stellar-tx-hash-999');
       assert.equal(updatedTx.metadata.sep24.anchorStatus, 'completed');
       assert.equal(updatedTx.metadata.sep24.amountOut, '149.25');
 
-      // Verify completion confirmation was sent to user on WhatsApp
       assert.equal(whatsappSentMessages.length, 2);
       assert.ok(whatsappSentMessages[1].body.includes('completed'));
       assert.ok(whatsappSentMessages[1].body.includes('anchor-dep-1'));
@@ -257,42 +280,28 @@ describe('SEP-24 Interactive Deposit and Withdrawal Flow (#945)', () => {
   });
 
   test('end-to-end interactive withdrawal: initiates session, sends short link, and queries anchor info and transaction status', async () => {
-    await withTestServers(async ({ anchorUrl, apiBaseUrl }) => {
-      // Query GET /api/sep24/info
-      const infoRes = await fetch(`${apiBaseUrl}/api/sep24/info?transferServerUrl=${encodeURIComponent(anchorUrl)}`);
+    await withTestServers(async ({ apiBaseUrl }) => {
+      const infoRes = await fetch(`${apiBaseUrl}/api/sep24/info`);
       assert.equal(infoRes.status, 200);
       const infoBody = await infoRes.json();
       assert.equal(infoBody.data.withdraw.USDC.enabled, true);
 
-      // Initiate interactive withdrawal
       const withdrawRes = await fetch(`${apiBaseUrl}/api/sep24/withdraw/interactive`, {
         method: 'POST',
-        headers: {
-          authorization: 'Bearer sep10-valid-jwt',
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          transferServerUrl: anchorUrl,
-          publicBaseUrl: apiBaseUrl,
-          assetCode: 'USDC',
-          amount: '75.00',
-          account: userAccount,
-          userId: 'user-sep24-2',
-          phoneNumber: '+2348077778888',
-        }),
+        headers: customerHeaders(OTHER_SESSION_TOKEN),
+        body: JSON.stringify({ assetCode: 'USDC', amount: '75.00', account: userAccount }),
       });
 
       assert.equal(withdrawRes.status, 200);
       const withdrawBody = await withdrawRes.json();
       assert.equal(withdrawBody.id, 'anchor-wd-1');
       assert.equal(whatsappSentMessages.length, 1);
+      assert.equal(whatsappSentMessages[0].to, '+2348077778888');
       assert.ok(whatsappSentMessages[0].body.includes('75.00 USDC withdrawal'));
 
-      // Query transaction status via GET /api/sep24/transaction
-      const txRes = await fetch(
-        `${apiBaseUrl}/api/sep24/transaction?transferServerUrl=${encodeURIComponent(anchorUrl)}&id=anchor-wd-1`,
-        { headers: { authorization: 'Bearer sep10-valid-jwt' } },
-      );
+      const txRes = await fetch(`${apiBaseUrl}/api/sep24/transaction?id=anchor-wd-1`, {
+        headers: customerHeaders(OTHER_SESSION_TOKEN),
+      });
       assert.equal(txRes.status, 200);
       const txBody = await txRes.json();
       assert.equal(txBody.transaction.id, 'anchor-wd-1');
@@ -301,29 +310,139 @@ describe('SEP-24 Interactive Deposit and Withdrawal Flow (#945)', () => {
   });
 
   test('handles expired or unknown short URLs, missing parameters, and malformed anchor callbacks safely', async () => {
-    await withTestServers(async ({ anchorUrl, apiBaseUrl }) => {
-      // Unknown short link returns 404
+    await withTestServers(async ({ apiBaseUrl }) => {
       const unknownRes = await fetch(`${apiBaseUrl}/api/sep24/r/nonexistent-code`);
       assert.equal(unknownRes.status, 404);
 
-      // Missing assetCode returns 400
       const missingAssetRes = await fetch(`${apiBaseUrl}/api/sep24/deposit/interactive`, {
         method: 'POST',
-        headers: {
-          authorization: 'Bearer sep10-valid-jwt',
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({ transferServerUrl: anchorUrl }),
+        headers: customerHeaders(),
+        body: JSON.stringify({}),
       });
       assert.equal(missingAssetRes.status, 400);
 
-      // Malformed callback without transaction id/status returns 400
-      const badCallbackRes = await fetch(`${apiBaseUrl}/api/sep24/callback`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ transaction: { id: 'only-id-no-status' } }),
-      });
+      const badCallbackRes = await postCallback(apiBaseUrl, { transaction: { id: 'only-id-no-status' } });
       assert.equal(badCallbackRes.status, 400);
     });
+  });
+});
+
+describe('SEP-24 route security', () => {
+  const startDeposit = (apiBaseUrl, { headers = customerHeaders(), body } = {}) => fetch(
+    `${apiBaseUrl}/api/sep24/deposit/interactive`,
+    { method: 'POST', headers, body: JSON.stringify(body || { assetCode: 'USDC', amount: '10', account: userAccount }) },
+  );
+
+  test('starting an interactive flow requires a SendAm customer session', async () => {
+    await withTestServers(async ({ apiBaseUrl }) => {
+      const noSession = await startDeposit(apiBaseUrl, {
+        headers: { 'x-anchor-authorization': 'Bearer sep10-valid-jwt', 'content-type': 'application/json' },
+      });
+      assert.equal(noSession.status, 401);
+
+      const badSession = await startDeposit(apiBaseUrl, { headers: customerHeaders('not-a-real-session-token-'.padEnd(48, 'z')) });
+      assert.equal(badSession.status, 401);
+
+      assert.equal(transactionsDb.size, 0);
+      assert.equal(whatsappSentMessages.length, 0);
+    });
+  });
+
+  test('the transaction status lookup requires a SendAm customer session', async () => {
+    await withTestServers(async ({ apiBaseUrl }) => {
+      const res = await fetch(`${apiBaseUrl}/api/sep24/transaction?id=anchor-wd-1`, {
+        headers: { 'x-anchor-authorization': 'Bearer sep10-valid-jwt' },
+      });
+      assert.equal(res.status, 401);
+    });
+  });
+
+  test('identity, anchor URL, callback URL and link domain in the request body are ignored', async () => {
+    let rogueHits = 0;
+    const rogue = http.createServer((req, res) => { rogueHits += 1; res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); });
+    await new Promise((resolve) => rogue.listen(0, resolve));
+    const rogueUrl = `http://127.0.0.1:${rogue.address().port}`;
+    try {
+      await withTestServers(async ({ apiBaseUrl }) => {
+        const res = await startDeposit(apiBaseUrl, {
+          body: {
+            assetCode: 'USDC',
+            amount: '10',
+            account: userAccount,
+            userId: 'victim-user',
+            phoneNumber: '+2340000000000',
+            transferServerUrl: rogueUrl,
+            serverUrl: rogueUrl,
+            callbackUrl: `${rogueUrl}/steal`,
+            publicBaseUrl: 'https://phish.example',
+            walletUrl: 'https://phish.example',
+            extraFields: { injected: 'yes' },
+          },
+        });
+        assert.equal(res.status, 200);
+        const body = await res.json();
+
+        const tx = transactionsDb.get(body.data.transactionId);
+        assert.equal(tx.userId, 'user-sep24-1');
+        assert.equal(whatsappSentMessages.length, 1);
+        assert.equal(whatsappSentMessages[0].to, '+2348055556666');
+        assert.ok(body.shortUrl.startsWith(`${apiBaseUrl}/api/sep24/r/`));
+        assert.ok(!whatsappSentMessages[0].body.includes('phish.example'));
+
+        const infoRes = await fetch(`${apiBaseUrl}/api/sep24/info?transferServerUrl=${encodeURIComponent(rogueUrl)}`);
+        assert.equal(infoRes.status, 200);
+      });
+      assert.equal(rogueHits, 0, 'the server must never call a URL supplied by the caller');
+    } finally {
+      await new Promise((resolve) => rogue.close(resolve));
+    }
+  });
+
+  test('the short-link JSON view does not expose the customer phone number or user id', async () => {
+    await withTestServers(async ({ apiBaseUrl }) => {
+      const res = await startDeposit(apiBaseUrl);
+      const { shortCode } = await res.json();
+      const jsonRes = await fetch(`${apiBaseUrl}/api/sep24/r/${shortCode}?format=json`);
+      assert.equal(jsonRes.status, 200);
+      const text = await jsonRes.text();
+      assert.ok(!text.includes('+2348055556666'));
+      assert.ok(!text.includes('user-sep24-1'));
+    });
+  });
+
+  test('anchor callbacks without a valid signature cannot change a transaction', async () => {
+    await withTestServers(async ({ apiBaseUrl }) => {
+      const res = await startDeposit(apiBaseUrl);
+      const { data } = await res.json();
+      const payload = { transaction: { id: 'anchor-dep-1', status: 'completed', amount_in: '10' } };
+
+      const unsigned = await postCallback(apiBaseUrl, payload, { signature: null });
+      assert.equal(unsigned.status, 401);
+
+      const wrongSecret = await postCallback(apiBaseUrl, payload, { signature: sign(JSON.stringify(payload), 'wrong-secret') });
+      assert.equal(wrongSecret.status, 401);
+
+      const tampered = await postCallback(apiBaseUrl, payload, {
+        signature: sign(JSON.stringify({ transaction: { id: 'anchor-dep-1', status: 'pending_anchor' } })),
+      });
+      assert.equal(tampered.status, 401);
+
+      assert.equal(transactionsDb.get(data.transactionId).status, 'pending');
+      assert.equal(whatsappSentMessages.length, 1, 'no completion message may be sent');
+    });
+  });
+
+  test('anchor callbacks are refused when no webhook secret is configured', async () => {
+    const previous = config.stellar.anchorWebhookSecret;
+    config.stellar.anchorWebhookSecret = null;
+    try {
+      await withTestServers(async ({ apiBaseUrl }) => {
+        const payload = { transaction: { id: 'anchor-dep-1', status: 'completed' } };
+        const res = await postCallback(apiBaseUrl, payload, { signature: sign(JSON.stringify(payload)) });
+        assert.equal(res.status, 503);
+      });
+    } finally {
+      config.stellar.anchorWebhookSecret = previous;
+    }
   });
 });
