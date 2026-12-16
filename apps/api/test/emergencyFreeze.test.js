@@ -96,6 +96,7 @@ const createDbMock = () => {
   return {
     wallet: {
       findUnique: async ({ where }) => wallets.find((w) => w.id === where.id) || null,
+      findFirst: async ({ where }) => wallets.find((w) => w.userId === where.userId) || null,
       update: async ({ where, data }) => {
         const w = wallets.find((item) => item.id === where.id);
         if (w) Object.assign(w, data);
@@ -299,44 +300,145 @@ test('emergencyFreezeWallet handles unfunded on-chain account gracefully', async
   assert.equal(result.cancelledTransactionsCount, 2);
 });
 
-test('emergencyFreezeHandler Express controller returns 200 with result', async () => {
+const createRes = () => {
+  const res = {
+    statusCode: null,
+    body: null,
+    status(code) { res.statusCode = code; return res; },
+    json(data) { res.body = data; return res; },
+  };
+  return res;
+};
+
+const withRecoverySigner = async (publicKey, run) => {
+  const previous = process.env.PLATFORM_RECOVERY_SIGNER_PUBLIC_KEY;
+  if (publicKey) process.env.PLATFORM_RECOVERY_SIGNER_PUBLIC_KEY = publicKey;
+  else delete process.env.PLATFORM_RECOVERY_SIGNER_PUBLIC_KEY;
+  try {
+    return await run();
+  } finally {
+    if (previous === undefined) delete process.env.PLATFORM_RECOVERY_SIGNER_PUBLIC_KEY;
+    else process.env.PLATFORM_RECOVERY_SIGNER_PUBLIC_KEY = previous;
+  }
+};
+
+test('emergencyFreezeHandler lets a customer freeze their own wallet with the platform recovery signer', async () => {
   const db = createDbMock();
   const mockServer = createMockServer();
-  const recoveryPublicKey = platformRecoveryKeypair.publicKey();
+  const platformKey = platformRecoveryKeypair.publicKey();
 
-  const req = {
-    params: { id: 'wallet_freeze_test_1' },
-    body: {
-      recoverySignerPublicKey: recoveryPublicKey,
-      reason: 'Stolen smartphone reported by customer',
-    },
-    admin: { id: 'admin_123' },
-    db,
-    server: mockServer,
-  };
+  await withRecoverySigner(platformKey, async () => {
+    const req = {
+      params: { id: 'wallet_freeze_test_1' },
+      body: { reason: 'Stolen smartphone reported by customer' },
+      restUser: { id: 'user_compromised_1' },
+      db,
+      server: mockServer,
+    };
+    const res = createRes();
+    await emergencyFreezeHandler(req, res, (err) => { if (err) throw err; });
 
-  let responseData = null;
-  let responseStatusCode = null;
-
-  const res = {
-    status: (code) => {
-      responseStatusCode = code;
-      return res;
-    },
-    json: (data) => {
-      responseData = data;
-      return res;
-    },
-  };
-
-  await emergencyFreezeHandler(req, res, (err) => {
-    if (err) throw err;
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.success, true);
+    assert.equal(res.body.data.walletId, 'wallet_freeze_test_1');
+    assert.equal(res.body.data.recoverySignerPublicKey, platformKey);
   });
+});
 
-  assert.equal(responseStatusCode, 200);
-  assert.equal(responseData.success, true);
-  assert.equal(responseData.data.walletId, 'wallet_freeze_test_1');
-  assert.equal(responseData.data.recoverySignerPublicKey, recoveryPublicKey);
+test('emergencyFreezeHandler freezes the caller own wallet when no wallet id is given', async () => {
+  const db = createDbMock();
+  const mockServer = createMockServer();
+
+  await withRecoverySigner(platformRecoveryKeypair.publicKey(), async () => {
+    const req = { params: {}, body: {}, restUser: { id: 'user_compromised_1' }, db, server: mockServer };
+    const res = createRes();
+    await emergencyFreezeHandler(req, res, (err) => { if (err) throw err; });
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.data.walletId, 'wallet_freeze_test_1');
+  });
+});
+
+test('emergencyFreezeHandler rejects a request with no customer session', async () => {
+  const db = createDbMock();
+  const mockServer = createMockServer();
+  const req = { params: { id: 'wallet_freeze_test_1' }, body: {}, db, server: mockServer };
+  const res = createRes();
+  await emergencyFreezeHandler(req, res, (err) => { if (err) throw err; });
+
+  assert.equal(res.statusCode, 401);
+  assert.equal(mockServer.getSubmittedTransaction(), null);
+});
+
+test('emergencyFreezeHandler refuses to freeze another customer wallet and answers like a missing wallet', async () => {
+  const db = createDbMock();
+  const mockServer = createMockServer();
+
+  await withRecoverySigner(platformRecoveryKeypair.publicKey(), async () => {
+    const attackerKey = StellarSdk.Keypair.random().publicKey();
+    const req = {
+      params: { id: 'wallet_freeze_test_1' },
+      body: { recoverySignerPublicKey: attackerKey },
+      restUser: { id: 'user_attacker_9' },
+      db,
+      server: mockServer,
+    };
+    const res = createRes();
+    await emergencyFreezeHandler(req, res, (err) => { if (err) throw err; });
+
+    assert.equal(res.statusCode, 404);
+    assert.equal(mockServer.getSubmittedTransaction(), null, 'no signer change may reach the network');
+    const wallet = await db.wallet.findUnique({ where: { id: 'wallet_freeze_test_1' } });
+    assert.equal(wallet.userId, 'user_compromised_1');
+  });
+});
+
+test('emergencyFreezeHandler ignores a recovery signer supplied by the customer', async () => {
+  const db = createDbMock();
+  const mockServer = createMockServer();
+  const platformKey = platformRecoveryKeypair.publicKey();
+  const attackerKey = StellarSdk.Keypair.random().publicKey();
+
+  await withRecoverySigner(platformKey, async () => {
+    const req = {
+      params: { id: 'wallet_freeze_test_1' },
+      body: { recoverySignerPublicKey: attackerKey },
+      restUser: { id: 'user_compromised_1' },
+      db,
+      server: mockServer,
+    };
+    const res = createRes();
+    await emergencyFreezeHandler(req, res, (err) => { if (err) throw err; });
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.data.recoverySignerPublicKey, platformKey);
+
+    const submitted = mockServer.getSubmittedTransaction();
+    const signerKeys = submitted.operations
+      .filter((op) => op.type === 'setOptions' && op.signer)
+      .map((op) => op.signer.ed25519PublicKey);
+    assert.deepEqual(signerKeys, [platformKey]);
+    assert.ok(!signerKeys.includes(attackerKey));
+  });
+});
+
+test('resolveRecoverySignerPublicKey refuses to invent a recovery key in production', async () => {
+  const config = require('../src/config/env');
+  const previous = config.isProduction;
+  config.isProduction = true;
+  try {
+    await withRecoverySigner(null, async () => {
+      const prevStellar = process.env.STELLAR_RECOVERY_SIGNER;
+      delete process.env.STELLAR_RECOVERY_SIGNER;
+      try {
+        assert.throws(() => resolveRecoverySignerPublicKey(null), { statusCode: 503 });
+      } finally {
+        if (prevStellar !== undefined) process.env.STELLAR_RECOVERY_SIGNER = prevStellar;
+      }
+    });
+  } finally {
+    config.isProduction = previous;
+  }
 });
 
 test('compromised account with masterWeight 0 cannot satisfy threshold of 1', () => {
