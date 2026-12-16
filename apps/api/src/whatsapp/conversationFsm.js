@@ -5,11 +5,15 @@
  *
  * Implements a state machine for multi-step conversational flows:
  *   - States: IDLE, AWAITING_AMOUNT, AWAITING_CONFIRMATION, AWAITING_PIN
- *   - Persists state and session context in Redis with a 10-minute TTL
+ *   - Persists state and session context in Redis with a configurable
+ *     inactivity TTL (FSM_INACTIVITY_TTL_MINUTES, default 15 minutes)
  *   - Preserves state across server restarts
  *   - Handles inactivity timeouts cleanly with informative resume prompts
+ *   - Accepts global escape commands (cancel, menu, balance, help) from every state
+ *   - Drops partial draft payloads (amount, quote, confirmation flags) on timeout
+ *     or escape so a stale draft can never be resumed or parsed as the next input
  *
- * Issue: #975
+ * Issues: #975, #1122
  */
 
 const { canonicalizePhoneNumber } = require('../utils/validators');
@@ -26,8 +30,45 @@ const STATES = Object.freeze({
   AWAITING_PIN: 'AWAITING_PIN',
 });
 
-const SESSION_TTL_SECONDS = 10 * 60; // 10 minutes
+const DEFAULT_INACTIVITY_TTL_MINUTES = 15;
+
+/**
+ * Coerces the configured inactivity TTL into a positive number of minutes.
+ * A missing, non-numeric or non-positive value falls back to the 15-minute default
+ * instead of producing a session that expires immediately or never.
+ */
+const resolveInactivityTtlMinutes = (value) => {
+  const minutes = Number(value);
+  if (!Number.isFinite(minutes) || minutes <= 0) return DEFAULT_INACTIVITY_TTL_MINUTES;
+  return minutes;
+};
+
+const FSM_INACTIVITY_TTL_MINUTES = resolveInactivityTtlMinutes(
+  config.whatsapp && config.whatsapp.fsmInactivityTtlMinutes !== undefined
+    ? config.whatsapp.fsmInactivityTtlMinutes
+    : process.env.FSM_INACTIVITY_TTL_MINUTES
+);
+
+const SESSION_TTL_SECONDS = Math.round(FSM_INACTIVITY_TTL_MINUTES * 60);
 const EXPIRED_ARCHIVE_TTL_SECONDS = 30 * 60; // 30 minutes archive for resume prompt
+
+// Global escape commands. They end whatever multi-step flow is in progress from any
+// state so the message is answered as a command instead of being read as flow input
+// (e.g. "balance" arriving in AWAITING_AMOUNT must not become a recipient name).
+const ESCAPE_COMMANDS = Object.freeze(['menu', 'balance', 'help']);
+const CANCEL_KEYWORDS = Object.freeze(['cancel', 'no', 'stop', 'annuler']);
+
+// Context keys that only exist while a draft send is in progress. They are removed
+// when the draft is abandoned (timeout or escape) so nothing stale can be resumed.
+const DRAFT_CONTEXT_KEYS = Object.freeze([
+  'amount',
+  'asset',
+  'quoteId',
+  'quoteFee',
+  'quoteExpiresAt',
+  'confirmedAt',
+  'pin',
+]);
 
 const KEY_PREFIX = 'whatsapp:fsm:session:';
 const EXPIRED_KEY_PREFIX = 'whatsapp:fsm:expired:';
@@ -40,6 +81,41 @@ const memoryExpiredStore = new Map();
 
 const getSessionKey = (phoneNumber) => `${KEY_PREFIX}${canonicalizePhoneNumber(phoneNumber)}`;
 const getExpiredKey = (phoneNumber) => `${EXPIRED_KEY_PREFIX}${canonicalizePhoneNumber(phoneNumber)}`;
+
+const isEscapeCommand = (text) => ESCAPE_COMMANDS.includes(String(text || '').trim().toLowerCase());
+const isCancelKeyword = (text) => CANCEL_KEYWORDS.includes(String(text || '').trim().toLowerCase());
+
+/**
+ * Removes every draft-only field from a session context.
+ * What survives is presentation context (who the send was for), never a value the
+ * next message could be validated against: no amount, quote, or confirmation flag.
+ */
+const clearDraftPayload = (context = {}) => {
+  const cleaned = { ...context };
+  for (const key of DRAFT_CONTEXT_KEYS) delete cleaned[key];
+  return cleaned;
+};
+
+/**
+ * Builds the archived record for a session that expired from inactivity.
+ * The archived copy keeps only a display summary for the resume prompt; the draft
+ * itself is dropped, so a resumed session always starts from a fresh amount.
+ */
+const buildExpiredArchive = (session, nowMs = Date.now()) => {
+  const context = session && session.context ? session.context : {};
+  return {
+    ...session,
+    state: STATES.IDLE,
+    previousState: (session && session.state) || STATES.IDLE,
+    context: clearDraftPayload(context),
+    draftSummary: {
+      amount: context.amount || null,
+      asset: context.asset || null,
+    },
+    draftCleared: true,
+    draftClearedAt: new Date(nowMs).toISOString(),
+  };
+};
 
 const getActiveRedis = (injectedRedis) => {
   if (injectedRedis) return injectedRedis;
@@ -138,9 +214,10 @@ const getSession = async (phoneNumber, { redis: injectedRedis, now = Date.now() 
     const mem = memorySessionStore.get(key);
     if (mem.expiresAtMs < now) {
       memorySessionStore.delete(key);
-      // Archive expired session
+      // Archive the expired session without its draft payload
+      const archived = buildExpiredArchive(mem.data, now);
       memoryExpiredStore.set(getExpiredKey(canonicalPhone), {
-        data: mem.data,
+        data: archived,
         expiresAtMs: now + EXPIRED_ARCHIVE_TTL_SECONDS * 1000,
       });
       return {
@@ -148,7 +225,7 @@ const getSession = async (phoneNumber, { redis: injectedRedis, now = Date.now() 
         state: STATES.IDLE,
         context: {},
         expired: true,
-        previousSession: mem.data,
+        previousSession: archived,
       };
     }
     return mem.data;
@@ -181,14 +258,15 @@ const getSession = async (phoneNumber, { redis: injectedRedis, now = Date.now() 
     const expireTime = new Date(session.expiresAt).getTime();
 
     if (expireTime < now) {
-      // Session has expired
-      await clearSession(canonicalPhone, { redis, archiveExpired: true, expiredSession: session });
+      // Session has expired: drop the draft and keep only a display summary
+      const archived = buildExpiredArchive(session, now);
+      await clearSession(canonicalPhone, { redis, archiveExpired: true, expiredSession: archived });
       return {
         phoneNumber: canonicalPhone,
         state: STATES.IDLE,
         context: {},
         expired: true,
-        previousSession: session,
+        previousSession: archived,
       };
     }
 
@@ -349,8 +427,10 @@ const transition = async (
  */
 const getResumePrompt = (expiredSession, locale = 'en') => {
   const ctx = expiredSession?.context || {};
+  const summary = expiredSession?.draftSummary || {};
   const recipient = ctx.recipient || ctx.alias || 'the recipient';
-  const amount = ctx.amount ? `${ctx.amount} ${ctx.asset || 'XLM'}` : 'your transaction';
+  const amountValue = summary.amount || ctx.amount;
+  const amount = amountValue ? `${amountValue} ${summary.asset || ctx.asset || 'XLM'}` : 'your transaction';
 
   if (locale === 'fr') {
     return `Votre session précédente pour envoyer ${amount} à ${recipient} a expiré en raison d'inactivité. Répondez OUI pour reprendre où vous vous êtes arrêté, ou NON pour annuler.`;
@@ -363,24 +443,29 @@ const getResumePrompt = (expiredSession, locale = 'en') => {
 };
 
 /**
- * Resumes an expired session, restoring its context and resetting the 10-minute TTL.
+ * Resumes an expired session.
+ * The abandoned draft is deliberately not restored: the session restarts at the
+ * amount step with the recipient kept, so an expired quote or a stale confirmation
+ * can never be replayed. Resets the inactivity TTL.
  */
 const resumeSession = async (phoneNumber, { redis } = {}) => {
   const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
   const expired = await getExpiredSession(canonicalPhone, { redis });
   if (!expired) return null;
 
-  const restoredState = expired.state && expired.state !== STATES.IDLE
-    ? expired.state
-    : (expired.previousState || STATES.AWAITING_CONFIRMATION);
+  const context = clearDraftPayload(expired.context || {});
+  const recipient = context.recipient || context.alias;
+  const restoredState = recipient ? STATES.AWAITING_AMOUNT : STATES.IDLE;
 
   await clearExpiredArchive(canonicalPhone, { redis });
+
+  if (restoredState === STATES.IDLE) return null;
 
   return await saveSession(
     canonicalPhone,
     {
       state: restoredState,
-      context: expired.context || {},
+      context,
       previousState: STATES.IDLE,
     },
     { redis }
@@ -420,22 +505,24 @@ const handleFsmMessage = async (
       const resumed = await resumeSession(phoneNumber, { redis });
       if (resumed) {
         const ctx = resumed.context || {};
+        // The draft was cleared on timeout, so a resumed send always restarts at the
+        // amount step instead of resurrecting an expired quote or confirmation.
         if (resumed.state === STATES.AWAITING_AMOUNT) {
-          await notify(phoneNumber, `Resumed. How much would you like to send to ${ctx.recipient || 'the recipient'}?`);
+          await notify(phoneNumber, `Resumed. How much would you like to send to ${ctx.recipient || ctx.alias || 'the recipient'}?`);
           return { handled: true, state: resumed.state, session: resumed };
         }
-        if (resumed.state === STATES.AWAITING_CONFIRMATION) {
-          const amt = ctx.amount ? `${ctx.amount} ${ctx.asset || 'XLM'}` : '';
-          await notify(phoneNumber, `Resumed. Confirm send ${amt} to ${ctx.recipient || ctx.alias}? Reply YES to proceed or NO to cancel.`);
-          return { handled: true, state: resumed.state, session: resumed };
-        }
-        if (resumed.state === STATES.AWAITING_PIN) {
-          await notify(phoneNumber, `Resumed. Please enter your 4-digit PIN to authorize the payment of ${ctx.amount} ${ctx.asset || 'XLM'} to ${ctx.recipient || ctx.alias}.`);
-          return { handled: true, state: resumed.state, session: resumed };
-        }
+        await notify(phoneNumber, 'Resumed. What would you like to do?');
+        return { handled: true, state: resumed.state, session: resumed };
       }
-    } else if (['no', 'non', 'cancel', 'annuler', 'n'].includes(lower)) {
       await clearExpiredArchive(phoneNumber, { redis });
+      await notify(phoneNumber, 'That session is no longer available. How can I help you today?');
+      return { handled: true, state: STATES.IDLE, session: null };
+    } else if (['no', 'non', 'cancel', 'menu', 'balance', 'help', 'annuler', 'n'].includes(lower)) {
+      await clearExpiredArchive(phoneNumber, { redis });
+      if (isEscapeCommand(lower)) {
+        // Answer the command itself instead of swallowing it as a resume answer.
+        return { handled: false, state: STATES.IDLE, escaped: true, keyword: lower, session: null };
+      }
       await notify(phoneNumber, 'Cancelled. How can I help you today?');
       return { handled: true, state: STATES.IDLE, session: null };
     } else {
@@ -445,14 +532,25 @@ const handleFsmMessage = async (
     }
   }
 
-  // 2. Cancellation at any state
-  if (session.state !== STATES.IDLE && ['cancel', 'no', 'stop', 'annuler'].includes(lower)) {
-    await clearSession(phoneNumber, { redis });
-    if (typeof onCancel === 'function') {
-      await onCancel(session);
+  // 2. Global escape commands and cancellation, accepted from every state (#1122)
+  if (session.state !== STATES.IDLE) {
+    if (isEscapeCommand(lower)) {
+      // Clear the draft first so the command is answered from a clean slate and no
+      // partial payload survives the escape.
+      await clearSession(phoneNumber, { redis });
+      await clearExpiredArchive(phoneNumber, { redis });
+      return { handled: false, state: STATES.IDLE, escaped: true, keyword: lower, session: null };
     }
-    await notify(phoneNumber, 'Transaction cancelled. How else can I help you?');
-    return { handled: true, state: STATES.IDLE, session: null };
+
+    if (isCancelKeyword(lower)) {
+      await clearSession(phoneNumber, { redis });
+      await clearExpiredArchive(phoneNumber, { redis });
+      if (typeof onCancel === 'function') {
+        await onCancel(session);
+      }
+      await notify(phoneNumber, 'Transaction cancelled. How else can I help you?');
+      return { handled: true, state: STATES.IDLE, session: null };
+    }
   }
 
   // 3. State-specific processing
@@ -538,6 +636,11 @@ const handleFsmMessage = async (
 module.exports = {
   STATES,
   SESSION_TTL_SECONDS,
+  FSM_INACTIVITY_TTL_MINUTES,
+  ESCAPE_COMMANDS,
+  CANCEL_KEYWORDS,
+  isEscapeCommand,
+  clearDraftPayload,
   saveSession,
   getSession,
   clearSession,
