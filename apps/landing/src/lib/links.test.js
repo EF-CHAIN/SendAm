@@ -25,7 +25,7 @@ describe('configured link constants', () => {
   });
 
   it('exposes the project GitHub and Stellar links', () => {
-    expect(GITHUB_URL).toBe('https://github.com/Gozirimdev/SendAm');
+    expect(GITHUB_URL).toBe('https://github.com/EF-CHAIN/SendAm');
     expect(STELLAR_URL).toBe('https://stellar.org');
   });
 });
