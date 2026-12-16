@@ -6,7 +6,8 @@
 // one-time challenge, calls `navigator.credentials.get()` so the operator's
 // platform authenticator (Touch ID / Face ID / Windows Hello) or a roaming
 // security key (YubiKey) signs it, and returns a JSON-serializable assertion
-// that is attached to the mutation request for server-side verification.
+// that is attached to the mutation request. The API does not verify it yet:
+// see STEP_UP_FALLBACK_SERVER_UNAVAILABLE below.
 //
 // The module is deliberately framework-free: every browser interaction lives
 // here so it can be unit tested in isolation, while the React orchestration is
@@ -17,17 +18,17 @@
 // surface a retryable error.
 export const STEP_UP_TIMEOUT_MS = 60_000;
 
-// Attached to a mutation when the operator's device cannot do WebAuthn at all.
-// The API records this so the audit trail shows the operation was performed
-// without a biometric signature rather than silently treating it as verified.
+// Reasons attached to a mutation that went ahead without a passkey signature.
+// They describe what happened; they are not a second factor, and the API does
+// not verify any step-up today. High-risk admin actions are protected by the
+// admin session and role checks only until server-side step-up exists.
+//
+// The operator's device cannot do WebAuthn at all.
 export const STEP_UP_FALLBACK_UNSUPPORTED = 'unsupported_device';
-// Secondary-factor fallbacks for when the device *does* expose WebAuthn but
-// the prompt itself failed (sensor fault, cancelled/timed-out assertion):
-// a TOTP code from the operator's authenticator app, or one of the backup
-// recovery keys issued at enrolment. The API treats either as a step-up with
-// no biometric signature, recorded with its own fallback reason.
-export const STEP_UP_FALLBACK_TOTP = 'totp_code';
-export const STEP_UP_FALLBACK_RECOVERY = 'recovery_code';
+// The API did not issue a step-up challenge (no endpoint yet, or it failed).
+// A challenge the browser invents proves nothing to the server, so none is
+// generated: the operator is told plainly and must confirm to continue.
+export const STEP_UP_FALLBACK_SERVER_UNAVAILABLE = 'server_step_up_unavailable';
 
 const GENERIC_ACTION = {
   id: 'high-risk-action',
@@ -154,16 +155,6 @@ export function base64UrlToBuffer(value) {
 // endpoint is not reachable. The server still verifies the signature against
 // clientDataJSON; freshness/replay protection is the server's job once it
 // issues challenges itself.
-export function createClientChallenge(size = 32) {
-  const bytes = new Uint8Array(size);
-  const cryptoObj = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
-  if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
-    cryptoObj.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < size; i += 1) bytes[i] = Math.floor(Math.random() * 256);
-  }
-  return bytes;
-}
 
 export function serializeAssertion(credential) {
   const response = credential.response || {};
@@ -226,8 +217,9 @@ function toPasskeyError(error) {
   return wrapped;
 }
 
-// Server-issued challenge when available, otherwise a locally generated one so
-// a missing step-up endpoint never permanently blocks a high-risk operation.
+// Only a challenge issued by the API can prove anything to the API. When none
+// is available this throws `server_step_up_unavailable` instead of inventing
+// one in the browser.
 export async function resolveStepUpChallenge(action, { fetchChallenge } = {}) {
   if (typeof fetchChallenge === 'function') {
     try {
@@ -243,15 +235,13 @@ export async function resolveStepUpChallenge(action, { fetchChallenge } = {}) {
         };
       }
     } catch {
-      // Fall through to the local challenge below.
+      // Treated the same as "no challenge issued" below.
     }
   }
-  return {
-    challenge: bufferToBase64Url(createClientChallenge()),
-    rpId: undefined,
-    allowCredentials: [],
-    source: 'client',
-  };
+  throw new WebAuthnStepUpError(
+    'Extra verification is not available yet. This action is protected only by your admin login and role.',
+    STEP_UP_FALLBACK_SERVER_UNAVAILABLE
+  );
 }
 
 // `navigator.credentials.get()` with a `publicKey` assertion request — the

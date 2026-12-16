@@ -16,7 +16,6 @@
  * 6. Emits immutable audit logs and workflow events for forensics and compliance.
  */
 
-const express = require('express');
 const { server: defaultServer, StellarSdk } = require('../config/stellar');
 const prisma = require('../common/prisma');
 const { writeAuditLog } = require('../common/audit.service');
@@ -59,6 +58,15 @@ const resolveRecoverySignerPublicKey = (providedKey) => {
       );
     }
     return trimmed;
+  }
+
+  // Never invent a recovery signer in production: a random key nobody holds
+  // would leave the frozen wallet permanently unrecoverable.
+  if (config.isProduction) {
+    throw Object.assign(
+      new Error('Emergency freeze is unavailable: no platform recovery signer is configured'),
+      { statusCode: 503 },
+    );
   }
 
   // Fallback in test/dev environments: generate dedicated recovery keypair
@@ -193,6 +201,7 @@ const cancelPendingTransactions = async ({ userId, walletId, reason, db = prisma
  */
 const emergencyFreezeWallet = async ({
   walletId,
+  ownerUserId = null,
   recoverySignerPublicKey: userProvidedKey,
   reason = 'Reported phone theft or unauthorized account access',
   adminId = 'system',
@@ -200,12 +209,17 @@ const emergencyFreezeWallet = async ({
   db = prisma,
   server = defaultServer,
 }) => {
-  if (!walletId) {
+  if (!walletId && !ownerUserId) {
     throw Object.assign(new Error('Wallet ID is required for emergency freeze'), { statusCode: 400 });
   }
 
-  const wallet = await db.wallet.findUnique({ where: { id: walletId } });
-  if (!wallet) {
+  // When the request comes from a customer (ownerUserId set), the wallet must
+  // be theirs. Another user's wallet answers exactly like a missing one so the
+  // route cannot be used to probe which wallet IDs exist.
+  const wallet = walletId
+    ? await db.wallet.findUnique({ where: { id: walletId } })
+    : await db.wallet.findFirst({ where: { userId: ownerUserId, chain: 'stellar' } });
+  if (!wallet || (ownerUserId && wallet.userId !== ownerUserId)) {
     throw Object.assign(new Error('Wallet not found'), { statusCode: 404 });
   }
 
@@ -337,21 +351,35 @@ const emergencyFreezeWallet = async ({
 /**
  * Express Controller Handler for Emergency Freeze.
  */
+const MAX_REASON_LENGTH = 500;
+
+/**
+ * Customer-facing Express handler (mounted under the authenticated REST wallet
+ * API). A customer can only freeze their own wallet, and the recovery signer
+ * is always the platform's configured key: a key supplied in the request is
+ * ignored, otherwise any caller could make themselves the wallet's only signer.
+ * Operators freeze arbitrary wallets through the admin route instead.
+ */
 const emergencyFreezeHandler = async (req, res, next) => {
   try {
-    const walletId = req.params?.id || req.params?.walletId || req.body?.walletId;
-    const { recoverySignerPublicKey, reason } = req.body || {};
-    const adminId = req.admin?.id || req.restUser?.id || req.user?.id || 'system';
-    const actorType = req.admin?.id ? 'administrator' : 'system';
+    const user = req.restUser;
+    if (!user?.id) {
+      return sendError(res, 'Unauthorized', 401);
+    }
+
+    const walletId = req.params?.id || req.body?.walletId || null;
+    const rawReason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    const reason = rawReason ? rawReason.slice(0, MAX_REASON_LENGTH) : undefined;
     const db = req.db || req.app?.get('db') || prisma;
     const server = req.server || req.app?.get('stellarServer') || defaultServer;
 
     const result = await emergencyFreezeWallet({
       walletId,
-      recoverySignerPublicKey,
+      ownerUserId: user.id,
+      recoverySignerPublicKey: null,
       reason,
-      adminId,
-      actorType,
+      adminId: user.id,
+      actorType: 'user',
       db,
       server,
     });
@@ -365,21 +393,10 @@ const emergencyFreezeHandler = async (req, res, next) => {
   }
 };
 
-/**
- * Express Router exposing the emergency freeze routes.
- */
-const router = express.Router();
-router.post('/', emergencyFreezeHandler);
-router.post('/emergency-freeze', emergencyFreezeHandler);
-router.post('/freeze', emergencyFreezeHandler);
-router.post('/:id/freeze', emergencyFreezeHandler);
-router.post('/:id/emergency-freeze', emergencyFreezeHandler);
-
 module.exports = {
   emergencyFreezeWallet,
   setEmergencySigners,
   resolveRecoverySignerPublicKey,
   cancelPendingTransactions,
   emergencyFreezeHandler,
-  router,
 };

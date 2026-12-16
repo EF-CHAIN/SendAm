@@ -132,15 +132,35 @@ describe('challenge resolution and full step-up', () => {
     });
   });
 
-  it('falls back to a locally generated challenge when the API is unavailable', async () => {
-    const result = await resolveStepUpChallenge('kyc.approve', {
-      fetchChallenge: async () => {
-        throw new Error('404');
-      },
+  it('never invents a challenge in the browser when the API issues none', async () => {
+    await expect(
+      resolveStepUpChallenge('kyc.approve', {
+        fetchChallenge: async () => {
+          throw new Error('404');
+        },
+      })
+    ).rejects.toMatchObject({ code: 'server_step_up_unavailable' });
+
+    await expect(
+      resolveStepUpChallenge('kyc.approve', { fetchChallenge: async () => ({}) })
+    ).rejects.toMatchObject({ code: 'server_step_up_unavailable' });
+
+    await expect(resolveStepUpChallenge('kyc.approve')).rejects.toMatchObject({
+      code: 'server_step_up_unavailable',
     });
-    expect(result.source).toBe('client');
-    expect(typeof result.challenge).toBe('string');
-    expect(result.challenge.length).toBeGreaterThan(10);
+  });
+
+  it('does not call the authenticator when no server challenge is available', async () => {
+    const { get } = installWebAuthnMock();
+    await expect(
+      performStepUp({
+        action: 'user.deactivate',
+        fetchChallenge: async () => {
+          throw new Error('404');
+        },
+      })
+    ).rejects.toMatchObject({ code: 'server_step_up_unavailable' });
+    expect(get).not.toHaveBeenCalled();
   });
 
   it('runs the assertion end to end through performStepUp', async () => {
