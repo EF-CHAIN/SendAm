@@ -190,7 +190,7 @@ export default function Transactions() {
       {showFilters && (
         <FilterBar
           fields={[
-            { key: 'status', label: 'Status', type: 'select', options: ['pending', 'processing', 'success', 'failed'] },
+            { key: 'status', label: 'Status', type: 'select', options: ['pending', 'processing', 'success', 'failed', 'expired', 'cancelled', 'resolved', 'escalated', 'reversed'] },
             { key: 'asset', label: 'Asset', placeholder: 'e.g. USDC' },
             { key: 'rail', label: 'Rail', placeholder: 'e.g. stellar' },
             { key: 'phone', label: 'User Phone', placeholder: 'Search phone…' },
