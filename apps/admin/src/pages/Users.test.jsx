@@ -114,7 +114,7 @@ describe('Users high-risk action step-up', () => {
 
     const dialog = await screen.findByRole('dialog', { name: /biometric step-up required/i });
     const continueButton = await within(dialog).findByRole('button', {
-      name: /continue without passkey/i,
+      name: /continue without extra verification/i,
     });
     expect(
       within(dialog).queryByRole('button', { name: /verify with passkey/i })

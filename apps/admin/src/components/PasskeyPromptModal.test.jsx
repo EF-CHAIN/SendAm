@@ -1,4 +1,4 @@
-import { cleanup, render, screen, within, renderHook, act } from '@testing-library/react';
+import { render, screen, within, renderHook, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import PasskeyPromptModal, { usePasskeyStepUp } from './PasskeyPromptModal';
@@ -85,12 +85,12 @@ describe('PasskeyPromptModal', () => {
     });
 
     const dialog = screen.getByRole('dialog', { name: /biometric step-up required/i });
-    expect(within(dialog).getByText(/does not expose webauthn/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/cannot use passkeys/i)).toBeInTheDocument();
     expect(
       within(dialog).queryByRole('button', { name: /verify with passkey/i })
     ).not.toBeInTheDocument();
 
-    const continueButton = within(dialog).getByRole('button', { name: /continue without passkey/i });
+    const continueButton = within(dialog).getByRole('button', { name: /continue without extra verification/i });
     expect(continueButton).toBeDisabled();
 
     const checkbox = within(dialog).getByRole('checkbox');
@@ -107,7 +107,7 @@ describe('PasskeyPromptModal', () => {
         onFallbackAcknowledgedChange={onFallbackAcknowledgedChange}
       />
     );
-    await userEvent.click(screen.getByRole('button', { name: /continue without passkey/i }));
+    await userEvent.click(screen.getByRole('button', { name: /continue without extra verification/i }));
     expect(onFallback).toHaveBeenCalledTimes(1);
   });
 });
@@ -203,71 +203,49 @@ describe('usePasskeyStepUp', () => {
   });
 });
 
-describe('passkey failure fallback tabs (#756)', () => {
-  const errorProps = {
+describe('honest step-up when the server cannot verify', () => {
+  const unavailableProps = {
     status: 'error',
-    error: 'Passkey verification was cancelled or timed out.',
-    errorCode: 'cancelled',
+    error: 'Extra verification is not available yet.',
+    errorCode: 'server_step_up_unavailable',
   };
 
-  it('offers the Authenticator code tab only for NotAllowedError/AbortError failures', () => {
-    renderModal(errorProps);
-    expect(screen.getByRole('tablist', { name: /verification method/i })).toBeInTheDocument();
-
-    cleanup();
-    renderModal({ status: 'error', error: 'No passkey is registered.', errorCode: 'no_credential' });
+  it('never offers authenticator-code or recovery-key inputs', () => {
+    renderModal({ status: 'error', error: 'Passkey verification was cancelled.', errorCode: 'cancelled' });
     expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
-
-    cleanup();
-    renderModal(); // idle: no tabs either
-    expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/6-digit code|recovery key/i)).not.toBeInTheDocument();
   });
 
-  it('keeps the operator unlocked: retry and cancel both stay available', () => {
-    const onCancel = vi.fn();
-    const onVerify = vi.fn();
-    renderModal({ ...errorProps, onCancel, onVerify });
-
+  it('keeps the operator unlocked after a failed prompt: retry and cancel stay available', () => {
+    renderModal({ status: 'error', error: 'Passkey verification was cancelled.', errorCode: 'cancelled' });
     expect(screen.getByRole('button', { name: /verify with passkey/i })).toBeEnabled();
     expect(screen.getByRole('button', { name: /cancel/i })).toBeEnabled();
   });
 
-  it('accepts a 6-digit TOTP code through the secondary tab', async () => {
-    const onCodeFallback = vi.fn();
-    renderModal({ ...errorProps, onCodeFallback });
+  it('says plainly that only login and role protect the action, and needs an explicit confirmation', async () => {
+    const onFallback = vi.fn();
+    const onFallbackAcknowledgedChange = vi.fn();
+    renderModal({ ...unavailableProps, onFallback, onFallbackAcknowledgedChange });
 
-    await userEvent.click(screen.getByRole('tab', { name: /authenticator code/i }));
-    const input = screen.getByLabelText(/6-digit code.*recovery key/i);
-    const submit = screen.getByRole('button', { name: /verify code/i });
+    expect(screen.getByTestId('step-up-unverified-notice')).toHaveTextContent(
+      /protected only by your admin login and role/i
+    );
+    expect(screen.queryByText(/verified by the api/i)).not.toBeInTheDocument();
+    const continueButton = screen.getByRole('button', { name: /continue without extra verification/i });
+    expect(continueButton).toBeDisabled();
 
-    expect(submit).toBeDisabled();
-    await userEvent.type(input, '12');
-    expect(submit).toBeDisabled();
-    await userEvent.clear(input);
-    await userEvent.type(input, '123456');
-    expect(submit).toBeEnabled();
-    await userEvent.click(submit);
-
-    expect(onCodeFallback).toHaveBeenCalledWith('totp_code', '123456');
+    await userEvent.click(screen.getByRole('checkbox'));
+    expect(onFallbackAcknowledgedChange).toHaveBeenCalledWith(true);
   });
 
-  it('classifies a longer code as a backup recovery key', async () => {
-    const onCodeFallback = vi.fn();
-    renderModal({ ...errorProps, onCodeFallback });
-
-    await userEvent.click(screen.getByRole('tab', { name: /authenticator code/i }));
-    await userEvent.type(screen.getByLabelText(/recovery key/i), 'ABCD-EFGH-IJKL');
-    await userEvent.click(screen.getByRole('button', { name: /verify code/i }));
-
-    expect(onCodeFallback).toHaveBeenCalledWith('recovery_code', 'ABCD-EFGH-IJKL');
-  });
-
-  it('wires the hook end to end: a failed prompt exposes the code path and the payload', async () => {
-    installWebAuthnMock({
-      getError: Object.assign(new Error('sensor failed'), { name: 'NotAllowedError' }),
-    });
+  it('wires the hook end to end: a missing server challenge leads to an explicit, labelled continue', async () => {
+    const { get } = installWebAuthnMock();
     const onVerified = vi.fn();
-    const { result } = await renderStepUp({ fetchChallenge: async () => ({ challenge: 'srv' }) });
+    const { result } = await renderStepUp({
+      fetchChallenge: async () => {
+        throw new Error('404');
+      },
+    });
 
     act(() => {
       result.current.startStepUp('user.deactivate', onVerified);
@@ -276,18 +254,17 @@ describe('passkey failure fallback tabs (#756)', () => {
       await result.current.stepUpModalProps.onVerify();
     });
 
-    // The failed assertion reports its code, and the prompt stays open.
-    expect(result.current.stepUpModalProps.errorCode).toBe('cancelled');
+    expect(get).not.toHaveBeenCalled();
+    expect(result.current.stepUpModalProps.errorCode).toBe('server_step_up_unavailable');
     expect(result.current.isStepUpOpen).toBe(true);
     expect(onVerified).not.toHaveBeenCalled();
 
     await act(async () => {
-      await result.current.stepUpModalProps.onCodeFallback('totp_code', '654321');
+      await result.current.stepUpModalProps.onFallback();
     });
     expect(onVerified).toHaveBeenCalledWith({
       passkeyAssertion: null,
-      passkeyFallback: 'totp_code',
-      fallbackCode: '654321',
+      passkeyFallback: 'server_step_up_unavailable',
     });
     expect(result.current.isStepUpOpen).toBe(false);
   });
