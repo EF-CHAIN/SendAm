@@ -4,26 +4,61 @@ const express = require('express');
 const sep24Client = require('../services/sep24.client');
 const { writeAuditLog } = require('../common/audit.service');
 const { sendSuccess, sendError } = require('../utils/response');
+const requireRestApiEnabled = require('../middlewares/requireRestApiEnabled');
+const requireRestSession = require('../middlewares/requireRestSession');
+const { verifyAnchorSignature } = require('../middlewares/verifyAnchorSignature');
 
 const router = express.Router();
 
-const extractBearerJwt = (req) => {
-  const authHeader = req.headers?.authorization || '';
-  if (authHeader.startsWith('Bearer ')) {
-    return authHeader.slice(7).trim();
+// The anchor's SEP-10 JWT travels in its own header, because `Authorization`
+// carries the SendAm REST session. Tokens are never read from the query string,
+// where they would end up in access logs.
+const extractAnchorJwt = (req) => {
+  const header = req.get?.('x-anchor-authorization') || req.headers?.['x-anchor-authorization'] || '';
+  if (header.startsWith('Bearer ')) {
+    return header.slice(7).trim();
   }
-  return req.body?.jwt || req.body?.token || req.query?.jwt || null;
+  return typeof req.body?.jwt === 'string' ? req.body.jwt : null;
 };
 
-router.use(express.json());
-router.use(express.urlencoded({ extended: false }));
+// Only these request fields reach the anchor. Identity (userId, phoneNumber),
+// the anchor's server URL, the callback URL and the public base URL used in the
+// WhatsApp short link all come from the session and server config, never from
+// the caller: taking them from the body let any caller act for another user,
+// make the server fetch arbitrary URLs, or put their own link into a SendAm
+// WhatsApp message.
+const INTERACTIVE_FIELDS = [
+  'assetCode', 'asset_code',
+  'assetIssuer', 'asset_issuer',
+  'amount',
+  'account',
+  'memo', 'memoType', 'memo_type',
+  'lang',
+  'claimableBalanceSupported', 'claimable_balance_supported',
+];
+
+const pickInteractiveParams = (body = {}) => {
+  const params = {};
+  for (const key of INTERACTIVE_FIELDS) {
+    if (body[key] !== undefined && body[key] !== null && typeof body[key] !== 'object') {
+      params[key] = body[key];
+    }
+  }
+  return params;
+};
+
+router.use(express.json({
+  limit: '100kb',
+  verify: (req, res, buf) => {
+    // Kept for anchor callback signature checks over the exact bytes received.
+    req.rawBody = buf.toString('utf8');
+  },
+}));
+router.use(express.urlencoded({ extended: false, limit: '100kb' }));
 
 router.get('/info', async (req, res) => {
   try {
-    const info = await sep24Client.getInfo({
-      transferServerUrl: req.query?.transferServerUrl || req.query?.transfer_server_url,
-      lang: req.query?.lang,
-    });
+    const info = await sep24Client.getInfo({ lang: req.query?.lang });
     return sendSuccess(res, info, 'SEP-24 anchor info retrieved');
   } catch (error) {
     return sendError(res, error.message, error.statusCode || 502);
@@ -32,18 +67,18 @@ router.get('/info', async (req, res) => {
 
 const handleInteractiveStart = (kind) => async (req, res) => {
   try {
-    const jwt = extractBearerJwt(req);
+    const user = req.restUser;
     const result = await sep24Client.startInteractiveFlow({
-      ...req.body,
+      ...pickInteractiveParams(req.body),
       kind,
-      jwt,
-      userId: req.body?.userId || req.restUser?.id || null,
-      phoneNumber: req.body?.phoneNumber || req.restUser?.phoneNumber || null,
+      jwt: extractAnchorJwt(req),
+      userId: user.id,
+      phoneNumber: user.phoneNumber || null,
     });
 
     await writeAuditLog({
-      actorType: req.restUser?.id ? 'user' : 'stellar_account',
-      actorId: req.restUser?.id || req.body?.account || req.body?.userId || 'sep24',
+      actorType: 'user',
+      actorId: user.id,
       action: `sep24.${kind}.initiated`,
       entityType: 'Transaction',
       entityId: result.transactionId || result.anchorTransactionId,
@@ -67,7 +102,8 @@ const handleInteractiveStart = (kind) => async (req, res) => {
     });
   } catch (error) {
     await writeAuditLog({
-      actorType: 'anonymous',
+      actorType: 'user',
+      actorId: req.restUser?.id || null,
       action: `sep24.${kind}.failed`,
       metadata: { reason: error.message },
       req,
@@ -76,17 +112,17 @@ const handleInteractiveStart = (kind) => async (req, res) => {
   }
 };
 
-router.post('/deposit/interactive', handleInteractiveStart('deposit'));
-router.post('/transactions/deposit/interactive', handleInteractiveStart('deposit'));
-router.post('/withdraw/interactive', handleInteractiveStart('withdrawal'));
-router.post('/transactions/withdraw/interactive', handleInteractiveStart('withdrawal'));
+const requireCustomer = [requireRestApiEnabled, requireRestSession];
 
-router.get('/transaction', async (req, res) => {
+router.post('/deposit/interactive', requireCustomer, handleInteractiveStart('deposit'));
+router.post('/transactions/deposit/interactive', requireCustomer, handleInteractiveStart('deposit'));
+router.post('/withdraw/interactive', requireCustomer, handleInteractiveStart('withdrawal'));
+router.post('/transactions/withdraw/interactive', requireCustomer, handleInteractiveStart('withdrawal'));
+
+router.get('/transaction', requireCustomer, async (req, res) => {
   try {
-    const jwt = extractBearerJwt(req);
     const transaction = await sep24Client.getTransaction({
-      transferServerUrl: req.query?.transferServerUrl || req.query?.transfer_server_url,
-      jwt,
+      jwt: extractAnchorJwt(req),
       id: req.query?.id,
       stellar_transaction_id: req.query?.stellar_transaction_id || req.query?.stellarTransactionId,
       external_transaction_id: req.query?.external_transaction_id || req.query?.externalTransactionId,
@@ -102,6 +138,8 @@ router.get('/transaction', async (req, res) => {
   }
 });
 
+// Public by design: this is the link sent to the customer on WhatsApp. The JSON
+// form returns only what the link itself reveals, never the user id or phone.
 router.get('/r/:code', async (req, res) => {
   try {
     const session = await sep24Client.resolveShortLink(req.params.code);
@@ -109,7 +147,14 @@ router.get('/r/:code', async (req, res) => {
       return sendError(res, 'Interactive payment link is invalid or has expired', 404);
     }
     if (req.query?.format === 'json') {
-      return sendSuccess(res, session, 'Short link resolved');
+      return sendSuccess(res, {
+        interactiveUrl: session.interactiveUrl,
+        kind: session.kind,
+        assetCode: session.assetCode,
+        amount: session.amount,
+        status: session.status,
+        expiresAt: session.expiresAt,
+      }, 'Short link resolved');
     }
     return res.redirect(302, session.interactiveUrl);
   } catch (error) {
@@ -117,7 +162,7 @@ router.get('/r/:code', async (req, res) => {
   }
 });
 
-router.post('/callback', async (req, res) => {
+router.post('/callback', verifyAnchorSignature(), async (req, res) => {
   try {
     const result = await sep24Client.handleAnchorCallback(req.body);
     await writeAuditLog({

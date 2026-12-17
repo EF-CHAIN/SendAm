@@ -732,31 +732,18 @@ const handleSep24WebhookCallback = async (payload, options = {}) => {
 
 const createSep24WebhookHandler = (options = {}) => async (req, res, next) => {
   try {
-    const secret = options.webhookSecret !== undefined
-      ? options.webhookSecret
-      : config?.stellar?.anchorWebhookSecret;
-
-    if (secret) {
-      const signature = req.get?.('x-sep24-signature')
-        || req.get?.('x-anchor-signature')
-        || req.get?.('x-hub-signature-256')
-        || req.get?.('x-signature')
-        || req.headers?.['x-sep24-signature']
-        || req.headers?.['x-anchor-signature']
-        || req.headers?.['x-hub-signature-256']
-        || req.headers?.['x-signature'];
-
-      const rawBody = req.rawBody !== undefined
-        ? req.rawBody
-        : JSON.stringify(req.body || {});
-
-      if (!verifyAnchorWebhookSignature({ rawBody, signature, secret })) {
-        increment('sendam_sep24_webhooks_total', { status: 'unknown', result: 'invalid_signature' });
-        return res.status(401).json({
-          success: false,
-          error: 'Invalid or missing SEP-24 webhook signature',
-        });
-      }
+    // Lazy: the middleware requires this module for verifyAnchorWebhookSignature.
+    const { checkAnchorSignature } = require('../middlewares/verifyAnchorSignature');
+    const signatureCheck = checkAnchorSignature(req, { secret: options.webhookSecret });
+    if (!signatureCheck.ok) {
+      increment('sendam_sep24_webhooks_total', {
+        status: 'unknown',
+        result: signatureCheck.status === 503 ? 'not_configured' : 'invalid_signature',
+      });
+      return res.status(signatureCheck.status).json({
+        success: false,
+        error: signatureCheck.error,
+      });
     }
 
     const result = await handleSep24WebhookCallback(req.body, options);
