@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { logger, redact, LOG_BUFFER_SIZE } from '@shared/logger.js';
+import { logger, redact, LOG_BUFFER_SIZE } from './logger.js';
 
 describe('logger ring buffer', () => {
   beforeEach(() => {

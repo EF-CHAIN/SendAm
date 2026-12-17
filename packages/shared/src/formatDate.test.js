@@ -4,7 +4,7 @@ import {
   formatRelativeTime,
   getNextRelativeTimeUpdateDelay,
   subscribeRelativeTime,
-} from '@shared/formatDate.js';
+} from './formatDate.js';
 
 const NOW = new Date('2026-10-15T12:00:00Z').getTime();
 const SEC = 1000;

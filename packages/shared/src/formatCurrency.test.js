@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatCurrency } from '@shared/formatCurrency.js';
+import { formatCurrency } from './formatCurrency.js';
 
 describe('formatCurrency', () => {
   it.each([
