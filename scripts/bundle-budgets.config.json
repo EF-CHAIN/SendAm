@@ -2,13 +2,13 @@
   "apps": {
     "landing": {
       "distDir": "apps/landing/dist",
-      "comment": "Re-measured on PR builds after #884 (i18n switcher): JS 418.4 KB (gzip 131.5), largest chunk 396.3 KB, CSS 48.8 KB. Budgets raised with ~8% headroom because main CI skips the budget job and drifted over; follow up with code-splitting to bring them back down. CSS raised to 60 KB after main measured 55.3 KB (9.7 KB gzip) once the onboarding, calculator and navbar features landed. CSS raised to 64 KB after main measured 61.4 KB once the critical-CSS, hero skeleton and offline page work landed.",
+      "comment": "Re-measured on PR builds after #884 (i18n switcher): JS 418.4 KB (gzip 131.5), largest chunk 396.3 KB, CSS 48.8 KB. Budgets raised with ~8% headroom because main CI skips the budget job and drifted over; follow up with code-splitting to bring them back down. CSS raised to 60 KB after main measured 55.3 KB (9.7 KB gzip) once the onboarding, calculator and navbar features landed. CSS raised to 64 KB after main measured 61.4 KB once the critical-CSS, hero skeleton and offline page work landed. #1307 lazy-loads OnboardingWizard (its own 25.7 KB chunk): entry chunk 183.3 KB -> 157.4 KB, largest chunk 226.6 KB (vendor-react), total JS 460.3 KB (gzip 147.2). maxChunkKb lowered to 238 and maxEntryChunkKb to 166 (measurement + ~5%). totalJsKb stays at 470: code-splitting moves bytes into chunks rather than removing them, and 460.3 KB + 5% would be above the existing budget.",
       "budgets": {
         "totalJsKb": 470,
         "totalCssKb": 64,
         "maxImageKb": 100,
-        "maxChunkKb": 430,
-        "maxEntryChunkKb": 250,
+        "maxChunkKb": 238,
+        "maxEntryChunkKb": 166,
         "gzip": {
           "totalJsKb": 150,
           "totalCssKb": 11
