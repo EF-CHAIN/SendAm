@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { normalizeError } from '@shared/normalizeError.js';
+import { normalizeError } from './normalizeError.js';
 
 const axiosError = (status, data, extra = {}) => {
   const err = new Error(`Request failed with status code ${status}`);

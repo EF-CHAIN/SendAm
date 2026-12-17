@@ -123,6 +123,10 @@ jobs:
       # scans of the critical admin workflows (navigation, tables, pagination,
       # forms, status indicators) — see apps/admin/src/accessibility.test.jsx.
       - run: npm run test --workspace=apps/admin
+      # Run the shared package's own suite (packages/shared): the modules both
+      # frontends import through the @shared alias, and their tests.
+      - name: Shared package tests
+        run: npm run test:shared
       # Build both Vite frontends so a compile break in either app fails the
       # check and blocks the merge, exactly like a failing test.
       - run: npm run build:landing
