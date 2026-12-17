@@ -104,6 +104,10 @@ jobs:
       # Unit tests (parser, crypto, admin auth, transfer guardrails, recipient
       # resolution, validators)
       - run: npm test
+      # Every module under apps/api/src must be reachable from the API or worker
+      # entry points, or listed with a reason in apps/api/dormant-modules.json.
+      - name: Check for unused API modules
+        run: node scripts/check-unused-modules.js
       - name: Verify concurrent fee voucher redemption in PostgreSQL
         env:
           TEST_DATABASE_URL: postgresql://postgres:password@localhost:5432/sendam_test
