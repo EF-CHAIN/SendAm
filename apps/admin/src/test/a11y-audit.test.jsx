@@ -296,7 +296,7 @@ describe('admin WCAG 2.2 AAA audit', () => {
       await user.click(within(dialog).getByRole('button', { name: /confirm deactivation/i }));
       const passkeyPrompt = await screen.findByTestId('passkey-prompt');
       await user.click(within(passkeyPrompt).getByRole('checkbox'));
-      await user.click(within(passkeyPrompt).getByRole('button', { name: /continue without passkey/i }));
+      await user.click(within(passkeyPrompt).getByRole('button', { name: /continue without extra verification/i }));
       // The list also refetches, so the shared Loader contributes a second live
       // region — assert the confirmation is among the status regions.
       await waitFor(() =>
