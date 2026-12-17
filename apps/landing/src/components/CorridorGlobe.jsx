@@ -729,6 +729,21 @@ export default function CorridorGlobe() {
               })}
             </div>
 
+            <div className="-mt-1">
+              <ul aria-label="Corridor guides" className="flex flex-wrap gap-x-4 gap-y-1.5 text-xs">
+                {CORRIDORS.map((corridor) => (
+                  <li key={corridor.id}>
+                    <a
+                      href={`/corridors/${corridor.id}`}
+                      className="font-medium text-teal-300 underline-offset-2 hover:text-teal-200 hover:underline"
+                    >
+                      {corridor.pair} guide
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </div>
+
             {/* Selected Corridor Deep-dive Card */}
             <div className="mt-2 rounded-2xl border border-slate-800 bg-gradient-to-br from-slate-900/90 to-slate-950 p-5 shadow-inner">
               <div className="flex items-center justify-between border-b border-slate-800 pb-3">
