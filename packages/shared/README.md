@@ -18,6 +18,7 @@ Part of the [SendAm](../../README.md) monorepo.
 | `src/formatDate.js` | `formatDate`, `formatRelativeTime`, `subscribeRelativeTime`, `getNextRelativeTimeUpdateDelay` | Locale-aware date/time formatting and live relative time |
 | `src/useRelativeTime.js` | `default` | React hook wrapping the live relative time |
 | `src/StellarAddress.jsx` | `default` | Truncated Stellar public key with tooltip and copy button |
+| `src/StatusTimeline.jsx` | `default` | Accessible step-by-step status list (`<ol>`, `aria-current="step"`, state in text and icon, optional new-tab link per step) shared by the admin transfer timeline and the public track page |
 | `src/normalizeError.js` | `normalizeError` | Turns any thrown value (HTTP, network, Stellar) into `{ title, message, code }` plus safe metadata |
 | `src/logger.js` | `logger`, `redact`, `LOG_BUFFER_SIZE` | Structured console logging with secret redaction and a 100-entry in-memory buffer |
 | `src/formatCurrency.js` | `formatCurrency` | Fiat and Stellar asset display amounts |
