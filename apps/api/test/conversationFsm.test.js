@@ -46,15 +46,16 @@ beforeEach(() => {
   _resetMemoryStores();
 });
 
-test('FSM exports required states and 10-minute TTL', () => {
+test('FSM exports required states and a configurable 15-minute default TTL', () => {
   assert.equal(STATES.IDLE, 'IDLE');
   assert.equal(STATES.AWAITING_AMOUNT, 'AWAITING_AMOUNT');
   assert.equal(STATES.AWAITING_CONFIRMATION, 'AWAITING_CONFIRMATION');
   assert.equal(STATES.AWAITING_PIN, 'AWAITING_PIN');
-  assert.equal(SESSION_TTL_SECONDS, 600); // 10 minutes
+  assert.equal(conversationFsm.FSM_INACTIVITY_TTL_MINUTES, 15); // default inactivity TTL
+  assert.equal(SESSION_TTL_SECONDS, 900); // 15 minutes
 });
 
-test('persists session in Redis with 10-minute TTL (600s)', async () => {
+test('persists session in Redis with the configured inactivity TTL (900s)', async () => {
   const mockRedis = createMockRedis();
   const context = { recipient: 'Ada', asset: 'XLM' };
 
@@ -65,7 +66,7 @@ test('persists session in Redis with 10-minute TTL (600s)', async () => {
 
   const expectedKey = `whatsapp:fsm:session:${TEST_PHONE}`;
   assert.equal(mockRedis.store.has(expectedKey), true);
-  assert.equal(mockRedis.ttls.get(expectedKey), 600);
+  assert.equal(mockRedis.ttls.get(expectedKey), 900);
 
   const raw = JSON.parse(mockRedis.store.get(expectedKey));
   assert.equal(raw.state, STATES.AWAITING_AMOUNT);
@@ -166,26 +167,30 @@ test('session expires cleanly after inactivity with informative resume prompt', 
     600
   );
 
-  // Get session: should detect expiration, clear active session, and archive expired context
+  // Get session: should detect expiration, clear active session, and archive a
+  // display summary WITHOUT the draft (no resumable amount/quote).
   const session = await getSession(TEST_PHONE, { redis: mockRedis });
   assert.equal(session.expired, true);
   assert.equal(session.state, STATES.IDLE);
   assert.equal(session.previousSession.context.recipient, 'Kwame');
-  assert.equal(session.previousSession.context.amount, '75');
+  assert.equal(session.previousSession.context.amount, undefined);
+  assert.equal(session.previousSession.draftCleared, true);
+  assert.equal(session.previousSession.draftSummary.amount, '75');
 
-  // Check resume prompt formatting
+  // Check resume prompt formatting (amount comes from the summary, not the draft)
   const promptEn = getResumePrompt(session.previousSession, 'en');
   assert.ok(promptEn.includes('75 USDC'));
   assert.ok(promptEn.includes('Kwame'));
   assert.ok(promptEn.includes('timed out due to inactivity'));
   assert.ok(promptEn.includes('Reply YES to resume'));
 
-  // Test resume action
+  // Test resume action: the abandoned draft is not restored — the send restarts
+  // at the amount step with the recipient kept.
   const resumed = await resumeSession(TEST_PHONE, { redis: mockRedis });
   assert.ok(resumed);
-  assert.equal(resumed.state, STATES.AWAITING_PIN);
+  assert.equal(resumed.state, STATES.AWAITING_AMOUNT);
   assert.equal(resumed.context.recipient, 'Kwame');
-  assert.equal(resumed.context.amount, '75');
+  assert.equal(resumed.context.amount, undefined);
 });
 
 test('handleFsmMessage drives multi-step flow with cancellation', async () => {
@@ -265,20 +270,22 @@ test('handleFsmMessage handles expired session with interactive resume response'
   assert.ok(replies[0].includes('Zainab'));
   assert.ok(replies[0].includes('200 XLM'));
 
-  // User replies YES -> session is resumed
+  // User replies YES -> session is resumed at the amount step (draft was cleared)
   replies.length = 0;
   res = await handleFsmMessage(TEST_PHONE, 'YES', {
     notify,
     redis: mockRedis,
   });
   assert.equal(res.handled, true);
-  assert.equal(res.state, STATES.AWAITING_CONFIRMATION);
+  assert.equal(res.state, STATES.AWAITING_AMOUNT);
   assert.ok(replies[0].includes('Resumed'));
   assert.ok(replies[0].includes('Zainab'));
+  assert.ok(replies[0].includes('How much'));
 
   const active = await getSession(TEST_PHONE, { redis: mockRedis });
-  assert.equal(active.state, STATES.AWAITING_CONFIRMATION);
+  assert.equal(active.state, STATES.AWAITING_AMOUNT);
   assert.equal(active.context.recipient, 'Zainab');
+  assert.equal(active.context.amount, undefined);
 });
 
 test('conversational flow integration with processMessage across steps', async () => {
@@ -354,3 +361,131 @@ test('conversational flow integration with processMessage across steps', async (
   assert.equal(sessionStep3.state, STATES.AWAITING_PIN);
 });
 
+
+// ── Issue #1122: inactivity TTL, global escape commands, draft cleanup ─────────
+
+const escapeTestCases = [
+  { state: STATES.AWAITING_AMOUNT, keyword: 'balance', context: { recipient: 'Ada', asset: 'XLM' } },
+  { state: STATES.AWAITING_CONFIRMATION, keyword: 'menu', context: { recipient: 'Ada', amount: '50', asset: 'XLM', quoteId: 'q_1' } },
+  { state: STATES.AWAITING_PIN, keyword: 'help', context: { recipient: 'Ada', amount: '50', asset: 'XLM', confirmedAt: '2026-12-17T00:00:00.000Z' } },
+];
+
+for (const { state, keyword, context } of escapeTestCases) {
+  test(`escape command "${keyword}" is accepted from ${state} and drops the draft`, async () => {
+    const mockRedis = createMockRedis();
+    const replies = [];
+    const notify = async (to, text) => replies.push(text);
+
+    await saveSession(TEST_PHONE, { state, context }, { redis: mockRedis });
+
+    const res = await handleFsmMessage(TEST_PHONE, keyword, { notify, redis: mockRedis });
+
+    // The command is not consumed as flow input: it is handed back to the router.
+    assert.equal(res.handled, false);
+    assert.equal(res.escaped, true);
+    assert.equal(res.keyword, keyword);
+    assert.equal(res.state, STATES.IDLE);
+
+    // The flow did not reply as if the keyword were a value ("Please enter a valid amount", ...).
+    assert.deepEqual(replies, []);
+
+    // The draft is gone: no amount, quote or confirmation flag survives.
+    const session = await getSession(TEST_PHONE, { redis: mockRedis });
+    assert.equal(session.state, STATES.IDLE);
+    assert.deepEqual(session.context, {});
+    assert.equal(session.expired, false);
+  });
+}
+
+test('escape keyword is case and whitespace insensitive', async () => {
+  const mockRedis = createMockRedis();
+  const notify = async () => {};
+
+  await saveSession(TEST_PHONE, {
+    state: STATES.AWAITING_AMOUNT,
+    context: { recipient: 'Ada' },
+  }, { redis: mockRedis });
+
+  const res = await handleFsmMessage(TEST_PHONE, '  BaLaNcE  ', { notify, redis: mockRedis });
+  assert.equal(res.handled, false);
+  assert.equal(res.keyword, 'balance');
+});
+
+test('cancel clears the partial draft and notifies the user', async () => {
+  const mockRedis = createMockRedis();
+  const replies = [];
+  const notify = async (to, text) => replies.push(text);
+  let cancelledWith = null;
+
+  await saveSession(TEST_PHONE, {
+    state: STATES.AWAITING_CONFIRMATION,
+    context: { recipient: 'Ada', amount: '25', asset: 'USDC', quoteId: 'q_9' },
+  }, { redis: mockRedis });
+
+  const res = await handleFsmMessage(TEST_PHONE, 'cancel', {
+    notify,
+    redis: mockRedis,
+    onCancel: async (session) => { cancelledWith = session; },
+  });
+
+  assert.equal(res.handled, true);
+  assert.equal(res.state, STATES.IDLE);
+  assert.equal(cancelledWith.state, STATES.AWAITING_CONFIRMATION);
+  assert.ok(replies[0].includes('Transaction cancelled'));
+
+  const session = await getSession(TEST_PHONE, { redis: mockRedis });
+  assert.equal(session.state, STATES.IDLE);
+  assert.deepEqual(session.context, {});
+});
+
+test('escape command after a resume prompt clears the archive and is answered as a command', async () => {
+  const mockRedis = createMockRedis();
+  const notify = async () => {};
+  const past = Date.now() - 20 * 60 * 1000;
+
+  await mockRedis.set(
+    `whatsapp:fsm:session:${TEST_PHONE}`,
+    JSON.stringify({
+      phoneNumber: TEST_PHONE,
+      state: STATES.AWAITING_CONFIRMATION,
+      context: { recipient: 'Zainab', amount: '200', asset: 'XLM' },
+      expiresAt: new Date(past + 10 * 60 * 1000).toISOString(),
+    }),
+    'EX',
+    900
+  );
+
+  const res = await handleFsmMessage(TEST_PHONE, 'balance', { notify, redis: mockRedis });
+  assert.equal(res.handled, false);
+  assert.equal(res.escaped, true);
+
+  // The archived draft is dropped too, so the next message cannot resurrect it.
+  const session = await getSession(TEST_PHONE, { redis: mockRedis });
+  assert.equal(session.expired, false);
+  assert.equal(session.state, STATES.IDLE);
+});
+
+test('clearDraftPayload keeps presentation context and strips draft-only fields', () => {
+  const cleaned = conversationFsm.clearDraftPayload({
+    recipient: 'Ada',
+    alias: 'ada',
+    amount: '25',
+    asset: 'USDC',
+    quoteId: 'q_1',
+    quoteFee: '0.1',
+    quoteExpiresAt: '2026-12-17T01:00:00.000Z',
+    confirmedAt: '2026-12-17T00:00:00.000Z',
+    pin: '1234',
+  });
+
+  assert.deepEqual(cleaned, { recipient: 'Ada', alias: 'ada' });
+});
+
+test('saveSession accepts an explicit inactivity TTL override', async () => {
+  const mockRedis = createMockRedis();
+  await saveSession(TEST_PHONE, { state: STATES.AWAITING_AMOUNT, context: {} }, {
+    redis: mockRedis,
+    ttlSeconds: 120,
+  });
+  assert.equal(mockRedis.ttls.get(`whatsapp:fsm:session:${TEST_PHONE}`), 120);
+});

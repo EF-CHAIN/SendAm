@@ -91,6 +91,11 @@ module.exports = {
     // automatic fallback (free-form send, as before).
     fallbackTemplateName: process.env.WHATSAPP_FALLBACK_TEMPLATE_NAME || null,
     fallbackTemplateLanguage: process.env.WHATSAPP_FALLBACK_TEMPLATE_LANGUAGE || 'en',
+    // Inactivity TTL for the WhatsApp conversational FSM (issue #1122).
+    // A stalled send prompt is dropped after this many silent minutes so a late
+    // reply such as "balance" is answered as a command instead of being read as
+    // the next step of the abandoned draft.
+    fsmInactivityTtlMinutes: Number(process.env.FSM_INACTIVITY_TTL_MINUTES || 15),
   },
   limits: {
     maxSendAmount: Number(process.env.MAX_SEND_AMOUNT || 1000),
