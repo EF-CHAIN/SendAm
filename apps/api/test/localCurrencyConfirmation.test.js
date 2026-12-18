@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 
 process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
-process.env.DATABASE_URL = process.env.DATABASE_URL || 'postgresql://user:pass@localhost:5432/db';
+process.env.DATABASE_URL = process.env.DATABASE_URL || 'postgresql://localhost:5432/db';
 process.env.SUPPORTED_FIAT_CURRENCIES = 'NGN,GHS,KES,USD,EUR,GBP';
 
 const injectMock = (relativeFromSrc, exports) => {
