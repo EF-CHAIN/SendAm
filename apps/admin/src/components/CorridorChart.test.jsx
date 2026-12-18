@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, act } from '@testing-library/react';
+import { render, screen, fireEvent, act, within } from '@testing-library/react';
+import { axe } from 'jest-axe';
 import CorridorChart, { generateSampleCorridorData, prepareCorridorData, formatLatency } from './CorridorChart';
 
 const now = new Date(2026, 9, 18, 12, 30);
@@ -92,6 +93,68 @@ describe('CorridorChart ranges', () => {
     unmount();
     expect(cancel).toHaveBeenCalled();
     cancel.mockRestore();
+  });
+});
+
+describe('CorridorChart text alternative', () => {
+  const data = [row(now, 100), row(new Date(2026, 9, 16), 300), row(new Date(2026, 9, 1), 50)];
+  const canvas = () => screen.getByRole('img', { name: 'Interactive Canvas Financial Chart' });
+  const openTable = () => fireEvent.click(screen.getByRole('button', { name: 'Show data table' }));
+
+  it('describes the canvas with a one-sentence summary of the selection', () => {
+    render(<CorridorChart data={data} />);
+    const busiest = prepareCorridorData(data, '7D', 'ALL', now).find(point => point.volume === 300).fullLabel;
+    expect(canvas()).toHaveAccessibleDescription(
+      `For the last 7 days, all corridors: $400 total volume across 4 transactions, busiest ${busiest} with $300.`
+    );
+  });
+
+  it('shows a captioned table with scoped headers for the current buckets', () => {
+    render(<CorridorChart data={data} />);
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+    openTable();
+
+    const table = screen.getByRole('table', { name: /last 7 days, all corridors/i });
+    const columns = within(table).getAllByRole('columnheader');
+    expect(columns.map(cell => cell.textContent)).toEqual(['Period', 'Volume (USD)', 'Transactions', 'Fees (USD)', 'Avg settlement']);
+    expect(columns.every(cell => cell.getAttribute('scope') === 'col')).toBe(true);
+    const rowHeaders = within(table).getAllByRole('rowheader');
+    expect(rowHeaders).toHaveLength(7);
+    expect(rowHeaders.every(cell => cell.getAttribute('scope') === 'row')).toBe(true);
+    const today = within(table).getAllByRole('row').at(-1);
+    expect(within(today).getAllByRole('cell').map(cell => cell.textContent)).toEqual(['$100', '2', '$1', 'N/A']);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Hide data table' }));
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+  });
+
+  it('updates the summary and table when the range or corridor changes', () => {
+    render(<CorridorChart data={data} />);
+    openTable();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show 30D time range' }));
+    settle();
+    expect(canvas()).toHaveAccessibleDescription(/^For the last 30 days, all corridors: \$450 total volume/);
+    expect(screen.getAllByRole('rowheader')).toHaveLength(30);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Filter corridor NGN' }));
+    settle();
+    expect(screen.getByRole('table', { name: /last 30 days, NGN corridor/i })).toBeInTheDocument();
+  });
+
+  it('says the series is empty instead of reporting zeros', () => {
+    render(<CorridorChart data={[]} />);
+    expect(canvas()).toHaveAccessibleDescription('No payments to show for the last 7 days, all corridors.');
+    openTable();
+    expect(screen.queryAllByRole('rowheader')).toHaveLength(0);
+    expect(within(screen.getByRole('table')).getByText('No payments in this time range.')).toBeInTheDocument();
+  });
+
+  it('has no axe violations with the table open', async () => {
+    const { container } = render(<CorridorChart data={data} />);
+    openTable();
+    vi.useRealTimers();
+    expect(await axe(container)).toHaveNoViolations();
   });
 });
 
