@@ -21,7 +21,7 @@ const assertConfiguredCurrency = (currency) => {
   const rawConfig = config.pricing?.supportedFiatCurrencies;
   const supportedFiats = Array.isArray(rawConfig)
     ? rawConfig.map((c) => String(c).toUpperCase())
-    : (typeof rawConfig === 'string' ? rawConfig.split(',').map((s) => s.trim().toUpperCase()) : ['NGN', 'USD', 'EUR', 'GBP']);
+    : (typeof rawConfig === 'string' ? rawConfig.split(',').map((s) => s.trim().toUpperCase()) : ['NGN', 'GHS', 'KES', 'USD', 'EUR', 'GBP']);
   if (!['XLM', 'USDC'].includes(code) && !supportedFiats.includes(code)) {
     throw new Error(`Unsupported fiat currency: ${code}. Configure SUPPORTED_FIAT_CURRENCIES to enable it.`);
   }
@@ -336,7 +336,7 @@ const validateQuoteForExecution = async ({ quote, userId, asset, amount }) => {
     throw new QuoteError(QUOTE_ERROR_CODES.OWNERSHIP, 'Quote does not belong to this user.');
   }
 
-  if (quote.sourceCurrency !== asset || quote.targetCurrency !== asset) {
+  if (quote.sourceCurrency !== asset) {
     incrementMetric('sendam_quote_rejected_total', { reason: 'asset_pair' });
     throw new QuoteError(QUOTE_ERROR_CODES.ASSET_PAIR, 'Quote asset pair does not match the payment.');
   }
