@@ -507,19 +507,19 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
   if (langMatch) {
     await resetUnrecognizedCount({ prisma: db, user });
     const requestedLang = langMatch[1].toLowerCase();
-    const localeMap = {
-      en: 'en',
-      english: 'en',
-      fr: 'fr',
-      french: 'fr',
-      français: 'fr',
-      francais: 'fr',
-      es: 'es',
-      spanish: 'es',
-      español: 'es',
-      espanol: 'es',
-    };
-    const newLocale = localeMap[requestedLang] || (SUPPORTED_LOCALES.includes(requestedLang) ? requestedLang : null);
+    const localeMap = new Map([
+      ['en', 'en'],
+      ['english', 'en'],
+      ['fr', 'fr'],
+      ['french', 'fr'],
+      ['français', 'fr'],
+      ['francais', 'fr'],
+      ['es', 'es'],
+      ['spanish', 'es'],
+      ['español', 'es'],
+      ['espanol', 'es'],
+    ]);
+    const newLocale = localeMap.get(requestedLang) || (SUPPORTED_LOCALES.includes(requestedLang) ? requestedLang : null);
     if (newLocale) {
       const updatedUser = await db.user.update({
         where: { id: user.id },

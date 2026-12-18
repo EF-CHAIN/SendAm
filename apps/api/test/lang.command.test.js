@@ -297,3 +297,35 @@ test('unsupported language keeps current locale and replies with supported langu
   assert.match(replies[0], /Langue non prise en charge\. Langues prises en charge : English, Fran\u00e7ais, Espa\u00f1ol\./);
   assert.equal(userState.locale, 'fr'); // unchanged
 });
+
+test('lang command ignores Object.prototype property names', async () => {
+  for (const input of ['lang constructor', 'lang toString']) {
+    const phone = '+2348000000009';
+    let userState = {
+      id: 'u_lang_proto',
+      phoneNumber: phone,
+      whatsappName: 'TestUser',
+      pendingSend: null,
+      locale: 'fr',
+    };
+
+    let updateCalls = 0;
+    const fakeDb = {
+      user: {
+        findUnique: async () => userState,
+        create: async ({ data }) => { userState = { id: 'u_lang_proto', ...data }; return userState; },
+        update: async ({ data }) => { updateCalls += 1; Object.assign(userState, data); return userState; },
+      },
+      supportCase: { findFirst: async () => null },
+    };
+
+    const replies = [];
+    const notify = async (to, text) => { replies.push(text); };
+
+    await processMessage(phone, 'TestUser', input, { notify, prisma: fakeDb });
+    assert.equal(replies.length, 1);
+    assert.equal(updateCalls, 0);
+    assert.equal(userState.locale, 'fr');
+    assert.match(replies[0], /Langue non prise en charge\. Langues prises en charge : English, Fran\u00e7ais, Espa\u00f1ol\./);
+  }
+});
