@@ -278,6 +278,7 @@ prefix.
 | `VITE_ADMIN_URL` | `apps/landing` | No | `http://localhost:3001` | `https://admin.<domain>` | `apps/landing/src/lib/links.js` (nav, hero and CTA links) |
 | `VITE_WHATSAPP_NUMBER` | `apps/landing` | No | empty (falls back to `https://wa.me/`, letting WhatsApp pick the chat) | digits only with country code, no `+` (for example `2348012345678`) | `apps/landing/src/lib/links.js` (`whatsappUrl()`) |
 | `VITE_WS_URL` | `apps/admin` | No | derived as `ws://` or `wss://<current-hostname>:3002/ws` | `wss://<api-host>/ws` | `apps/admin/src/lib/websocket.js` (`getDefaultUrl()`) |
+| `VITE_STELLAR_NETWORK` | `apps/admin` | No | `testnet` | `testnet` or `public`, matching the network the API uses | `apps/admin/src/lib/useHorizonBalances.js` (Horizon host for XLM balances) |
 
 Notes for the deployment checklist:
 
