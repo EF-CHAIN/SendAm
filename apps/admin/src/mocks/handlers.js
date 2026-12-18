@@ -158,6 +158,14 @@ export const handlers = [
     });
   }),
 
+  // Horizon account lookups, so offline mock mode and tests stay off the network
+  http.get("https://horizon-testnet.stellar.org/accounts/:publicKey", () =>
+    HttpResponse.json({ status: 404 }, { status: 404 })
+  ),
+  http.get("https://horizon.stellar.org/accounts/:publicKey", () =>
+    HttpResponse.json({ status: 404 }, { status: 404 })
+  ),
+
   // Wallets
   http.get("*/api/admin/wallets", () => {
     return HttpResponse.json({
