@@ -49,7 +49,7 @@ export function formatLatency(ms) {
   return `${(ms / 60000).toFixed(1)} min`;
 }
 
-/** Sample fallback only; supplied empty datasets must never become mock payments. */
+/** Invented data for tests and demo mode only; never shown for real API responses. */
 // eslint-disable-next-line react-refresh/only-export-components -- helper shared with tests
 export function generateSampleCorridorData(range = '7D', corridor = 'ALL', now = Date.now()) {
   const base = corridor === 'NGN' ? 15000 : corridor === 'KES' ? 8000 : corridor === 'GHS' ? 5000 : 28000;
@@ -68,8 +68,8 @@ export function generateSampleCorridorData(range = '7D', corridor = 'ALL', now =
 
 /** Group supplied history into local calendar buckets, excluding future records. */
 // eslint-disable-next-line react-refresh/only-export-components -- helper shared with tests
-export function prepareCorridorData(data, range, corridor, now = Date.now()) {
-  if (!Array.isArray(data)) return generateSampleCorridorData(range, corridor, now);
+export function prepareCorridorData(data, range, corridor, now = Date.now(), { demo = false } = {}) {
+  if (!Array.isArray(data)) return demo ? generateSampleCorridorData(range, corridor, now) : [];
   const result = buckets(range, now);
   const byTime = new Map(result.map(point => [+point.timestamp, point]));
   let matched = false;
@@ -102,7 +102,8 @@ export function prepareCorridorData(data, range, corridor, now = Date.now()) {
  * High-performance Financial Canvas Chart Suite for Volume, Fees, and Corridor Analytics.
  * Closes #586.
  */
-export default function CorridorChart({ data: propData, loading = false, title = 'Corridor Volume & Fee Analytics' }) {
+export default function CorridorChart({ data: propData, loading = false, demo = false, title = 'Corridor Volume & Fee Analytics' }) {
+  const isMissing = !demo && !Array.isArray(propData);
   const [range, setRange] = useState('7D');
   const [selectedCorridor, setSelectedCorridor] = useState('ALL'); // 'ALL' | 'NGN' | 'KES' | 'GHS'
   const [hoveredPoint, setHoveredPoint] = useState(null);
@@ -114,7 +115,7 @@ export default function CorridorChart({ data: propData, loading = false, title =
 
   const [dataset, setDataset] = useState(() => ({
     source: propData, range: '7D', corridor: 'ALL',
-    points: prepareCorridorData(propData, '7D', 'ALL'),
+    points: prepareCorridorData(propData, '7D', 'ALL', Date.now(), { demo }),
   }));
   const isLoading = loading || dataset.source !== propData || dataset.range !== range || dataset.corridor !== selectedCorridor;
   const chartData = dataset.points;
@@ -127,11 +128,11 @@ export default function CorridorChart({ data: propData, loading = false, title =
       frame = requestAnimationFrame(() => {
         setHoveredPoint(null);
         setMousePos({ x: 0, y: 0, active: false });
-        setDataset({ source: propData, range, corridor: selectedCorridor, points: prepareCorridorData(propData, range, selectedCorridor) });
+        setDataset({ source: propData, range, corridor: selectedCorridor, points: prepareCorridorData(propData, range, selectedCorridor, Date.now(), { demo }) });
       });
     });
     return () => cancelAnimationFrame(frame);
-  }, [propData, range, selectedCorridor, isLoading, loading]);
+  }, [propData, range, selectedCorridor, isLoading, loading, demo]);
 
   const selectRange = (next) => {
     setHoveredPoint(null);
@@ -438,25 +439,25 @@ export default function CorridorChart({ data: propData, loading = false, title =
         <div>
           <span className="text-gray-500 font-medium block">Total Volume</span>
           <span className="text-sm sm:text-base font-bold text-gray-900">
-            {isLoading ? '\u2014' : `$${totals.totalVolume.toLocaleString()}`}
+            {isLoading || isMissing ? '\u2014' : `$${totals.totalVolume.toLocaleString()}`}
           </span>
         </div>
         <div>
           <span className="text-gray-500 font-medium block">Total Transactions</span>
           <span className="text-sm sm:text-base font-bold text-purple-700">
-            {isLoading ? '\u2014' : `${totals.totalTxs.toLocaleString()} txs`}
+            {isLoading || isMissing ? '\u2014' : `${totals.totalTxs.toLocaleString()} txs`}
           </span>
         </div>
         <div>
           <span className="text-gray-500 font-medium block">Est. Revenue / Fees</span>
           <span className="text-sm sm:text-base font-bold text-emerald-600">
-            {isLoading ? '\u2014' : `$${totals.totalFees.toLocaleString()}`}
+            {isLoading || isMissing ? '\u2014' : `$${totals.totalFees.toLocaleString()}`}
           </span>
         </div>
         <div>
           <span className="text-gray-500 font-medium block">Average Ticket Size</span>
           <span className="text-sm sm:text-base font-bold text-indigo-600">
-            {isLoading ? '\u2014' : `$${totals.avgTxSize.toLocaleString()}`}
+            {isLoading || isMissing ? '\u2014' : `$${totals.avgTxSize.toLocaleString()}`}
           </span>
         </div>
       </div>
@@ -482,7 +483,7 @@ export default function CorridorChart({ data: propData, loading = false, title =
             </div>
           </div>
         )}
-        {!isLoading && chartData.length === 0 && <p className="absolute inset-0 flex items-center justify-center text-sm text-gray-500" role="status">No payments in this time range.</p>}
+        {!isLoading && chartData.length === 0 && <p className="absolute inset-0 flex items-center justify-center text-sm text-gray-500" role={isMissing ? undefined : 'status'}>{isMissing ? 'No corridor data from the API yet' : 'No payments in this time range.'}</p>}
         {/* Floating Tooltip */}
         {!isLoading && hoveredPoint && (
           <div

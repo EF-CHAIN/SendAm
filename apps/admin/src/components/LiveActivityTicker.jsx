@@ -156,10 +156,12 @@ export default function LiveActivityTicker({
   initialItems,
   maxItems = 8,
   simulateIntervalMs = 4000,
-  isSimulated = true,
+  isSimulated = false,
 }) {
-  const [items, setItems] = useState(() => initialItems || DEFAULT_INITIAL_ITEMS);
+  // Sample rows are invented payments, so they only ever appear in demo mode.
+  const [items, setItems] = useState(() => initialItems || (isSimulated ? DEFAULT_INITIAL_ITEMS : []));
   const [isPaused, setIsPaused] = useState(false);
+  const [connectionState, setConnectionState] = useState('disconnected');
   const isPausedRef = useRef(isPaused);
 
   useEffect(() => {
@@ -210,10 +212,12 @@ export default function LiveActivityTicker({
         addTransaction(normalized);
       };
 
+      const unsubState = wsManager.onStateChange(setConnectionState);
       const unsubTx = wsManager.on('transaction', handleWsTx);
       const unsubSettled = wsManager.on('transaction_settled', handleWsTx);
 
       return () => {
+        unsubState();
         unsubTx();
         unsubSettled();
       };
@@ -236,7 +240,15 @@ export default function LiveActivityTicker({
           <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">Live Activity</h2>
 
           {/* Flashing Pulse Dot Status Badge */}
-          {!isPaused ? (
+          {!isPaused && connectionState !== 'connected' ? (
+            <span
+              data-testid="ticker-status-disconnected"
+              className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-semibold bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-gray-300 border border-gray-200 dark:border-slate-700"
+            >
+              <span className="relative inline-flex rounded-full h-2 w-2 bg-gray-400" aria-hidden="true" />
+              <span>Not connected</span>
+            </span>
+          ) : !isPaused ? (
             <span
               data-testid="ticker-status-live"
               className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60"
@@ -296,7 +308,7 @@ export default function LiveActivityTicker({
           </ul>
         ) : (
           <p className="text-center py-8 text-sm text-gray-500 dark:text-gray-400">
-            No recent activity recorded
+            No live activity yet
           </p>
         )}
       </div>

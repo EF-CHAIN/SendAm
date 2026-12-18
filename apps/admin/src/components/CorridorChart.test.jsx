@@ -85,6 +85,19 @@ describe('CorridorChart ranges', () => {
     expect(screen.getByRole('status')).toHaveTextContent('No payments');
   });
 
+  it('renders the no-data state, not sample values, when the API sends no series', () => {
+    render(<CorridorChart data={undefined} />);
+    expect(screen.getByText('No corridor data from the API yet')).toBeInTheDocument();
+    expect(screen.queryByText(/^\$\d/)).not.toBeInTheDocument();
+    expect(prepareCorridorData(undefined, '7D', 'ALL', now)).toEqual([]);
+  });
+
+  it('uses sample data only when demo mode asks for it', () => {
+    render(<CorridorChart demo />);
+    expect(screen.queryByText('No corridor data from the API yet')).not.toBeInTheDocument();
+    expect(prepareCorridorData(undefined, '7D', 'ALL', now, { demo: true })).toHaveLength(7);
+  });
+
   it('cancels scheduled work on unmount', () => {
     const cancel = vi.spyOn(window, 'cancelAnimationFrame');
     const { unmount } = render(<CorridorChart />);
