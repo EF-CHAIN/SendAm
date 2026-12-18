@@ -30,6 +30,8 @@ SendAm maps a WhatsApp phone number to a Stellar wallet and lets users send, rec
 | Landing calculator and corridors | Simulated | Static rates in [currencyConstants.js](apps/landing/src/lib/currencyConstants.js) drive [calculator.js](apps/landing/src/lib/calculator.js), and corridor rows are fixed data in [corridors.js](apps/landing/src/lib/corridors.js). |
 | Payout to local currency | Testnet | SEP-24 interactive withdrawal routes in [sep24.routes.js](apps/api/src/routes/sep24.routes.js), client in [sep24.client.js](apps/api/src/services/sep24.client.js), SEP-6 mobile money withdrawal in [sep6.client.js](apps/api/src/services/sep6.client.js), and polling in [sep24Poll.job.js](apps/api/src/jobs/sep24Poll.job.js); `STELLAR_SEP24_URL` and `STELLAR_SEP6_URL` are read in [env.js](apps/api/src/config/env.js) but are not set in [apps/api/.env.example](apps/api/.env.example), so no anchor is configured. |
 
+> Contributor & AI-agent quick reference: see [`AGENTS.md`](AGENTS.md) for workspace commands, Cargo crates, environment setup, and security invariants.
+
 ## Monorepo Structure
 
 ```text
