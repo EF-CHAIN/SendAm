@@ -93,6 +93,27 @@ const isValidPhoneNumber = (phone, defaultRegion = DEFAULT_REGION) => {
   }
 };
 
+const COUNTRY_CURRENCY_MAP = Object.freeze({
+  NG: 'NGN',
+  GH: 'GHS',
+  KE: 'KES',
+});
+
+const getPhoneNumberCountry = (phone, defaultRegion = DEFAULT_REGION) => {
+  try {
+    const canonical = canonicalizePhoneNumber(phone, defaultRegion);
+    const parsed = parsePhoneNumberWithError(canonical);
+    return parsed?.country || null;
+  } catch (_error) {
+    return null;
+  }
+};
+
+const currencyForPhoneNumber = (phone, defaultRegion = DEFAULT_REGION) => {
+  const country = getPhoneNumberCountry(phone, defaultRegion);
+  return country ? COUNTRY_CURRENCY_MAP[country] || null : null;
+};
+
 /**
  * Checks whether an amount is valid for the specified currency/asset.
  *
@@ -129,4 +150,7 @@ module.exports = {
   canonicalizePhoneNumber,
   isValidPhoneNumber,
   isValidAmount,
+  COUNTRY_CURRENCY_MAP,
+  getPhoneNumberCountry,
+  currencyForPhoneNumber,
 };
