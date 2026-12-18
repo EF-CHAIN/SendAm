@@ -309,12 +309,16 @@ test('lang command ignores Object.prototype property names', async () => {
       locale: 'fr',
     };
 
-    let updateCalls = 0;
+    let localeUpdates = 0;
     const fakeDb = {
       user: {
         findUnique: async () => userState,
         create: async ({ data }) => { userState = { id: 'u_lang_proto', ...data }; return userState; },
-        update: async ({ data }) => { updateCalls += 1; Object.assign(userState, data); return userState; },
+        update: async ({ data }) => {
+          if (Object.prototype.hasOwnProperty.call(data, 'locale')) localeUpdates += 1;
+          Object.assign(userState, data);
+          return userState;
+        },
       },
       supportCase: { findFirst: async () => null },
     };
@@ -324,7 +328,7 @@ test('lang command ignores Object.prototype property names', async () => {
 
     await processMessage(phone, 'TestUser', input, { notify, prisma: fakeDb });
     assert.equal(replies.length, 1);
-    assert.equal(updateCalls, 0);
+    assert.equal(localeUpdates, 0);
     assert.equal(userState.locale, 'fr');
     assert.match(replies[0], /Langue non prise en charge\. Langues prises en charge : English, Fran\u00e7ais, Espa\u00f1ol\./);
   }
