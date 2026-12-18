@@ -256,4 +256,54 @@ describe('cleanupCaches', () => {
     expect(await assets.match('/assets/index-old.js')).toBeUndefined();
     expect(await assets.match('/logo-sent.svg')).toBeDefined();
   });
+
+  it('preserves current version caches during cleanup', async () => {
+    const caches = new FakeCaches();
+    const pre = await caches.open(PRECACHE);
+    await pre.put('/assets/index-new.js', new Response('new'));
+    const assets = await caches.open(ASSET_CACHE);
+    await assets.put('/logo-sent.svg', new Response('logo'));
+
+    await cleanupCaches({ manifest: [{ url: 'assets/index-new.js', revision: null }], caches });
+
+    const names = await caches.keys();
+    expect(names).toContain(PRECACHE);
+    expect(names).toContain(ASSET_CACHE);
+    expect(await pre.match('/assets/index-new.js')).toBeDefined();
+    expect(await assets.match('/logo-sent.svg')).toBeDefined();
+  });
+
+  it('evicts stale precache entries not in the new manifest', async () => {
+    const caches = new FakeCaches();
+    const pre = await caches.open(PRECACHE);
+    await pre.put('/assets/old-bundle.js', new Response('old'));
+    await pre.put('/assets/new-bundle.js', new Response('new'));
+
+    await cleanupCaches({ manifest: [{ url: 'assets/new-bundle.js', revision: null }], caches });
+
+    expect(await pre.match('/assets/old-bundle.js')).toBeUndefined();
+    expect(await pre.match('/assets/new-bundle.js')).toBeDefined();
+  });
+});
+
+describe('handleNavigation (offline fallback expansion)', () => {
+  it('returns the offline page when network fails and no cached page exists', async () => {
+    const caches = new FakeCaches();
+    await (await caches.open(PRECACHE)).put('/offline.html', page('offline fallback'));
+    const response = await handleNavigation({ request: navigate('/unknown-route'), caches, fetch: offline() });
+    expect(await response.text()).toBe('offline fallback');
+  });
+
+  it('returns a network error when no offline page is available', async () => {
+    const response = await handleNavigation({ request: navigate('/unknown-route'), caches: new FakeCaches(), fetch: offline() });
+    expect(response.type).toBe('error');
+  });
+
+  it('serves a previously visited page from cache while offline', async () => {
+    const caches = new FakeCaches();
+    await (await caches.open(PAGE_CACHE)).put(navigate('/about'), page('about page'));
+    await (await caches.open(PRECACHE)).put('/offline.html', page('offline'));
+    const response = await handleNavigation({ request: navigate('/about'), caches, fetch: offline() });
+    expect(await response.text()).toBe('about page');
+  });
 });
