@@ -1,8 +1,21 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import Dashboard from './Dashboard';
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { getWebSocketManager } from '@/lib/websocket';
 
 describe('Dashboard Component', () => {
+  // The ticker badge follows the shared socket. Hold it offline, so the result
+  // does not depend on whether the mock server has opened the connection yet.
+  beforeEach(() => {
+    const manager = getWebSocketManager();
+    vi.spyOn(manager, 'connect').mockImplementation(() => {});
+    manager.updateState('disconnected');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('renders the settled volume table with per-asset FX conversion and source', async () => {
     render(<Dashboard />);
 
