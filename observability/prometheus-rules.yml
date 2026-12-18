@@ -200,7 +200,7 @@ groups:
           runbook_url: https://github.com/EF-CHAIN/SendAm/blob/main/docs/OBSERVABILITY.md#queue-lag
 
       - alert: SendAmDeadLetterQueueGrowing
-        expr: sum(increase(sendam_dlq_moves_total[5m])) > 0
+        expr: sum(increase(sendam_dlq_jobs_total[5m])) > 0
         for: 0m
         labels:
           severity: critical
