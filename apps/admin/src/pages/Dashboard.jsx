@@ -36,6 +36,9 @@ export default function Dashboard() {
 
   const handleRetry = useCallback(() => setRetryCount((c) => c + 1), []);
 
+  // Offline mock mode is the only place invented activity and chart data may appear.
+  const isDemo = import.meta.env.VITE_USE_MSW === 'true' && import.meta.env.DEV;
+
   if (loading) return <div className="flex justify-center py-20"><Loader size={32} /></div>;
   if (error) return (
     <div className="text-red-500 p-4 bg-red-50 rounded-lg flex items-center justify-between gap-4" role="alert">
@@ -66,12 +69,12 @@ export default function Dashboard() {
 
       {/* Live Transaction Stream Ticker (Closes #766) */}
       <div className="mt-8 sm:mt-10">
-        <LiveActivityTicker />
+        <LiveActivityTicker isSimulated={isDemo} />
       </div>
 
       {/* Financial Canvas Chart Suite (Closes #586) */}
       <div className="mt-8 sm:mt-10">
-        <CorridorChart data={stats?.corridorAnalytics} />
+        <CorridorChart data={stats?.corridorAnalytics} demo={isDemo} />
       </div>
 
       {Array.isArray(stats?.balances) && stats.balances.length > 0 && (

@@ -1,13 +1,19 @@
 import { render, screen, act, fireEvent } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import LiveActivityTicker from './LiveActivityTicker';
-import { getWebSocketManager } from '@/lib/websocket';
+import { getWebSocketManager, socket } from '@/lib/websocket';
 
 vi.mock('@/lib/websocket', () => {
   const listeners = new Map();
+  const socket = { state: 'connected' };
   return {
+    socket,
     getWebSocketManager: vi.fn(() => ({
       connect: vi.fn(),
+      onStateChange: vi.fn((cb) => {
+        cb(socket.state);
+        return () => {};
+      }),
       on: vi.fn((event, cb) => {
         if (!listeners.has(event)) listeners.set(event, new Set());
         listeners.get(event).add(cb);
@@ -23,6 +29,7 @@ vi.mock('@/lib/websocket', () => {
 describe('LiveActivityTicker Component', () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    socket.state = 'connected';
   });
 
   afterEach(() => {
@@ -30,8 +37,26 @@ describe('LiveActivityTicker Component', () => {
     vi.clearAllMocks();
   });
 
-  it('renders heading, initial items, and flashing pulse dot', () => {
-    render(<LiveActivityTicker simulateIntervalMs={0} />);
+  it('shows an empty list and adds nothing over time by default', () => {
+    render(<LiveActivityTicker simulateIntervalMs={1000} />);
+
+    expect(screen.getByText('No live activity yet')).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(10000);
+    });
+    expect(screen.queryAllByTestId('live-activity-item')).toHaveLength(0);
+  });
+
+  it('says it is not connected instead of showing the Live badge', () => {
+    socket.state = 'reconnecting';
+    render(<LiveActivityTicker />);
+
+    expect(screen.getByTestId('ticker-status-disconnected')).toHaveTextContent('Not connected');
+    expect(screen.queryByTestId('ticker-status-live')).not.toBeInTheDocument();
+  });
+
+  it('renders heading, sample items, and flashing pulse dot in simulated mode', () => {
+    render(<LiveActivityTicker isSimulated={true} simulateIntervalMs={0} />);
 
     expect(screen.getByRole('heading', { level: 2, name: /live activity/i })).toBeInTheDocument();
     expect(screen.getByTestId('ticker-status-live')).toHaveTextContent('Live');

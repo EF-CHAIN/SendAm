@@ -24,7 +24,18 @@ describe('Dashboard Component', () => {
     });
 
     expect(screen.getByTestId('live-activity-ticker')).toBeInTheDocument();
-    expect(screen.getByTestId('ticker-status-live')).toBeInTheDocument();
+    expect(screen.getByTestId('ticker-status-disconnected')).toBeInTheDocument();
     expect(screen.getByTestId('ticker-pause-button')).toBeInTheDocument();
+  });
+
+  it('shows no invented activity or corridor figures with the default stats response', async () => {
+    render(<Dashboard />);
+
+    await waitFor(() => {
+      expect(screen.getByText('No live activity yet')).toBeInTheDocument();
+    });
+
+    expect(screen.queryAllByTestId('live-activity-item')).toHaveLength(0);
+    expect(screen.getByText('No corridor data from the API yet')).toBeInTheDocument();
   });
 });
