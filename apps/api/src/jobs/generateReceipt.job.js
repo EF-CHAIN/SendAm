@@ -124,7 +124,7 @@ const processReceiptJob = async (job, deps = {}) => {
   await send(phoneNumber, `Your PDF receipt (${receipt.receiptId}) is ready:\n${url}\n\nThis link expires in ${hours} hours.`, {
     notification: {
       userId: transaction.userId,
-      type: 'transaction_receipt',
+      type: 'transaction_receipt_pdf',
       referenceType: 'transaction',
       referenceId: transaction.id,
     },
