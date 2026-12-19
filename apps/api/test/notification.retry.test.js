@@ -91,5 +91,7 @@ test('sendTextMessage queues a retry for transient Meta errors and records the n
   assert.equal(queuedJob.name, 'whatsapp-outbound-retry');
   assert.equal(queuedJob.jobName, 'notification.retry');
   assert.equal(queuedJob.data.notificationId, 'n_1');
+  assert.equal(queuedJob.data.reason, 'send_failure');
+  assert.equal(queuedJob.data.attempts, 0);
   assert.equal(notificationStore.get('n_1').status, 'queued');
 });
