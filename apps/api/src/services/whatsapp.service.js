@@ -381,6 +381,7 @@ const sendInteractiveMessage = async (to, interactivePayload, options = {}) => {
         Authorization: `Bearer ${config.whatsapp.token}`,
         'Content-Type': 'application/json',
       },
+      timeout: config.whatsapp.responseTimeoutMs,
     });
 
     const providerMessageId = response.data?.messages?.[0]?.id || null;
