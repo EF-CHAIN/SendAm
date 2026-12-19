@@ -58,7 +58,7 @@ SendAm/
 | Start API / BullMQ worker (watch) | `npm run dev --workspace=apps/api` · `npm run dev:worker --workspace=apps/api` |
 | Lint backend | `npm run lint --workspace=apps/api` |
 | Run Node built-in test suite | `npm run test --workspace=apps/api` |
-| Generate Prisma client | `npm run prisma:generate --workspace=apps/api` |
+| Generate Prisma client | `npm run prisma:generate --workspace=apps/api` (needs `DATABASE_URL` set; no connection is made) |
 | Create/apply local dev migration | `npm run prisma:migrate --workspace=apps/api` |
 | Deploy migrations (advisory-locked) | `npm run prisma:deploy --workspace=apps/api` |
 | Validate / provision production DB | `npm run db:validate --workspace=apps/api` · `npm run db:provision --workspace=apps/api` |
@@ -78,15 +78,36 @@ SendAm/
 
 ### `apps/chat-sim` (`chat-sim`) & `packages/shared` (`@sendam/shared`)
 
-- **`apps/chat-sim`**: `npm run start --workspace=apps/chat-sim` (`android`, `ios`, `web` targets), `npm test --workspace=apps/chat-sim` (Jest), `npm run test:e2e --workspace=apps/chat-sim` (Playwright).
+- **`apps/chat-sim`**: `npm run start --workspace=apps/chat-sim` (`android`, `ios`, `web` targets), `npm test --workspace=apps/chat-sim` (Jest), `npm run test:e2e --workspace=apps/chat-sim` (Playwright). For Expo version specifics, read [`apps/chat-sim/AGENTS.md`](apps/chat-sim/AGENTS.md) first.
 - **`packages/shared`**: `npm run test --workspace=packages/shared` (Vitest).
 
 ### `contracts/*` (Rust / Soroban Cargo Workspace)
 
 ```bash
-cargo test --workspace                                      # Run unit & integration tests across all 7 Soroban crates
-cargo build --workspace --target wasm32-unknown-unknown --release  # Compile optimized Soroban WASM binaries
+stellar contract build    # Build every contract to target/wasm32v1-none/release/*.wasm (stellar-cli v25.2.0+)
+cargo test --workspace    # Run after the build: smart-wallet's tests import its built WASM
 ```
+
+Plain `cargo build` does not work for the contracts. The `soroban-sdk` 29.0.1 build script stops with "soroban-sdk requires stellar-cli v25.2.0+ to build a contract" for `wasm32v1-none`, and refuses `wasm32-unknown-unknown` on Rust 1.82+. `npm run deploy:contracts:testnet` only runs `cargo build` when `target/wasm32v1-none/release/sendam_smart_wallet.wasm` is missing, so build with `stellar contract build` first.
+
+### What CI runs
+
+| Workspace | Workflow → job | Commands |
+|---|---|---|
+| `apps/api` | `ci.yml` → `backend-lint` | `npm run lint --workspace=apps/api` |
+| `apps/api` | `ci.yml` → `api-test-coverage` | fails a PR that changes `apps/api/src/**` without touching `apps/api/test/**` |
+| `apps/api` | `test.yml` → `backend` | `npm run prisma:deploy --workspace=apps/api`, then `npm test` (Postgres 16 service) |
+| `apps/api` | `test.yml` → `database-migrations` | `node --test tests/integration/migrations.test.js` and `npm run db:provision --workspace=apps/api` |
+| `apps/admin` | `ci.yml` → `frontend-lint` | `npm run lint --workspace=apps/admin` |
+| `apps/admin` | `test.yml` → `frontend-build` | `npm run test --workspace=apps/admin`, `npm run build:admin` |
+| `apps/landing` | `ci.yml` → `frontend-lint` | `npm run lint --workspace=apps/landing` |
+| `apps/landing` | `test.yml` → `frontend-build` | `npm run build:landing`, then `node scripts/check-frontend-budgets.js` for both apps |
+| `apps/landing` | `test.yml` → `landing-tests` | `npm run test:landing` |
+| `apps/admin`, `apps/landing` | `test.yml` → `accessibility-audit` | `npm run test:admin`, `npm run test:landing`, `npm run a11y:report -- --strict` |
+| `apps/admin`, `apps/landing` | `visual-test.yml` → `visual-regression` | `npm run test:visual` |
+| `apps/chat-sim` | `test.yml` → `chat-sim-tests` | `npm test --workspace=apps/chat-sim -- --ci` |
+| `packages/shared` | none | run `npm run test:shared` yourself |
+| `contracts/*` | none | run `stellar contract build` and `cargo test --workspace` yourself |
 
 ---
 
@@ -112,3 +133,13 @@ cargo build --workspace --target wasm32-unknown-unknown --release  # Compile opt
   - Admin endpoints in `apps/api/src/routes/admin.routes.js` must enforce `requireAdmin(<permission>)`.
   - Production WhatsApp webhooks must verify `X-Hub-Signature-256` and preserve inbound idempotency.
 - **CI Test Coverage Gate**: Any PR modifying `apps/api/src/**` **must** include corresponding test updates under `apps/api/test/**` (enforced by the `api-test-coverage` job in `.github/workflows/ci.yml`).
+
+## 5. Rules for Every Change
+
+- **Every PR ships tests.** `CONTRIBUTING.md` says PRs without tests for new or changed code are closed unreviewed.
+- **Testnet only.** The API and `scripts/deploy-soroban.js` refuse the public network unless `STELLAR_ALLOW_MAINNET=true` (or `--allow-mainnet`). Develop and test on testnet. Never use real funds.
+- **Never commit `.env` files or keys.** See Zero Secrets in Git above.
+- **Mock data only in dev, behind `VITE_USE_MSW=true`.** `apps/admin` and `apps/landing` start the MSW worker only when `import.meta.env.DEV` is true and `VITE_USE_MSW` is `'true'`. Production builds never serve mock data.
+- **`apps/api/src` changes need a test change.** See the CI Test Coverage Gate above.
+- **Frontend bundle budgets.** After `npm run build:landing` and `npm run build:admin`, `npm run check-budgets` must pass. The limits are in `scripts/bundle-budgets.config.json`.
+- **This file is tested.** `apps/api/test/agentsDoc.test.js` fails when an `npm run` script named here is missing from the matching `package.json`. Update this file when you rename a script.
