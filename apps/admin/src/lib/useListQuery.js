@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 
 // Bridges an admin list page's cursor + filters to the URL so filter state and
@@ -33,49 +33,55 @@ export function useListQuery(filterKeys = []) {
   // link restores the operator to the page they copied.
   const page = Math.max(1, Number(entries.page) || 1);
 
+  // react-router's setSearchParams(fn) hands fn the params of the current
+  // render, not the result of an earlier call in the same event, so two calls
+  // in one click (a date preset sets `from`, then `to`) both start from the
+  // same params and the second drops the first. Chain calls made before the
+  // next render through this ref; once the URL changes, it is ignored.
+  const pending = useRef({ base: null, next: null });
+  const updateParams = (change) => {
+    const start = pending.current.base === searchParams ? pending.current.next : searchParams;
+    const next = new URLSearchParams(start);
+    change(next);
+    pending.current = { base: searchParams, next };
+    setSearchParams(next);
+  };
+
   const setFilter = (key, value) => {
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev);
+    updateParams((next) => {
       if (value) next.set(key, value);
       else next.delete(key);
       // Any filter change invalidates the current cursor window.
       next.delete('after');
       next.delete('before');
       next.delete('page');
-      return next;
     });
   };
 
   const goNext = (cursor) => {
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev);
+    updateParams((next) => {
       next.set('after', cursor);
       next.delete('before');
       const current = Math.max(1, Number(next.get('page')) || 1);
       next.set('page', String(current + 1));
-      return next;
     });
   };
   const goPrev = (cursor) => {
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev);
+    updateParams((next) => {
       next.set('before', cursor);
       next.delete('after');
       const current = Math.max(1, Number(next.get('page')) || 1);
       // Page 1 is the canonical default; keep the URL clean instead of `page=1`.
       if (current > 2) next.set('page', String(current - 1));
       else next.delete('page');
-      return next;
     });
   };
   const resetFilters = () => {
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev);
+    updateParams((next) => {
       for (const key of filterKeys) next.delete(key);
       next.delete('after');
       next.delete('before');
       next.delete('page');
-      return next;
     });
   };
 
