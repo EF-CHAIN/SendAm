@@ -1,18 +1,28 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { isAuthenticated, setToken, removeToken } from "@/lib/auth";
-import { sessionBroadcast, SessionEventType } from "@/lib/sessionBroadcast";
+import { getToken, isAuthenticated, setToken, removeToken } from "@/lib/auth";
+import {
+  sessionBroadcast,
+  SessionEventType,
+  clearSessionTiming,
+  getSessionDeadline,
+  recordActivity,
+  setSessionExpiry,
+} from "@/lib/sessionBroadcast";
 import { adminLogout, renewAdminSession } from "@/lib/adminApi";
 
 const IDLE_TIMEOUT_MS = 15 * 60 * 1000;
-const WARNING_SECONDS = 60;
+// The banner shows this long before the session ends and leaves the page usable.
+const WARNING_MS = 2 * 60 * 1000;
+const ACTIVITY_EVENTS = ["mousemove", "mousedown", "keydown", "touchstart", "scroll"];
+
+const formatCountdown = (seconds) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 
 export default function ProtectedRoute({ children }) {
   const navigate = useNavigate();
   const [authed, setAuthed] = useState(() => isAuthenticated());
-  const [showWarning, setShowWarning] = useState(false);
-  const [countdown, setCountdown] = useState(WARNING_SECONDS);
-  const [lastActivityAt, setLastActivityAt] = useState(0);
+  // Seconds left once inside the warning window, otherwise null.
+  const [warningSeconds, setWarningSeconds] = useState(null);
 
   useEffect(() => {
     // Synchronize authentication status with localStorage and other tabs.
@@ -40,32 +50,12 @@ export default function ProtectedRoute({ children }) {
   }, [authed, navigate]);
 
   useEffect(() => {
-    if (!authed || showWarning) return undefined;
+    if (!authed) return undefined;
 
-    const idleTimer = window.setTimeout(() => {
-      setCountdown(WARNING_SECONDS);
-      setShowWarning(true);
-    }, IDLE_TIMEOUT_MS);
-    const onActivity = () => setLastActivityAt(Date.now());
-    const events = ["mousemove", "mousedown", "keydown", "touchstart", "scroll"];
-    events.forEach((eventName) => window.addEventListener(eventName, onActivity, { passive: true }));
-
-    return () => {
-      window.clearTimeout(idleTimer);
-      events.forEach((eventName) => window.removeEventListener(eventName, onActivity));
-    };
-  }, [authed, lastActivityAt, showWarning]);
-
-  useEffect(() => {
-    if (!showWarning) return undefined;
-    const interval = window.setInterval(() => {
-      setCountdown((seconds) => Math.max(0, seconds - 1));
-    }, 1000);
-    return () => window.clearInterval(interval);
-  }, [showWarning]);
-
-  useEffect(() => {
-    if (!showWarning || countdown > 0) return undefined;
+    // Opening an admin page is activity, and it replaces any timestamp left
+    // over from an earlier session.
+    recordActivity({ force: true });
+    let expiring = false;
 
     const expireSession = async () => {
       try {
@@ -74,22 +64,50 @@ export default function ProtectedRoute({ children }) {
         // Clear the local session even if the server is unreachable.
       } finally {
         removeToken();
+        clearSessionTiming();
         setAuthed(false);
         navigate("/login", { replace: true });
       }
     };
-    expireSession();
-    return undefined;
-  }, [countdown, navigate, showWarning]);
+
+    // Every tab reads the same deadline, so activity in one tab keeps the
+    // others signed in and they all warn and expire together.
+    const checkDeadline = () => {
+      if (expiring) return;
+      const remaining = getSessionDeadline(getToken(), IDLE_TIMEOUT_MS) - Date.now();
+      if (remaining <= 0) {
+        expiring = true;
+        setWarningSeconds(null);
+        expireSession();
+        return;
+      }
+      setWarningSeconds(remaining <= WARNING_MS ? Math.ceil(remaining / 1000) : null);
+    };
+
+    const onActivity = () => recordActivity();
+    ACTIVITY_EVENTS.forEach((eventName) => window.addEventListener(eventName, onActivity, { passive: true }));
+    const interval = window.setInterval(checkDeadline, 1000);
+    const unsubscribe = sessionBroadcast.subscribe((type) => {
+      if (type === SessionEventType.TOKEN_REFRESH) checkDeadline();
+    });
+
+    return () => {
+      window.clearInterval(interval);
+      ACTIVITY_EVENTS.forEach((eventName) => window.removeEventListener(eventName, onActivity));
+      unsubscribe();
+    };
+  }, [authed, navigate]);
 
   const stayLoggedIn = async () => {
     try {
-      await renewAdminSession();
-      setShowWarning(false);
-      setCountdown(WARNING_SECONDS);
-      setLastActivityAt(Date.now());
+      const session = await renewAdminSession();
+      setSessionExpiry(session?.token, session?.expiresAt);
+      recordActivity({ force: true });
+      setWarningSeconds(null);
+      sessionBroadcast.broadcast(SessionEventType.TOKEN_REFRESH, { expiresAt: session?.expiresAt ?? null });
     } catch {
       removeToken();
+      clearSessionTiming();
       setAuthed(false);
       navigate("/login", { replace: true });
     }
@@ -100,28 +118,28 @@ export default function ProtectedRoute({ children }) {
   return (
     <>
       {children}
-      {showWarning && (
+      {warningSeconds !== null && (
         <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="idle-session-title"
-          aria-describedby="idle-session-description"
-          className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/50 p-4"
+          role="region"
+          aria-labelledby="session-expiry-title"
+          data-testid="session-expiry-banner"
+          className="fixed inset-x-0 bottom-0 z-[1000] flex flex-wrap items-center justify-between gap-3 border-t border-amber-300 bg-amber-50 px-4 py-3 text-slate-900 shadow-lg"
         >
-          <div className="w-full max-w-md rounded-xl bg-white p-6 text-slate-900 shadow-xl">
-            <h2 id="idle-session-title" className="text-lg font-semibold">Still there?</h2>
-            <p id="idle-session-description" className="mt-2">
-              You have been inactive. For your security, you will be logged out in{" "}
-              <strong aria-live="polite">{countdown}</strong> seconds.
+          <div>
+            <p id="session-expiry-title" role="alert" className="font-semibold">
+              Your session is about to end.
             </p>
-            <button
-              type="button"
-              onClick={stayLoggedIn}
-              className="mt-5 rounded-lg bg-slate-900 px-4 py-2 font-medium text-white"
-            >
-              Stay Logged In
-            </button>
+            <p className="text-sm">
+              You will be logged out in <strong>{formatCountdown(warningSeconds)}</strong>. Activity in any admin tab keeps you signed in.
+            </p>
           </div>
+          <button
+            type="button"
+            onClick={stayLoggedIn}
+            className="rounded-lg bg-slate-900 px-4 py-2 font-medium text-white"
+          >
+            Stay Logged In
+          </button>
         </div>
       )}
     </>
