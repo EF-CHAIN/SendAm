@@ -86,7 +86,7 @@ const formatAmountByLocale = (amountStr, currencyOrAsset = 'USDC', locale = 'en'
 
   try {
     // If it's a recognized ISO fiat currency, format with Intl.NumberFormat
-    if (['USD', 'EUR', 'GBP', 'NGN'].includes(currencyOrAsset.toUpperCase())) {
+    if (['USD', 'EUR', 'GBP', 'NGN', 'GHS', 'KES'].includes(currencyOrAsset.toUpperCase())) {
       return new Intl.NumberFormat(targetLocale, {
         style: 'currency',
         currency: currencyOrAsset.toUpperCase(),
