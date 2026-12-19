@@ -679,7 +679,7 @@ const submitPayment = async ({
             uncertain = true;
             if (hash) {
               try {
-                const found = await server.transactions().transactionHash(hash).call();
+                const found = await server.transactions().transaction(hash).call();
                 if (found) {
                   logger.info(`Recovered seemingly-timed-out payment ${hash} via Horizon lookup.`);
                   return {
@@ -706,7 +706,7 @@ const submitPayment = async ({
           if (isBadSequence(error)) {
             if (hash) {
               try {
-                const found = await server.transactions().transactionHash(hash).call();
+                const found = await server.transactions().transaction(hash).call();
                 if (found) {
                   logger.info(`Recovered tx_bad_seq payment ${hash} via Horizon lookup.`);
                   return {
@@ -817,7 +817,7 @@ const establishTrustline = async ({ secretKey, signer, assetCode }) => {
         if (isHorizonWriteUncertain(error)) {
           if (hash) {
             try {
-              const found = await server.transactions().transactionHash(hash).call();
+              const found = await server.transactions().transaction(hash).call();
               if (found) {
                 return {
                   established: true,
@@ -839,7 +839,7 @@ const establishTrustline = async ({ secretKey, signer, assetCode }) => {
         if (isBadSequence(error)) {
           if (hash) {
             try {
-              const found = await server.transactions().transactionHash(hash).call();
+              const found = await server.transactions().transaction(hash).call();
               if (found) {
                 return {
                   established: true,
