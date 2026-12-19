@@ -299,6 +299,38 @@ describe('whatsapp/interactivePayloads', () => {
       assert.equal(parseInteractiveInbound({ type: 'interactive' }), null);
       assert.equal(parseInteractiveInbound({ type: 'interactive', interactive: {} }), null);
     });
+
+    it('parses a template quick-reply button (type: button) using its payload', () => {
+      const parsed = parseInteractiveInbound({
+        from: '2348012345678',
+        id: 'wamid.tpl1',
+        timestamp: '1700000000',
+        type: 'button',
+        button: { payload: 'CHECK_BALANCE', text: 'Check balance' },
+      });
+      assert.deepEqual(parsed, {
+        type: 'template_button',
+        id: 'CHECK_BALANCE',
+        title: 'Check balance',
+        payload: 'CHECK_BALANCE',
+      });
+    });
+
+    it('falls back to the button text when a template button has no payload', () => {
+      assert.deepEqual(parseInteractiveInbound({ type: 'button', button: { text: 'Stop' } }), {
+        type: 'template_button',
+        id: 'Stop',
+        title: 'Stop',
+        payload: 'Stop',
+      });
+    });
+
+    it('returns null for a template button without a usable payload or text', () => {
+      assert.equal(parseInteractiveInbound({ type: 'button' }), null);
+      assert.equal(parseInteractiveInbound({ type: 'button', button: {} }), null);
+      assert.equal(parseInteractiveInbound({ type: 'button', button: { payload: '', text: '  ' } }), null);
+      assert.equal(parseInteractiveInbound({ type: 'button', button: { payload: 42 } }), null);
+    });
   });
 
   describe('webhook.validator with interactive messages', () => {
