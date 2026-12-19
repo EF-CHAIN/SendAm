@@ -252,6 +252,171 @@ If a mainnet deployment needs to be rolled back:
   (concurrent transaction conflict). All other failures are terminal and
   surfaced with human-readable messages.
 
+## Protocol 30 Soroban contract deployment & upgrade rehearsal
+
+SendAm's Soroban workspace (`Cargo.toml`, `soroban-sdk = "29.0.1"`) compiles to the `wasm32v1-none` target and deploys through `scripts/deploy-soroban.js` alongside `stellar-cli` (`stellar`). Always complete a full rehearsal on **Testnet** before running any **Mainnet** deploy or upgrade.
+
+> **Key separation warning (Testnet vs Mainnet):**
+> - Never reuse a Testnet deployer or contract admin key on Mainnet, and never import a Mainnet secret seed into a developer workstation's Testnet identity store.
+> - Prefer `SOROBAN_DEPLOYER_SECRET_KEY` injected from a secret manager (or a hardware/named `stellar keys` identity) over passing `--secret-key` as a CLI argument, which exposes the key in shell history and process lists.
+> - Never commit `.env` files or raw Stellar secret seeds (`S...`); CI enforces `.gitleaks.toml` across git history.
+
+### 1. CLI flags and environment variables (`scripts/deploy-soroban.js`)
+
+| Flag | Environment variable | Default / Notes |
+|---|---|---|
+| `--network <testnet\|mainnet\|public>` | `SOROBAN_NETWORK` / `STELLAR_NETWORK` | `testnet`. Mainnet (`mainnet` or `public`) is rejected unless `--allow-mainnet` or `STELLAR_ALLOW_MAINNET=true` is also set. |
+| `--rpc-url <url>` | `SOROBAN_RPC_URL` | `https://soroban-testnet.stellar.org` (testnet) or `https://mainnet.sorobanrpc.com` (public), from `apps/api/src/config/soroban.js`. |
+| `--wasm <path>` | `SOROBAN_WASM_PATH` | `target/wasm32v1-none/release/sendam_smart_wallet.wasm` |
+| `--env <path>` | `SOROBAN_ENV_PATH` | `apps/api/.env` (updated in place with StrKey-validated contract IDs and WASM hash) |
+| `--secret-key <key>` | `SOROBAN_DEPLOYER_SECRET_KEY` | Deployer signing key. Omit (or pass `--dry-run`) to derive deterministic offline IDs without submitting transactions. |
+| `--allow-mainnet` | `STELLAR_ALLOW_MAINNET=true` | Required safety gate for Mainnet/Public deploys. |
+| `--skip-build` | — | Skip `cargo build --target wasm32v1-none --release`. |
+| `--skip-optimize` | — | Skip `soroban contract optimize` / `stellar contract optimize`. |
+| `--dry-run` | — | Validate network profile and compute deterministic IDs/hashes without submitting on-chain transactions. |
+
+`deployContractToNetwork()` also queries the remote RPC node's `getNetwork()` and aborts if its passphrase disagrees with the target network (`Test SDF Network ; September 2015` vs `Public Global Stellar Network ; September 2015`).
+
+### 2. Build, optimize, and dry-run locally
+
+```bash
+# 1. Run contract tests and compile the release WASM binary
+cargo test --workspace
+cargo build --target wasm32v1-none --release
+
+# 2. Optimize the compiled WASM (matches scripts/deploy-soroban.js)
+stellar contract optimize \
+  --wasm target/wasm32v1-none/release/sendam_smart_wallet.wasm \
+  --wasm-out target/wasm32v1-none/release/sendam_smart_wallet.optimized.wasm
+
+# 3. Rehearse the pipeline offline (writes deterministic values to a scratch env file)
+node scripts/deploy-soroban.js \
+  --network testnet \
+  --skip-build \
+  --dry-run \
+  --env /tmp/sendam-testnet-dryrun.env
+```
+
+### 3. Deploy to Testnet (rehearsal) and Mainnet
+
+**Testnet rehearsal** (using a dedicated funded Testnet key):
+
+```bash
+export SOROBAN_DEPLOYER_SECRET_KEY="<testnet-deployer-secret>"
+npm run deploy:contracts:testnet
+# Equivalent explicit invocation:
+node scripts/deploy-soroban.js \
+  --network testnet \
+  --rpc-url https://soroban-testnet.stellar.org \
+  --wasm target/wasm32v1-none/release/sendam_smart_wallet.wasm \
+  --env apps/api/.env
+```
+
+**Mainnet deployment** (only after Testnet rehearsal, WASM verification, and change approval — using a separate Mainnet deployer key):
+
+```bash
+export SOROBAN_DEPLOYER_SECRET_KEY="<mainnet-deployer-secret>"
+export STELLAR_ALLOW_MAINNET=true
+node scripts/deploy-soroban.js \
+  --network mainnet \
+  --allow-mainnet \
+  --rpc-url https://mainnet.sorobanrpc.com \
+  --wasm target/wasm32v1-none/release/sendam_smart_wallet.wasm \
+  --env /path/to/mainnet-deploy.env
+```
+
+On success, `scripts/deploy-soroban.js` prints JSON containing `contractId` and `wasmHash` and updates `STELLAR_NETWORK`, `SOROBAN_NETWORK`, `SOROBAN_NETWORK_PASSPHRASE`, `SOROBAN_RPC_URL`, `SOROBAN_SMART_WALLET_FACTORY_ID`, and `SOROBAN_SMART_WALLET_WASM_HASH` in the target `--env` file.
+
+### 4. WASM hash verification
+
+Verify that the bytecode live on-ledger matches the optimized local artifact bit-for-bit before enabling traffic:
+
+```bash
+# Local SHA-256 of the optimized artifact (must match SOROBAN_SMART_WALLET_WASM_HASH)
+sha256sum target/wasm32v1-none/release/sendam_smart_wallet.optimized.wasm
+
+# Fetch the deployed WASM from the ledger and compare hashes
+stellar contract fetch \
+  --id "<CONTRACT_ID>" \
+  --network testnet \
+  --out-file /tmp/deployed.wasm
+sha256sum /tmp/deployed.wasm
+```
+
+Replace `--network testnet` with `--network mainnet` when verifying a Mainnet contract. Both SHA-256 digests and `SOROBAN_SMART_WALLET_WASM_HASH` must be identical.
+
+### 5. TTL extension (state archival hygiene)
+
+Soroban contract instances, WASM bytecode entries, and persistent storage entries expire if their TTL lapses. In addition to the in-contract `extend_ttl` calls in `contracts/escrow`, `contracts/settlement`, and `contracts/attestation`, operators should proactively extend both the contract instance and its uploaded WASM code entry during deployment and scheduled maintenance:
+
+```bash
+# Extend contract instance + code TTL (use --network mainnet for production)
+stellar contract extend \
+  --id "<CONTRACT_ID>" \
+  --source-account "<OPERATOR_IDENTITY>" \
+  --network testnet \
+  --durability persistent \
+  --ledgers-to-extend 535680
+
+# Extend the uploaded WASM bytecode entry directly (especially before upgrades or rollbacks)
+stellar contract extend \
+  --wasm-hash "<WASM_HASH_HEX>" \
+  --source-account "<OPERATOR_IDENTITY>" \
+  --network testnet \
+  --ledgers-to-extend 535680
+```
+
+### 6. Timelocked upgrade rehearsal (`UpgradeManager`) and rollback
+
+Contracts using `contracts/common/src/upgrade.rs` (`UpgradeManager`) enforce a **48-hour timelock** (`TIMELOCK_DELAY_SECONDS = 172_800`) between proposing a new WASM hash and executing `update_current_contract_wasm`:
+
+```bash
+# 1. Upload the new optimized WASM and record the returned 64-hex WASM hash
+stellar contract upload \
+  --wasm target/wasm32v1-none/release/sendam_smart_wallet.optimized.wasm \
+  --source-account "<ADMIN_IDENTITY>" \
+  --network testnet
+
+# 2. Propose the upgrade (starts the 48-hour timelock; emits `propose` event)
+stellar contract invoke \
+  --id "<CONTRACT_ID>" \
+  --source-account "<ADMIN_IDENTITY>" \
+  --network testnet \
+  -- propose_upgrade \
+  --admin "<ADMIN_G_ADDRESS>" \
+  --new_wasm_hash "<NEW_WASM_HASH_HEX>"
+
+# 3. Inspect the pending proposal (verify new_wasm_hash and unlock_at)
+stellar contract invoke \
+  --id "<CONTRACT_ID>" \
+  --source-account "<ADMIN_IDENTITY>" \
+  --network testnet \
+  -- get_pending_upgrade
+
+# 4. After unlock_at has passed, execute the upgrade
+stellar contract invoke \
+  --id "<CONTRACT_ID>" \
+  --source-account "<ADMIN_IDENTITY>" \
+  --network testnet \
+  -- upgrade \
+  --admin "<ADMIN_G_ADDRESS>" \
+  --new_wasm_hash "<NEW_WASM_HASH_HEX>"
+```
+
+**Rollback steps:**
+
+1. **Before the timelock executes:** cancel the pending proposal immediately so it can never be executed:
+   ```bash
+   stellar contract invoke \
+     --id "<CONTRACT_ID>" \
+     --source-account "<ADMIN_IDENTITY>" \
+     --network testnet \
+     -- cancel_upgrade \
+     --admin "<ADMIN_G_ADDRESS>"
+   ```
+2. **Rolling back a fresh contract instance deploy (before cutover or after cutover):** point `SOROBAN_SMART_WALLET_FACTORY_ID` and `SOROBAN_SMART_WALLET_WASM_HASH` in `apps/api/.env` (or your runtime secret store) back to the previous known-good `C...` contract ID and WASM hash, restart the API and BullMQ workers, and confirm `resolveSorobanConfig()` reports zero `problems`.
+3. **Rolling back an already-executed in-place WASM upgrade:** first extend the previous WASM hash's TTL (`stellar contract extend --wasm-hash "<PREVIOUS_WASM_HASH_HEX>" ...`, or re-upload the previous verified `.optimized.wasm` if archived), then submit `propose_upgrade` and (after the 48-hour timelock) `upgrade` back to `<PREVIOUS_WASM_HASH_HEX>`. Never attempt to bypass the timelock or mix Testnet and Mainnet artifacts during incident recovery.
+
 ## Ecosystem terms you'll see in discussions
 
 - **Anchor** — a regulated business bridging Stellar assets and bank money
