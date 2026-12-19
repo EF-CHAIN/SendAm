@@ -1,5 +1,5 @@
 import { act, create } from 'react-test-renderer';
-import { Alert, BackHandler } from 'react-native';
+import { Alert, BackHandler, Platform } from 'react-native';
 import ChatScreen from '../ChatScreen';
 import EmojiPicker from '../EmojiPicker';
 
@@ -176,4 +176,85 @@ it('closes the picker when voice recording starts and cancels recording cleanly'
   expect(renderer.root.findByProps({ testID: 'audio-recording-bar' })).toBeTruthy();
   await act(async () => renderer.root.findByProps({ testID: 'cancel-recording-button' }).props.onPress());
   expect(renderer.root.findAllByProps({ testID: 'audio-recording-bar' })).toHaveLength(0);
+});
+
+// #1183: the category tabs follow the WAI-ARIA tabs pattern on web.
+describe('category tabs keyboard (web)', () => {
+  const originalOS = Platform.OS;
+  const originalDocument = global.document;
+  let picker;
+  let focused;
+  const tab = label => picker.root.findByProps({ accessibilityRole: 'tab', accessibilityLabel: label });
+  const selected = () => ['Smileys', 'Currency', 'Flags'].filter(label => tab(label).props.accessibilityState.selected);
+  const key = async (label, name) => {
+    const event = { key: name, preventDefault: jest.fn() };
+    await act(async () => tab(label).props.onKeyDown(event));
+    return event;
+  };
+
+  beforeEach(async () => {
+    Platform.OS = 'web';
+    // The picker listens for Escape on document when on web.
+    if (!global.document) global.document = { addEventListener: jest.fn(), removeEventListener: jest.fn() };
+    focused = [];
+    await act(async () => {
+      picker = create(<EmojiPicker onSelect={jest.fn()} onClose={jest.fn()} bottom={0} maxHeight={400} />);
+    });
+    // Each tab's ref is the View inside its Pressable. The React Native mock
+    // shares one focus mock across Views, so give each its own.
+    for (const label of ['Smileys', 'Currency', 'Flags']) {
+      const view = picker.root.findAll(node => node.props.accessibilityLabel === label && typeof node.instance?.focus === 'function')[0].instance;
+      view.focus = () => focused.push(label);
+    }
+  });
+
+  afterEach(async () => {
+    await act(async () => picker.unmount());
+    Platform.OS = originalOS;
+    global.document = originalDocument;
+  });
+
+  it('keeps one tab stop, on the selected category', () => {
+    expect(tab('Smileys').props.focusable).toBe(true);
+    expect(tab('Currency').props.focusable).toBe(false);
+    expect(tab('Flags').props.focusable).toBe(false);
+  });
+
+  it('moves selection and focus with the arrow keys, wrapping at both ends', async () => {
+    const right = await key('Smileys', 'ArrowRight');
+    expect(right.preventDefault).toHaveBeenCalled();
+    expect(selected()).toEqual(['Currency']);
+    expect(focused.at(-1)).toBe('Currency');
+    expect(tab('Currency').props.focusable).toBe(true);
+    expect(picker.root.findByProps({ accessibilityLabel: 'Insert Naira symbol' })).toBeTruthy();
+
+    await key('Currency', 'ArrowRight');
+    await key('Flags', 'ArrowRight');
+    expect(selected()).toEqual(['Smileys']);
+
+    await key('Smileys', 'ArrowLeft');
+    expect(selected()).toEqual(['Flags']);
+    expect(focused.at(-1)).toBe('Flags');
+  });
+
+  it('jumps with Home and End and leaves other keys alone', async () => {
+    await key('Smileys', 'End');
+    expect(selected()).toEqual(['Flags']);
+    await key('Flags', 'Home');
+    expect(selected()).toEqual(['Smileys']);
+
+    const other = await key('Smileys', 'Enter');
+    expect(other.preventDefault).not.toHaveBeenCalled();
+    expect(selected()).toEqual(['Smileys']);
+  });
+
+  it('clears an active search when the arrow keys change category', async () => {
+    await act(async () => picker.root.findByProps({ accessibilityLabel: 'Search emojis' }).props.onChangeText('naira'));
+    expect(selected()).toEqual([]);
+
+    await key('Smileys', 'ArrowRight');
+
+    expect(picker.root.findByProps({ accessibilityLabel: 'Search emojis' }).props.value).toBe('');
+    expect(selected()).toEqual(['Currency']);
+  });
 });
