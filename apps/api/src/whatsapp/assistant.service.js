@@ -551,7 +551,6 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
     await resetUnrecognizedCount({ prisma: db, user });
     return;
   }
-  if (normalized.startsWith('contact:')) return;
 
   // Regional KYC automated prompts and verification for Ghana & Kenya (#983)
   const { handleRegionalKycPrompt } = require('../compliance/providers/ghanaKenyaKyc');
@@ -700,6 +699,18 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
       await notify(phoneNumber, `How much would you like to send to ${candidateRecipient}? (e.g. 50 or 50 XLM)`);
       return;
     }
+  }
+
+  // Stale interactive button/list taps whose pending state is already gone (#1257).
+  // Answer once without incrementing the unrecognized-message handoff counter.
+  if (
+    normalized === 'confirm_payment'
+    || normalized === 'cancel_payment'
+    || normalized.startsWith('disambiguate:')
+    || normalized.startsWith('contact:')
+  ) {
+    await notify(phoneNumber, t('request_expired', {}, locale));
+    return;
   }
 
   const handoff = await handoffUnrecognizedMessage({ prisma: db, user });
