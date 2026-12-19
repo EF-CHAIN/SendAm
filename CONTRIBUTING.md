@@ -6,6 +6,8 @@ Contributions are welcome across product, engineering, documentation, testing, s
 
 By participating in this project you agree to abide by our [Code of Conduct](CODE_OF_CONDUCT.md).
 
+How to install, run and test each workspace, and which CI job covers it, is in [`AGENTS.md`](AGENTS.md).
+
 ## Project Scope
 ## Project Scope
 
