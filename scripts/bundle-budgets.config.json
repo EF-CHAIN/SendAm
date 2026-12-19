@@ -11,8 +11,19 @@
         "maxEntryChunkKb": 250,
         "gzip": {
           "totalJsKb": 150,
-          "totalCssKb": 11
-        }
+          "totalCssKb": 11,
+          "maxChunkKb": 80
+        },
+        "brotli": {
+          "totalJsKb": 138,
+          "totalCssKb": 9.5,
+          "maxChunkKb": 70
+        },
+        "heroImages": {
+          "pathPrefix": "img/hero-",
+          "maxKb": 25
+        },
+        "maxPreloadFontKb": 55
       }
     },
     "admin": {
@@ -26,7 +37,13 @@
         "maxEntryChunkKb": 250,
         "gzip": {
           "totalJsKb": 830,
-          "totalCssKb": 10
+          "totalCssKb": 10,
+          "maxChunkKb": 425
+        },
+        "brotli": {
+          "totalJsKb": 760,
+          "totalCssKb": 8.7,
+          "maxChunkKb": 390
         }
       }
     }
