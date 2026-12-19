@@ -6,6 +6,7 @@ const config = require('../config/env');
 const logger = require('../utils/logger');
 const { increment, setGauge } = require('../observability/metrics');
 const { outboundHeaders } = require('../observability/context');
+const { t } = require('../i18n/messages');
 
 const getDefaultPrisma = () => {
   try {
@@ -86,6 +87,31 @@ const isTerminalSep24Status = (status) =>
 const isKnownSep24Status = (status) =>
   SEP24_STATUSES.includes(String(status || '').trim().toLowerCase());
 
+// Statuses that produce a customer alert; each has a `sep24_<status>` key in
+// i18n/messages.js (en, fr, es) — #1316.
+const SEP24_NOTIFIED_STATUSES = Object.freeze([
+  'pending_user_transfer_start',
+  'pending_user_transfer_complete',
+  'pending_trust',
+  'pending_user',
+  'pending_external',
+  'pending_anchor',
+  'pending_stellar',
+  'completed',
+  'refunded',
+  'expired',
+  'error',
+  'no_market',
+  'too_small',
+  'too_large',
+]);
+
+/**
+ * Customer-facing text for a SEP-24 status change, in the customer's locale
+ * (falls back to en). Amounts, references, anchor messages and links are
+ * passed through unchanged; only the surrounding wording is translated.
+ * Returns null for statuses that do not notify.
+ */
 const formatSep24StatusMessage = ({
   anchorStatus,
   kind = 'deposit',
@@ -95,50 +121,23 @@ const formatSep24StatusMessage = ({
   message,
   moreInfoUrl,
   stellarTransactionId,
+  locale = 'en',
 } = {}) => {
   const status = String(anchorStatus || '').trim().toLowerCase();
-  if (!status || status === 'incomplete') return null;
+  if (!SEP24_NOTIFIED_STATUSES.includes(status)) return null;
 
-  const actionLabel = String(kind).toLowerCase().includes('withdraw') ? 'withdrawal' : 'deposit';
-  const amountText = amount ? `${amount} ${assetCode}` : assetCode;
-  const refText = anchorTransactionId ? ` (Ref: ${anchorTransactionId})` : '';
-  const detailText = message ? `: ${message}` : '';
-  const linkText = moreInfoUrl ? ` Details: ${moreInfoUrl}` : '';
+  const isWithdrawal = String(kind).toLowerCase().includes('withdraw');
+  const params = {
+    action: t(isWithdrawal ? 'sep24_action_withdrawal' : 'sep24_action_deposit', {}, locale),
+    amount: amount ? `${amount} ${assetCode}` : assetCode,
+    asset: assetCode,
+    ref: anchorTransactionId ? t('sep24_ref', { id: anchorTransactionId }, locale) : '',
+    detail: message ? t('sep24_detail', { message }, locale) : '',
+    link: moreInfoUrl ? t('sep24_link', { url: moreInfoUrl }, locale) : '',
+    stellarTx: stellarTransactionId ? t('sep24_stellar_tx', { id: stellarTransactionId }, locale) : '',
+  };
 
-  switch (status) {
-    case 'pending_user_transfer_start':
-      return `Action needed: please send your ${amountText} to complete your ${actionLabel}${refText}.${linkText}`;
-    case 'pending_user_transfer_complete':
-      return `Transfer received: your ${amountText} ${actionLabel} is now being processed${refText}.`;
-    case 'pending_trust':
-      return `Action needed: please establish a trustline for ${assetCode} to receive your ${amountText} ${actionLabel}${refText}.`;
-    case 'pending_user':
-      return `Action required: our partner needs additional confirmation for your ${amountText} ${actionLabel}${refText}.${detailText}${linkText}`;
-    case 'pending_external':
-      return `Update: your ${amountText} ${actionLabel} is awaiting external payment rail confirmation${refText}.`;
-    case 'pending_anchor':
-      return `Update: your ${amountText} ${actionLabel} is being processed by our anchor partner${refText}.`;
-    case 'pending_stellar':
-      return `Update: your ${amountText} ${actionLabel} is settling on the Stellar network${refText}.`;
-    case 'completed':
-      return `Your ${amountText} ${actionLabel} has been completed${refText}.${
-        stellarTransactionId ? ` Stellar tx: ${stellarTransactionId}.` : ''
-      }`;
-    case 'refunded':
-      return `Your ${amountText} ${actionLabel} has been refunded${refText}${detailText}.`;
-    case 'expired':
-      return `Your ${amountText} ${actionLabel} session has expired${refText}. Please start a new request when ready.`;
-    case 'error':
-      return `Your ${amountText} ${actionLabel} failed${refText}${detailText}. Please contact support if funds were debited.`;
-    case 'no_market':
-      return `Your ${amountText} ${actionLabel} could not be completed because the market is currently unavailable${refText}.`;
-    case 'too_small':
-      return `Your ${amountText} ${actionLabel} failed because the amount is below the minimum limit${refText}.`;
-    case 'too_large':
-      return `Your ${amountText} ${actionLabel} failed because the amount exceeds the maximum limit${refText}.`;
-    default:
-      return null;
-  }
+  return t(`sep24_${status}`, params, locale);
 };
 
 const fetchAnchorTransaction = async ({
@@ -369,6 +368,8 @@ const applySep24StatusUpdate = async ({
     || null;
 
   const notificationText = formatSep24StatusMessage({
+    // Same resolution as the WhatsApp assistant: the user's saved locale, else en.
+    locale: transaction.user?.locale || 'en',
     anchorStatus: nextAnchorStatus,
     kind,
     amount: amountOut || amountIn || (transaction.amount && transaction.amount !== '0' ? transaction.amount : null),
@@ -518,7 +519,7 @@ const runSep24PollSweep = async (deps = {}) => {
         status: { in: ['pending', 'processing'] },
       },
       include: {
-        user: { select: { id: true, phoneNumber: true } },
+        user: { select: { id: true, phoneNumber: true, locale: true } },
       },
       orderBy: { updatedAt: 'asc' },
       take: batchSize,

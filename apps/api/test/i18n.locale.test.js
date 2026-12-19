@@ -34,3 +34,86 @@ test('formatDateByLocale produces localized date string', () => {
   assert.equal(typeof enFormatted, 'string');
   assert.equal(typeof frFormatted, 'string');
 });
+
+// #1316: deposit and SEP-24 anchor status alerts.
+const { catalog, SUPPORTED_LOCALES } = require('../src/i18n/messages');
+
+const BACKGROUND_ALERT_KEYS = [
+  'deposit_received',
+  'deposit_value_hint',
+  'deposit_unrecognized_issuer',
+  'sep24_action_deposit',
+  'sep24_action_withdrawal',
+  'sep24_ref',
+  'sep24_detail',
+  'sep24_link',
+  'sep24_stellar_tx',
+  'sep24_pending_user_transfer_start',
+  'sep24_pending_user_transfer_complete',
+  'sep24_pending_trust',
+  'sep24_pending_user',
+  'sep24_pending_external',
+  'sep24_pending_anchor',
+  'sep24_pending_stellar',
+  'sep24_completed',
+  'sep24_refunded',
+  'sep24_expired',
+  'sep24_error',
+  'sep24_no_market',
+  'sep24_too_small',
+  'sep24_too_large',
+];
+
+const placeholders = (text) => [...text.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
+
+test('every deposit and SEP-24 alert key exists in en, fr and es with the same placeholders', () => {
+  assert.deepEqual(SUPPORTED_LOCALES, ['en', 'fr', 'es']);
+  for (const key of BACKGROUND_ALERT_KEYS) {
+    const en = catalog.en[key];
+    assert.equal(typeof en, 'string', `en.${key} is missing`);
+    for (const locale of ['fr', 'es']) {
+      const text = catalog[locale][key];
+      assert.equal(typeof text, 'string', `${locale}.${key} is missing`);
+      assert.ok(text.trim().length > 0, `${locale}.${key} is empty`);
+      assert.deepEqual(placeholders(text), placeholders(en), `${locale}.${key} placeholders differ from en`);
+    }
+  }
+});
+
+test('fr and es are actually translated for the alert sentences (not copied from en)', () => {
+  // Punctuation-only fragments may legitimately match English.
+  const sentences = BACKGROUND_ALERT_KEYS.filter((key) => !['deposit_value_hint', 'sep24_detail'].includes(key));
+  for (const key of sentences) {
+    for (const locale of ['fr', 'es']) {
+      assert.notEqual(catalog[locale][key], catalog.en[key], `${locale}.${key} is identical to en`);
+    }
+  }
+});
+
+test('every locale has exactly the keys en has', () => {
+  const enKeys = Object.keys(catalog.en).sort();
+  for (const locale of SUPPORTED_LOCALES) {
+    assert.deepEqual(Object.keys(catalog[locale]).sort(), enKeys, `${locale} keys differ from en`);
+  }
+});
+
+test('t interpolates in a single pass, so a value containing {name} is kept literally', () => {
+  assert.equal(
+    t('sep24_refunded', { amount: '5 USDC', action: 'deposit', ref: '', detail: ': see {ref}' }, 'en'),
+    'Your 5 USDC deposit has been refunded: see {ref}.',
+  );
+  // A placeholder with no matching param is left as is; null/undefined become ''.
+  assert.equal(t('deposit_received', { amount: '1', asset: 'XLM' }, 'en'), 'You received 1 XLM{hint}.');
+  assert.equal(t('deposit_received', { amount: '1', asset: 'XLM', hint: null }, 'en'), 'You received 1 XLM.');
+});
+
+test('formatAmountByLocale accepts fiat overrides for a rounded value hint', () => {
+  const hint = { minimumFractionDigits: 0, maximumFractionDigits: 0, currencyDisplay: 'narrowSymbol' };
+  assert.equal(formatAmountByLocale(31000, 'NGN', 'en', hint), '₦31,000');
+  assert.equal(formatAmountByLocale(250, 'GHS', 'en', hint), 'GH₵250');
+  assert.equal(formatAmountByLocale(31000, 'NGN', 'fr', hint), '31 000 ₦');
+  // Defaults are unchanged for existing callers.
+  assert.equal(formatAmountByLocale('1000.50', 'USD', 'en'), '$1,000.50');
+  // Numbers (not only strings) are accepted for crypto assets too.
+  assert.equal(formatAmountByLocale(500, 'XLM', 'en'), '500 XLM');
+});
