@@ -342,13 +342,31 @@ const buildInteractiveMessage = (to, interactivePayload) => {
 
 /**
  * Parses and extracts callback payload from an inbound WhatsApp message.
- * Supports both button_reply (Quick Reply) and list_reply (List Menu).
+ * Supports button_reply (Quick Reply) and list_reply (List Menu) on session
+ * messages, and template quick-reply buttons (`type: 'button'`), which Meta
+ * delivers as `{ type: 'button', button: { payload, text } }`.
  *
  * @param {object} message - Inbound message object from Meta webhook change.
- * @returns {{type: 'button_reply'|'list_reply', id: string, title: string, description?: string, payload: string}|null}
+ * @returns {{type: 'button_reply'|'list_reply'|'template_button', id: string, title: string, description?: string, payload: string}|null}
  */
 const parseInteractiveInbound = (message) => {
   if (!message || typeof message !== 'object') return null;
+
+  if (message.type === 'button') {
+    const { button } = message;
+    if (!button || typeof button !== 'object') return null;
+    const payload = typeof button.payload === 'string' ? button.payload.trim() : '';
+    const text = typeof button.text === 'string' ? button.text.trim() : '';
+    const id = payload || text;
+    if (!id) return null;
+    return {
+      type: 'template_button',
+      id,
+      title: text,
+      payload: id,
+    };
+  }
+
   if (message.type !== 'interactive' || !message.interactive || typeof message.interactive !== 'object') {
     return null;
   }
