@@ -287,6 +287,18 @@ function ReceiptStatus({ status }) {
         </View>
       );
       break;
+    case 'failed':
+      content = (
+        <View
+          testID="status-failed"
+          accessibilityLabel="Not sent"
+          className="w-4 h-4 rounded-full bg-red-700 items-center justify-center"
+          style={{ marginLeft: 2 }}
+        >
+          <Text className="text-[10px] font-bold text-white">!</Text>
+        </View>
+      );
+      break;
     default:
       return null;
   }
@@ -302,6 +314,35 @@ function ReceiptStatus({ status }) {
     >
       {content}
     </Animated.View>
+  );
+}
+
+/** Why a user message was not sent, with a way to resend it. */
+function SendFailure({ item, onRetry, disabled, darkMode }) {
+  const { message, correlationId } = item.sendError;
+  return (
+    <View testID="send-failure" className="self-end items-end max-w-[80%]">
+      <View accessibilityRole="alert">
+        <Text className="text-xs text-right" style={{ color: darkMode ? '#fca5a5' : '#b91c1c' }}>
+          {message}
+        </Text>
+        {correlationId ? (
+          <Text selectable className="text-[10px] text-right" style={{ color: darkMode ? '#d1d7db' : '#4b5563' }}>
+            {`Correlation ID: ${correlationId}`}
+          </Text>
+        ) : null}
+      </View>
+      <Pressable
+        testID="retry-button"
+        accessibilityRole="button"
+        accessibilityLabel="Retry sending message"
+        disabled={disabled}
+        onPress={() => onRetry?.(item)}
+        className={`mt-1 rounded-full border border-red-700 bg-white px-3 py-1 ${disabled ? 'opacity-50' : 'active:opacity-70'}`}
+      >
+        <Text className="text-xs font-semibold text-red-700">Retry</Text>
+      </Pressable>
+    </View>
   );
 }
 
@@ -766,6 +807,7 @@ export default function MessageList({
   disabledReplies = {},
   sending = false,
   onReply,
+  onRetry,
   now,
   darkMode = false,
   searchQuery = '',
@@ -876,6 +918,9 @@ export default function MessageList({
                 hoverOnly={hoverOnly}
               />
             )}
+            {item.status === 'failed' && item.sendError ? (
+              <SendFailure item={item} onRetry={onRetry} disabled={sending} darkMode={darkMode} />
+            ) : null}
 
             {/* WhatsApp interactive quick-reply pill buttons */}
             {quickReplies.length > 0 && (

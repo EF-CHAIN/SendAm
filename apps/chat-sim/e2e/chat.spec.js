@@ -125,14 +125,15 @@ test.describe('Chat simulator: text messaging and payment flow', () => {
     await expect(page.getByTestId('send-button')).toContainText('Send');
   });
 
-  test('surfaces a bot-side error bubble when the API fails', async ({ page }) => {
+  test('marks the message failed with the API error when the API fails', async ({ page }) => {
     await mockApi(page, { failWith: 500 });
     await startSession(page);
 
     await sendText(page, 'hi');
-    await expect(
-      page.getByTestId('bubble-bot').filter({ hasText: "Couldn't reach SendAm: Request failed with status 500" }),
-    ).toBeVisible();
+    await expect(page.getByTestId('send-failure')).toContainText('boom');
+    await expect(page.getByTestId('status-failed')).toBeVisible();
+    await expect(page.getByTestId('bubble-bot')).toHaveCount(0);
+    await expect(page.getByTestId('retry-button')).toBeEnabled();
     // The composer recovers so the user can retry.
     await expect(page.getByText('SendAm is typing')).toBeHidden();
   });
