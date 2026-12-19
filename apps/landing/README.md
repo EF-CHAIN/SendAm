@@ -8,7 +8,12 @@ Part of the [SendAm](../../README.md) monorepo.
 
 ```text
 /                 Landing page
+/receipt/:id      Public transfer tracking page (only when VITE_ENABLE_TRACK_PAGE=true)
 ```
+
+> **Note:** Before enabling `VITE_ENABLE_TRACK_PAGE=true` in production, add the
+> SendAm API origin to the `connect-src` directive in `apps/landing/vercel.json`
+> (and `apps/landing/vite.config.js` for local dev), and set `VITE_API_BASE_URL`.
 
 ## Environment Variables
 
