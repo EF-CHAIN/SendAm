@@ -69,7 +69,7 @@ test('Horizon confirmation credits one voucher and concurrent redemptions claim 
     });
     const horizonServer = {
       transactions: () => ({
-        transactionHash: (hash) => ({ call: async () => hash === earning.txHash ? { successful: true } : null }),
+        transaction: (hash) => ({ call: async () => hash === earning.txHash ? { successful: true } : null }),
       }),
       payments: () => { throw new Error('Unexpected payment history lookup'); },
     };

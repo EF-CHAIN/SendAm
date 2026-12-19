@@ -49,24 +49,38 @@ const transactionUrl = (hash) => {
   }
 };
 
-// Stellar transactions are built with setTimeout(30), meaning the network
-// will reject the envelope if it isn't included within ~30 ledger-closes
-// (~2.5 minutes at 5s/ledger). We give a generous buffer beyond that before
-// treating a missing hash as definitively expired.
+// Stellar transactions are built with setTimeout(30), so the envelope's
+// maxTime is 30s after it was built. The row is always written after the
+// build (onEnvelope stores the hash, or the submit result does), which makes
+// updatedAt + 30s an upper bound on maxTime, even for a rebuilt envelope.
+// We give a generous buffer beyond that before treating a missing hash as
+// definitively expired.
 const LEDGER_SEQUENCE_WINDOW_MS = 5 * 60 * 1000; // 5 minutes — safely beyond setTimeout(30)
+
+// Close time of the latest ledger Horizon has ingested, or null if unknown.
+// Expiry is judged against this rather than the local clock: once a ledger
+// closes past maxTime the envelope can never be included, and a lagging
+// Horizon only makes the check more conservative.
+const latestLedgerCloseMs = async (horizon) => {
+  const { records: [ledger] = [] } = await horizon.ledgers().order('desc').limit(1).call();
+  const closedAt = Date.parse(ledger?.closed_at);
+  return Number.isFinite(closedAt) ? closedAt : null;
+};
 
 // A Horizon 404 for a txHash that was submitted recently can simply mean the
 // ledger hasn't propagated to the node we hit yet (ingestion lag). We only
 // treat the 404 as conclusive once the ledger sequence window has closed.
-const isLedgerSequenceExpired = (tx, nowMs = Date.now()) => {
-  return (new Date(tx.createdAt).getTime() + LEDGER_SEQUENCE_WINDOW_MS) < nowMs;
+const isLedgerSequenceExpired = (tx, ledgerCloseMs) => {
+  if (ledgerCloseMs == null) return false;
+  return (new Date(tx.updatedAt || tx.createdAt).getTime() + LEDGER_SEQUENCE_WINDOW_MS) < ledgerCloseMs;
 };
 
 // Reconciles stuck transactions in 'processing' or 'pending' state by querying Horizon.
 // Finality policy:
 //   confirmed  → Horizon reports txHash present in a closed ledger (successful=true)
 //   expired    → txHash 404 AND ledger sequence window has closed
-//   pending    → txHash 404 but window still open (transient ingestion lag — retry next cycle)
+//   pending    → txHash 404 but window still open (transient ingestion lag — retry next cycle),
+//                or any other Horizon error (429, 5xx, timeout), which is never conclusive
 //   failed     → definitive Horizon failure response OR exceeded max stale age
 const reconcileStaleTransactions = async ({
   prisma,
@@ -102,6 +116,18 @@ const reconcileStaleTransactions = async ({
   }
 
   let updatedCount = 0;
+  let ledgerCloseMs;
+  const ledgerClose = async () => {
+    if (ledgerCloseMs === undefined) {
+      try {
+        ledgerCloseMs = await latestLedgerCloseMs(horizon);
+      } catch (err) {
+        loggerInstance.warn(`Horizon error reading the latest ledger: ${err.message}`);
+        ledgerCloseMs = null;
+      }
+    }
+    return ledgerCloseMs;
+  };
 
   for (const tx of staleTransactions) {
     try {
@@ -111,7 +137,7 @@ const reconcileStaleTransactions = async ({
         let notFound = false;
 
         try {
-          horizonTx = await horizon.transactions().transactionHash(tx.txHash).call();
+          horizonTx = await horizon.transactions().transaction(tx.txHash).call();
         } catch (err) {
           if (err.response?.status === 404) {
             notFound = true;
@@ -155,7 +181,7 @@ const reconcileStaleTransactions = async ({
         }
 
         if (notFound) {
-          if (!isLedgerSequenceExpired(tx)) {
+          if (!isLedgerSequenceExpired(tx, await ledgerClose())) {
             // ⏳ 404 but the ledger sequence window is still open — this is a
             // transient ingestion delay, not a failure. Leave as pending and
             // retry on the next reconciliation cycle.
@@ -180,6 +206,10 @@ const reconcileStaleTransactions = async ({
           loggerInstance.info(`Reconciled transaction ${tx.id} to expired — txHash not found after ledger sequence window closed`);
           continue;
         }
+
+        // Horizon gave no answer either way (rate limit, 5xx, timeout). The
+        // envelope may still land, so leave it for the next cycle.
+        continue;
       }
 
       // 2. No txHash: query sender wallet payment history on Horizon.
@@ -217,7 +247,7 @@ const reconcileStaleTransactions = async ({
       //    age AND the ledger sequence window is confirmed closed — never on
       //    wall-clock alone if the window could still be open.
       const maxStaleCutoff = new Date(Date.now() - staleAgeMs * 3);
-      if (tx.createdAt <= maxStaleCutoff && isLedgerSequenceExpired(tx)) {
+      if (tx.createdAt <= maxStaleCutoff && isLedgerSequenceExpired(tx, await ledgerClose())) {
         await transitionPaymentState({
           db: prisma,
           transactionId: tx.id,
