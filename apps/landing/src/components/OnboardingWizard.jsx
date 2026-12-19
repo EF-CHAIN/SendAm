@@ -18,7 +18,14 @@ function digitsOnly(str) {
 /** Compound phone picker: flag dropdown + auto-formatting number input. */
 function CountryPhonePicker({ country, onCountryChange, phone, onPhoneChange }) {
   const [open, setOpen] = useState(false);
+  const selectedIndex = Math.max(
+    0,
+    COUNTRY_PRESETS.findIndex((preset) => preset.code === country.code)
+  );
+  const [activeIndex, setActiveIndex] = useState(selectedIndex);
   const ref = useRef(null);
+  const triggerRef = useRef(null);
+  const optionRefs = useRef([]);
 
   // Close dropdown on outside click
   useEffect(() => {
@@ -29,12 +36,79 @@ function CountryPhonePicker({ country, onCountryChange, phone, onPhoneChange }) 
     return () => document.removeEventListener('mousedown', handleClick);
   }, []);
 
-  function handleCountrySelect(preset) {
+  // Move focus to the active option whenever the listbox opens or activeIndex changes
+  useEffect(() => {
+    if (open) {
+      optionRefs.current[activeIndex]?.focus();
+    }
+  }, [open, activeIndex]);
+
+  function openListbox(initialIndex = selectedIndex) {
+    setActiveIndex(initialIndex);
+    setOpen(true);
+  }
+
+  function closeListbox({ restoreFocus = false } = {}) {
+    setOpen(false);
+    if (restoreFocus) {
+      triggerRef.current?.focus();
+    }
+  }
+
+  function handleCountrySelect(preset, { restoreFocus = false } = {}) {
     onCountryChange(preset);
     // Re-format existing digits against new country
     const raw = digitsOnly(phone);
     onPhoneChange(formatE164(raw, preset));
-    setOpen(false);
+    closeListbox({ restoreFocus });
+  }
+
+  function handleTriggerKeyDown(e) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      openListbox(selectedIndex);
+    } else if (e.key === 'Escape' && open) {
+      e.preventDefault();
+      closeListbox({ restoreFocus: true });
+    }
+  }
+
+  function handleListboxKeyDown(e) {
+    const lastIndex = COUNTRY_PRESETS.length - 1;
+    switch (e.key) {
+      case 'ArrowDown':
+        e.preventDefault();
+        setActiveIndex((idx) => Math.min(idx + 1, lastIndex));
+        break;
+      case 'ArrowUp':
+        e.preventDefault();
+        setActiveIndex((idx) => Math.max(idx - 1, 0));
+        break;
+      case 'Home':
+        e.preventDefault();
+        setActiveIndex(0);
+        break;
+      case 'End':
+        e.preventDefault();
+        setActiveIndex(lastIndex);
+        break;
+      case 'Enter':
+      case ' ': {
+        e.preventDefault();
+        const chosen = COUNTRY_PRESETS[activeIndex];
+        if (chosen) handleCountrySelect(chosen, { restoreFocus: true });
+        break;
+      }
+      case 'Escape':
+        e.preventDefault();
+        closeListbox({ restoreFocus: true });
+        break;
+      case 'Tab':
+        closeListbox();
+        break;
+      default:
+        break;
+    }
   }
 
   function handleInput(e) {
@@ -43,6 +117,7 @@ function CountryPhonePicker({ country, onCountryChange, phone, onPhoneChange }) 
   }
 
   const isValid = country.regex.test(phone.replace(/\s/g, ''));
+  const activeOptionId = `wizard-country-option-${COUNTRY_PRESETS[activeIndex]?.code ?? country.code}`;
 
   return (
     <div className="relative max-w-md" ref={ref}>
@@ -51,12 +126,15 @@ function CountryPhonePicker({ country, onCountryChange, phone, onPhoneChange }) 
       } overflow-hidden focus-within:ring-2 focus-within:ring-primary/20 focus-within:border-primary transition`}>
         {/* Country flag dropdown trigger */}
         <button
+          ref={triggerRef}
           type="button"
           id="wizard-country-picker"
           aria-label={`Selected country: ${country.name} (${country.dialCode}). Click to change.`}
           aria-haspopup="listbox"
           aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}
+          aria-controls={open ? 'wizard-country-listbox' : undefined}
+          onClick={() => (open ? closeListbox() : openListbox(selectedIndex))}
+          onKeyDown={handleTriggerKeyDown}
           className="flex items-center gap-1.5 px-3 py-3 bg-slate-50 border-r border-slate-200 text-slate-700 hover:bg-slate-100 transition shrink-0 text-sm font-medium"
         >
           <span aria-hidden="true" className="text-xl leading-none">{country.flag}</span>
@@ -92,17 +170,26 @@ function CountryPhonePicker({ country, onCountryChange, phone, onPhoneChange }) 
       {/* Country dropdown listbox */}
       {open && (
         <ul
+          id="wizard-country-listbox"
           role="listbox"
           aria-label="Select country"
+          aria-activedescendant={activeOptionId}
+          onKeyDown={handleListboxKeyDown}
           className="absolute z-50 top-full mt-1 left-0 w-56 bg-white rounded-xl border border-slate-200 shadow-lg overflow-hidden"
         >
-          {COUNTRY_PRESETS.map((preset) => (
+          {COUNTRY_PRESETS.map((preset, index) => (
             <li
               key={preset.code}
+              id={`wizard-country-option-${preset.code}`}
+              ref={(el) => {
+                optionRefs.current[index] = el;
+              }}
               role="option"
+              tabIndex={index === activeIndex ? 0 : -1}
               aria-selected={preset.code === country.code}
               onClick={() => handleCountrySelect(preset)}
-              className={`flex items-center gap-3 px-4 py-2.5 cursor-pointer text-sm hover:bg-slate-50 transition ${
+              onMouseEnter={() => setActiveIndex(index)}
+              className={`flex items-center gap-3 px-4 py-2.5 cursor-pointer text-sm hover:bg-slate-50 focus:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary transition ${
                 preset.code === country.code ? 'bg-primary/5 text-primary font-semibold' : 'text-slate-700'
               }`}
             >
