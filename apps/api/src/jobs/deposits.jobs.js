@@ -392,13 +392,15 @@ const pollWallet = async (wallet, deps) => {
       }
 
       if (notify && shouldNotify) {
+        const notificationType = identity.trusted ? 'deposit_received' : 'unverified_asset_received';
         try {
           const res = await notify(notifyTarget || phoneNumber, message, {
             notification: {
               userId: creditedUserId,
-              type: identity.trusted ? 'deposit_received' : 'unverified_asset_received',
+              type: notificationType,
               referenceType: 'wallet',
               referenceId: id,
+              idempotencyKey: `whatsapp:deposit:${stellarPaymentId}:${notificationType}`,
             },
           });
 
@@ -459,13 +461,15 @@ const processDepositOutbox = async ({ prismaClient = prisma, notify = sendTextMe
 
   for (const record of pendingRecords) {
     const nextAttempts = record.attempts + 1;
+    const notificationType = record.trusted === false ? 'unverified_asset_received' : 'deposit_received';
     try {
       const res = await notify(record.phoneNumber, record.message, {
         notification: {
           userId: record.userId || null,
-          type: 'deposit_received',
+          type: notificationType,
           referenceType: 'wallet',
           referenceId: record.walletId,
+          idempotencyKey: `whatsapp:deposit:${record.stellarPaymentId}:${notificationType}`,
         },
       });
       const providerMsgId = res && typeof res === 'object' ? (res.messageId || res.id || null) : null;
