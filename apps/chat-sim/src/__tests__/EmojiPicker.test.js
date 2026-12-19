@@ -10,6 +10,8 @@ jest.mock('../MessageList', () => ({
   parseQuickReplies: jest.requireActual('../MessageList').parseQuickReplies,
   parseListMessage: jest.requireActual('../MessageList').parseListMessage,
   findMessageMatches: jest.requireActual('../MessageList').findMessageMatches,
+  a11yState: jest.requireActual('../MessageList').a11yState,
+  MessageAnnouncer: jest.requireActual('../MessageList').MessageAnnouncer,
 }));
 jest.mock('../engine/voiceService', () => ({
   voiceService: { speak: jest.fn(), isSpeechRecognitionSupported: () => false },
