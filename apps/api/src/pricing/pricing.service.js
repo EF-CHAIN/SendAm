@@ -28,6 +28,15 @@ const assertConfiguredCurrency = (currency) => {
   return code;
 };
 
+const isConfiguredCurrency = (currency) => {
+  try {
+    assertConfiguredCurrency(currency);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 class PricingProviderError extends Error {
   constructor(code, message) {
     super(message);
@@ -336,7 +345,13 @@ const validateQuoteForExecution = async ({ quote, userId, asset, amount }) => {
     throw new QuoteError(QUOTE_ERROR_CODES.OWNERSHIP, 'Quote does not belong to this user.');
   }
 
-  if (quote.sourceCurrency !== asset || quote.targetCurrency !== asset) {
+  const isDisplayFiatTarget = Boolean(
+    quote.targetCurrency
+    && quote.targetCurrency !== asset
+    && !['XLM', 'USDC'].includes(normalizeCurrency(quote.targetCurrency))
+    && isConfiguredCurrency(quote.targetCurrency),
+  );
+  if (quote.sourceCurrency !== asset || (quote.targetCurrency !== asset && !isDisplayFiatTarget)) {
     incrementMetric('sendam_quote_rejected_total', { reason: 'asset_pair' });
     throw new QuoteError(QUOTE_ERROR_CODES.ASSET_PAIR, 'Quote asset pair does not match the payment.');
   }
@@ -349,7 +364,11 @@ const validateQuoteForExecution = async ({ quote, userId, asset, amount }) => {
   // Re-check the rate so a quote captured before a rate move cannot be settled
   // at the stale price. Skipped when the rate source is unavailable (e.g. no
   // API key in tests) so availability of pricing never blocks a payment.
-  const expectedRate = await getExchangeRate({ sourceCurrency: quote.sourceCurrency, targetCurrency: quote.targetCurrency });
+  const expectedRate = await getExchangeRate({ sourceCurrency: quote.sourceCurrency, targetCurrency: quote.targetCurrency })
+    .catch((err) => {
+      if (isDisplayFiatTarget && err instanceof PricingProviderError) return null;
+      throw err;
+    });
   if (expectedRate != null && quote.rate != null && String(quote.rate) !== String(expectedRate)) {
     incrementMetric('sendam_quote_rejected_total', { reason: 'rate_stale' });
     throw new QuoteError(QUOTE_ERROR_CODES.RATE_STALE, 'Quote rate is no longer valid.');
@@ -458,6 +477,7 @@ module.exports = {
   resetPricingPolicyState,
   getPolicyConversionSnapshot,
   assertConfiguredCurrency,
+  isConfiguredCurrency,
   validateQuoteForExecution,
   requote,
   reconcileQuotes,

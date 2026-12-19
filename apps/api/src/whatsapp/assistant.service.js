@@ -6,9 +6,9 @@ const { executePayment } = require('../payment/payment.orchestrator');
 const { sendTextMessage } = require('../services/whatsapp.service');
 const { claimPendingSend } = require('./pendingClaim');
 const { createRecipientResolver } = require('./recipientResolver');
-const { createQuote } = require('../pricing/pricing.service');
+const { createQuote, isConfiguredCurrency, assertConfiguredCurrency } = require('../pricing/pricing.service');
 const defaultPrisma = require('../common/prisma');
-const { canonicalizePhoneNumber, isValidPhoneNumber } = require('../utils/validators');
+const { canonicalizePhoneNumber, isValidPhoneNumber, getRecipientDisplayCurrency } = require('../utils/validators');
 const { parseConsentCommand, applyConsentKeyword, isMessageAllowed } = require('../compliance/consent.service');
 const { t, SUPPORTED_LOCALES } = require('../i18n/messages');
 const { formatAmountByLocale } = require('../i18n/formatters');
@@ -56,6 +56,67 @@ const queuePdfReceipt = (transactionId) => {
 
 const PENDING_SEND_TTL_MS = 10 * 60 * 1000;
 const NATIVE_ASSET = 'XLM';
+
+const isTargetCurrencyConfigured = (currency) => {
+  if (!currency) return false;
+  if (typeof isConfiguredCurrency === 'function') return isConfiguredCurrency(currency);
+  if (typeof assertConfiguredCurrency === 'function') {
+    try {
+      assertConfiguredCurrency(currency);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+};
+
+const formatQuoteValidityDuration = (expiresAt, now, locale) => {
+  const expiresMs = new Date(expiresAt).getTime();
+  if (Number.isNaN(expiresMs)) return null;
+  const remainingMs = Math.max(0, expiresMs - now.getTime());
+  if (remainingMs >= 60 * 1000) {
+    const count = Math.max(1, Math.round(remainingMs / 60000));
+    return t('duration_minutes', { count }, locale);
+  }
+  const count = Math.max(1, Math.round(remainingMs / 1000));
+  return t('duration_seconds', { count }, locale);
+};
+
+const buildConfirmationQuoteLines = ({
+  asset,
+  quoteFee,
+  quoteExpiresAt,
+  targetCurrency,
+  targetAmount,
+  rate,
+  quoteFirm,
+  now = new Date(),
+  locale = 'en',
+}) => {
+  const lines = [];
+  if (quoteFee) {
+    lines.push(t('payment_fee', { amount: formatAmountByLocale(quoteFee, asset, locale) }, locale));
+  }
+  if (targetCurrency && targetCurrency !== asset && targetAmount != null && rate != null) {
+    const recipientKey = quoteFirm ? 'payment_recipient_gets_firm' : 'payment_recipient_gets_estimate';
+    lines.push(t(recipientKey, {
+      amount: formatAmountByLocale(String(targetAmount), targetCurrency, locale),
+    }, locale));
+    lines.push(t('payment_rate', {
+      sourceCurrency: asset,
+      rate: String(rate),
+      targetCurrency,
+    }, locale));
+  }
+  if (quoteExpiresAt) {
+    const duration = formatQuoteValidityDuration(quoteExpiresAt, now, locale);
+    if (duration) {
+      lines.push(t('payment_quote_valid_for', { duration }, locale));
+    }
+  }
+  return lines.length ? `${lines.join('\n')}\n` : '';
+};
 
 const resolveUser = async (phoneNumber, whatsappName, db = defaultPrisma) => {
   const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
@@ -240,14 +301,55 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
   const stateId = `ps_${now.getTime()}_${crypto.randomBytes(4).toString('hex')}`;
   const step = isHighRisk ? 'AWAITING_HIGH_RISK_CONFIRMATION' : 'AWAITING_PIN';
 
-  const quote = await createQuote({
-    userId: user.id,
-    sourceCurrency: intent.asset,
-    targetCurrency: intent.asset,
-    sourceAmount: intent.amount,
-    route: 'stellar',
-    provider: 'stellar',
-  }).catch(() => null);
+  const rawDisplayCurrency = recipientPhoneNumber && !validateAddress(String(phoneCandidate || '').trim())
+    ? getRecipientDisplayCurrency(recipientPhoneNumber)
+    : null;
+  const quoteTargetCurrency = (
+    rawDisplayCurrency
+    && rawDisplayCurrency !== intent.asset
+    && isTargetCurrencyConfigured(rawDisplayCurrency)
+  ) ? rawDisplayCurrency : intent.asset;
+  const quoteTxOpt = db?.quote?.create ? { tx: db } : {};
+
+  let quote = null;
+  if (quoteTargetCurrency !== intent.asset) {
+    quote = await createQuote({
+      userId: user.id,
+      sourceCurrency: intent.asset,
+      targetCurrency: quoteTargetCurrency,
+      sourceAmount: intent.amount,
+      route: 'stellar',
+      provider: 'stellar',
+      ...quoteTxOpt,
+    }).catch((err) => {
+      logger.warn('whatsapp_local_currency_quote_failed', {
+        sourceCurrency: intent.asset,
+        targetCurrency: quoteTargetCurrency,
+        message: err?.message,
+      });
+      return null;
+    });
+  }
+  if (!quote) {
+    quote = await createQuote({
+      userId: user.id,
+      sourceCurrency: intent.asset,
+      targetCurrency: intent.asset,
+      sourceAmount: intent.amount,
+      route: 'stellar',
+      provider: 'stellar',
+      ...quoteTxOpt,
+    }).catch(() => null);
+  }
+
+  const hasDisplayQuote = Boolean(
+    quote
+    && quote.targetCurrency
+    && quote.targetCurrency !== intent.asset
+    && quote.targetAmount != null
+    && quote.rate != null,
+  );
+  const quoteFirm = Boolean(quote && (quote.metadata?.firm === true || quote.provider === 'sep38'));
 
   const webPinToken = generateEphemeralPinToken({ userId: user.id, stateId });
   const webPinUrl = getWebPinEntryUrl(webPinToken);
@@ -261,6 +363,12 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
     quoteId: quote?.id,
     quoteExpiresAt: quote?.expiresAt && new Date(quote.expiresAt).toISOString(),
     quoteFee: quote?.fee,
+    ...(hasDisplayQuote ? {
+      targetCurrency: quote.targetCurrency,
+      targetAmount: String(quote.targetAmount),
+      rate: String(quote.rate),
+      quoteFirm,
+    } : {}),
     destination: recipient.destination,
     alias: recipient.label,
     memo: intent.memo,
@@ -292,14 +400,23 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
   } else {
     const formattedAmount = formatAmountByLocale(intent.amount, intent.asset, locale);
     const memoLine = intent.memo ? `\nMemo (${intent.memoType || 'text'}): ${intent.memo}` : '';
-    const feeLine = quote?.fee ? `${t('payment_fee', { amount: formatAmountByLocale(quote.fee, intent.asset, locale) }, locale)}\n` : '';
-    const quoteLine = quote?.expiresAt ? `Quote expires: ${new Date(quote.expiresAt).toISOString()}\n` : '';
+    const quoteLine = buildConfirmationQuoteLines({
+      asset: intent.asset,
+      quoteFee: quote?.fee,
+      quoteExpiresAt: pendingSend.quoteExpiresAt,
+      targetCurrency: pendingSend.targetCurrency,
+      targetAmount: pendingSend.targetAmount,
+      rate: pendingSend.rate,
+      quoteFirm: pendingSend.quoteFirm,
+      now,
+      locale,
+    });
     const confirmMsg = t('payment_confirm', {
       amount: formattedAmount,
       asset: intent.asset,
       label: recipient.label,
       memoLine,
-      quoteLine: feeLine + quoteLine,
+      quoteLine,
     }, locale);
     await notify(phoneNumber, confirmMsg);
   }
@@ -405,16 +522,23 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
       });
 
       const memoLine = updatedPending.memo ? `Memo (${updatedPending.memoType || 'text'}): ${updatedPending.memo}\n` : '';
-      const feeLine = updatedPending.quoteFee ? `${t('payment_fee', {
-        amount: formatAmountByLocale(updatedPending.quoteFee, updatedPending.asset, locale),
-      }, locale)}\n` : '';
-      const quoteLine = updatedPending.quoteExpiresAt ? `Quote expires: ${new Date(updatedPending.quoteExpiresAt).toISOString()}\n` : '';
+      const quoteLine = buildConfirmationQuoteLines({
+        asset: updatedPending.asset,
+        quoteFee: updatedPending.quoteFee,
+        quoteExpiresAt: updatedPending.quoteExpiresAt,
+        targetCurrency: updatedPending.targetCurrency,
+        targetAmount: updatedPending.targetAmount,
+        rate: updatedPending.rate,
+        quoteFirm: updatedPending.quoteFirm,
+        now,
+        locale,
+      });
       const confirmMsg = t('payment_confirm_high_risk', {
         amount: updatedPending.amount,
         asset: updatedPending.asset,
         fingerprint: updatedPending.fingerprint,
         memoLine,
-        quoteLine: feeLine + quoteLine,
+        quoteLine,
       }, locale);
       await notify(phoneNumber, confirmMsg);
       return true;
