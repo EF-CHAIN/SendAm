@@ -126,8 +126,7 @@ and calls the real `processMessage`. (The composer in `src/ChatScreen.js` posts
 `{ phoneNumber, text }` and omits `name`.)
 
 **Outbound.** `handleMessage` passes a `notify` callback into the pipeline. Every reply the bot
-produces — including async pushes, because they all route through the same callback — is appended
-as direction `out` and returned inline in the response:
+produces while handling the request is stored as direction `out` and returned inline in the response:
 
 ```json
 { "replies": ["Your SendAm balances: ..."] }
@@ -135,7 +134,8 @@ as direction `out` and returned inline in the response:
 
 **Rendering.** `src/usePolling.js` polls `GET /api/sim/messages/:phone?since=<ISO date>` every
 3 seconds, advancing the `since` cursor to the newest `createdAt` and merging remote rows into the
-optimistic local list by matching text and sender, so sent messages are not duplicated.
+optimistic local list by matching text and sender, so sent messages are not duplicated. Rows already
+in the list are skipped by their `id`.
 
 Validation behaviour, verified against `apps/api/src/controllers/sim.controller.js`:
 
@@ -159,16 +159,11 @@ unauthenticated:
 | `ENABLE_CHAT_SIM` | `apps/api/.env` | `true` outside production, `false` in production | Mounts `/api/sim/*`; enabling it in production logs a warning |
 | `MESSAGE_TRANSPORT` | `apps/api/.env` | `meta` | With `sim`, outbound bot messages are persisted to the `SimMessage` table instead of being sent to Meta |
 
-## Known limitation
+## Where history lives
 
-The conversation the client reads back is kept in an **in-memory `Map`** inside
-[`sim.controller.js`](../api/src/controllers/sim.controller.js) — an interim store, not the
-`SimMessage` table. Three consequences:
-
-- History is lost when the API process restarts.
-- History is not shared between API instances.
-- Messages written by the worker through the `sim` transport (for example deposit alerts) are **not**
-  returned by `GET /api/sim/messages/:phone`, so they do not appear in the simulator today.
+The conversation is read from the `SimMessage` table, so it survives an API restart and is shared
+between API instances. With `MESSAGE_TRANSPORT=sim`, messages sent outside a request (for example
+deposit alerts from the worker) are written to the same table and appear on the next poll.
 
 ## Tests
 

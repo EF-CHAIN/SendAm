@@ -426,7 +426,7 @@ Sign in with `ADMIN_BOOTSTRAP_EMAIL` and `ADMIN_PASSWORD`. The first successful 
 Two things that trip people up:
 
 - `balance` creates a user and a wallet, **not** a transaction. Rows appear under **Transactions** only after a completed `send 5 xlm <address>` plus PIN confirmation — see [the confirmation flow](docs/COMMANDS.md#the-confirmation-flow).
-- The conversation the simulator renders (`GET /api/sim/messages/:phone`) is kept in an in-memory `Map` in `sim.controller.js`, not in the `SimMessage` table: it resets when the API restarts and is not shared between API instances. Wallets and transactions themselves are persisted in Postgres, so they survive a restart.
+- The conversation the simulator renders (`GET /api/sim/messages/:phone`) is read from the `SimMessage` table, so it survives an API restart, as do wallets and transactions.
 
 ## Production Readiness Gaps
 

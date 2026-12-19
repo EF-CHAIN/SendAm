@@ -1,12 +1,9 @@
 # Chat simulator
 
-> **Status: implemented, with one known gap.** WhatsApp onboarding is delayed
-> on Meta's side, so the conversational surface is tested through a simulator.
-> The API side (`/api/sim/*` and the `MESSAGE_TRANSPORT=sim` seam) and the Expo
-> client in `apps/chat-sim` both exist. The gap: `GET /api/sim/messages/:phone`
-> reads an interim in-memory store instead of the `SimMessage` table, so history
-> resets on restart and async pushes such as deposit alerts are not returned yet
-> (see [Known limitation](../apps/chat-sim/README.md#known-limitation)).
+> **Status: implemented.** WhatsApp onboarding is delayed on Meta's side, so the
+> conversational surface is tested through a simulator. The API side
+> (`/api/sim/*` and the `MESSAGE_TRANSPORT=sim` seam) and the Expo client in
+> `apps/chat-sim` both exist.
 
 ## Why it exists
 
@@ -51,6 +48,21 @@ model SimMessage {
 }
 ```
 
+### Where history lives
+
+The conversation is stored in the `SimMessage` table, and
+`apps/api/src/services/simMessage.service.js` is what `/api/sim/*` reads and
+writes it through. Two writers fill the table:
+
+- `POST /api/sim/message` stores the user's message (`in`) and each reply (`out`).
+- `whatsapp.service.js#sendTextMessage` stores everything sent outside that
+  request (deposit alerts, worker receipts) when `MESSAGE_TRANSPORT=sim`.
+
+History therefore survives an API restart and is shared by every API instance
+and worker on the same database. Tests inject an in-memory store
+(`apps/api/test/mocks/simMessageStore.js`) through
+`createSimController({ processMessage, store })`.
+
 ### Endpoints
 
 Gated by `ENABLE_CHAT_SIM=true` (off by default; never enabled in production
@@ -62,11 +74,11 @@ POST /api/sim/message
   → runs the exact assistant pipeline
   → 200 { "replies": ["Your SendAm balances: ..."] }
 
-GET /api/sim/messages/:phone?since=<ISO date or message id>
-  → 200 { "messages": [ { direction, text, createdAt }, ... ] }
-  → the conversation held by the interim in-memory store; poll this to render it
-    (async pushes written to `SimMessage` are not included yet — see the status
-    note at the top)
+GET /api/sim/messages/:phone?since=<ISO date>
+  → 200 { "messages": [ { id, direction, text, createdAt }, ... ] }
+  → the conversation from `SimMessage`, oldest first; `since` keeps only rows
+    with a later `createdAt`. Poll this to render the chat, async pushes included
+  → `id` is the row id and never changes: dedupe on it, not on `createdAt`
 ```
 
 The phone number in the body is the identity — deliberately identical to how
@@ -209,8 +221,7 @@ runners do not pick up each other's files.
 3. Device A: `send 5 xlm <B's address>` (or `+234...02` once phone-recipients
    land) → PIN → sent.
 4. Device B: deposit alert appears via polling — loop closed, no Meta
-   involved. (Not working end to end until the conversation store gap above is
-   closed; today Device B sees the alert only in the `SimMessage` table.)
+   involved. Needs `MESSAGE_TRANSPORT=sim`.
 
 ## Testing rules for implementers
 
