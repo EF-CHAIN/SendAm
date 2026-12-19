@@ -4,9 +4,10 @@ import { BrowserRouter } from 'react-router-dom';
 import './index.css';
 import App from './App.jsx';
 import { startDevContrastCheck } from '@shared/contrast.js';
+import { isMockMode } from '@shared/mockMode.js';
 
 async function enableMocking() {
-  if (!import.meta.env.DEV || import.meta.env.VITE_USE_MSW !== 'true') {
+  if (!isMockMode()) {
     return;
   }
   const { startMockWorker } = await import('./mocks/browser.js');

@@ -252,6 +252,15 @@ Create `apps/admin/.env`:
 VITE_API_BASE_URL=http://localhost:3002/api
 ```
 
+### API vs Mock Mode
+
+- **Real API (default):** `VITE_USE_MSW` is unset or `false`. Production builds
+  require `VITE_API_BASE_URL` and fail `vite build` if it is missing.
+- **Mock mode (dev only):** run `VITE_USE_MSW=true npm run dev:admin`. MSW is
+  never started in production builds, `mockServiceWorker.js` is stripped from
+  `dist/`, and a non-dismissible demo-data banner is displayed at the top of the
+  page.
+
 ## Develop
 
 From the repository root:

@@ -2,6 +2,7 @@ import { lazy, Suspense } from 'react';
 import { Routes, Route } from 'react-router-dom';
 import ErrorBoundary from '@shared/ErrorBoundary.jsx';
 import NetworkStatusBanner from '@shared/NetworkStatusBanner.jsx';
+import DemoDataBanner from '@shared/DemoDataBanner.jsx';
 import { ThemeProvider } from './context/ThemeContext.jsx';
 import AdminLayout from './components/AdminLayout.jsx';
 
@@ -23,6 +24,7 @@ export default function App() {
   return (
     <ThemeProvider>
       <ErrorBoundary variant="admin">
+        <DemoDataBanner />
         <NetworkStatusBanner />
         <Suspense fallback={null}>
         <Routes>

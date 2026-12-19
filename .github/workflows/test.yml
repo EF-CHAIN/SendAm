@@ -131,6 +131,8 @@ jobs:
       # check and blocks the merge, exactly like a failing test.
       - run: npm run build:landing
       - run: npm run build:admin
+        env:
+          VITE_API_BASE_URL: https://api.example.com/api
       # Enforce JS, CSS and image size budgets. A material regression in bundle
       # size fails CI with an actionable per-file report so developers know
       # exactly which chunk or asset crossed the threshold.

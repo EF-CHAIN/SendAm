@@ -18,6 +18,16 @@ Create `apps/landing/.env`:
 VITE_ADMIN_URL=http://localhost:3001
 ```
 
+### API vs Mock Mode
+
+- **Real API (default):** `VITE_USE_MSW` is unset or `false`. Production builds
+  fail `vite build` if an API-backed feature (such as `VITE_ENABLE_TRACK_PAGE=true`)
+  is enabled without `VITE_API_BASE_URL`.
+- **Mock mode (dev only):** run `VITE_USE_MSW=true npm run dev:landing`. MSW is
+  never started in production builds, `mockServiceWorker.js` is excluded from
+  both `dist/` and the service-worker precache manifest, and a non-dismissible
+  demo-data banner is displayed at the top of the page.
+
 ## Develop
 
 From the repository root:
