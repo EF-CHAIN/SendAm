@@ -66,10 +66,12 @@ export function generateSampleCorridorData(range = '7D', corridor = 'ALL', now =
   });
 }
 
+const isDemoMode = Boolean(import.meta.env?.DEV && import.meta.env?.VITE_USE_MSW === 'true');
+
 /** Group supplied history into local calendar buckets, excluding future records. */
 // eslint-disable-next-line react-refresh/only-export-components -- helper shared with tests
 export function prepareCorridorData(data, range, corridor, now = Date.now()) {
-  if (!Array.isArray(data)) return generateSampleCorridorData(range, corridor, now);
+  if (!Array.isArray(data)) return [];
   const result = buckets(range, now);
   const byTime = new Map(result.map(point => [+point.timestamp, point]));
   let matched = false;
@@ -112,9 +114,18 @@ export default function CorridorChart({ data: propData, loading = false, title =
   const containerRef = useRef(null);
   const animationFrameRef = useRef(null);
 
+  const resolvePoints = useCallback((source, nextRange, nextCorridor) => {
+    if (!Array.isArray(source) && isDemoMode) {
+      return generateSampleCorridorData(nextRange, nextCorridor);
+    }
+    return prepareCorridorData(source, nextRange, nextCorridor);
+  }, []);
+
   const [dataset, setDataset] = useState(() => ({
     source: propData, range: '7D', corridor: 'ALL',
-    points: prepareCorridorData(propData, '7D', 'ALL'),
+    points: !Array.isArray(propData) && isDemoMode
+      ? generateSampleCorridorData('7D', 'ALL')
+      : prepareCorridorData(propData, '7D', 'ALL'),
   }));
   const isLoading = loading || dataset.source !== propData || dataset.range !== range || dataset.corridor !== selectedCorridor;
   const chartData = dataset.points;
@@ -127,11 +138,11 @@ export default function CorridorChart({ data: propData, loading = false, title =
       frame = requestAnimationFrame(() => {
         setHoveredPoint(null);
         setMousePos({ x: 0, y: 0, active: false });
-        setDataset({ source: propData, range, corridor: selectedCorridor, points: prepareCorridorData(propData, range, selectedCorridor) });
+        setDataset({ source: propData, range, corridor: selectedCorridor, points: resolvePoints(propData, range, selectedCorridor) });
       });
     });
     return () => cancelAnimationFrame(frame);
-  }, [propData, range, selectedCorridor, isLoading, loading]);
+  }, [propData, range, selectedCorridor, isLoading, loading, resolvePoints]);
 
   const selectRange = (next) => {
     setHoveredPoint(null);
@@ -482,7 +493,11 @@ export default function CorridorChart({ data: propData, loading = false, title =
             </div>
           </div>
         )}
-        {!isLoading && chartData.length === 0 && <p className="absolute inset-0 flex items-center justify-center text-sm text-gray-500" role="status">No payments in this time range.</p>}
+        {!isLoading && chartData.length === 0 && (
+          <p className="absolute inset-0 flex items-center justify-center text-sm text-gray-500" role="status">
+            {!Array.isArray(propData) && !isDemoMode ? 'No corridor data from the API yet' : 'No payments in this time range.'}
+          </p>
+        )}
         {/* Floating Tooltip */}
         {!isLoading && hoveredPoint && (
           <div

@@ -76,8 +76,13 @@ describe('CorridorChart ranges', () => {
     expect(screen.getByText('$500')).toBeInTheDocument();
   });
 
-  it('does not replace empty data or unmatched corridors with sample payments', () => {
-    const { rerender } = render(<CorridorChart data={[]} />);
+  it('does not replace undefined, empty data, or unmatched corridors with sample payments', () => {
+    expect(prepareCorridorData(undefined, '7D', 'ALL', now)).toEqual([]);
+    const { rerender } = render(<CorridorChart data={undefined} />);
+    expect(screen.getByRole('status')).toHaveTextContent('No corridor data from the API yet');
+    expect(screen.getAllByText('$0')).toHaveLength(3);
+    rerender(<CorridorChart data={[]} />);
+    settle();
     expect(screen.getByRole('status')).toHaveTextContent('No payments');
     rerender(<CorridorChart data={history} />);
     fireEvent.click(screen.getByRole('button', { name: 'Filter corridor GHS' }));
