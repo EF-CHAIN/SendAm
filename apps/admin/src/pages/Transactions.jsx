@@ -8,6 +8,7 @@ import { normalizeError } from '@shared/normalizeError.js';
 import DataTable from '@/components/DataTable';
 import Loader from '@shared/Loader';
 import StatusBadge from '@/components/StatusBadge';
+import PayoutStatusBadge from '@/components/PayoutStatusBadge';
 import Pagination from '@/components/Pagination';
 import FilterBar from '@/components/FilterBar';
 import LiveFeedIndicator from '@/components/LiveFeedIndicator';
@@ -131,6 +132,21 @@ export default function Transactions() {
       </a>
     ) : '—' },
     { header: 'Status', accessor: 'status', sortable: true, render: (row) => <StatusBadge status={row.status} /> },
+    {
+      header: 'Payout',
+      render: (row) => {
+        const payout = row.metadata?.payout;
+        if (!payout) {
+          return <span className="text-xs text-gray-500">Not applicable</span>;
+        }
+        return (
+          <div className="flex flex-col items-start gap-1">
+            {payout.partner && <span className="text-xs font-medium text-gray-700">{payout.partner}</span>}
+            <PayoutStatusBadge status={payout.status} />
+          </div>
+        );
+      },
+    },
     { header: 'Date', accessor: 'createdAt', sortable: true, render: (row) => formatDate(row.createdAt) },
   ];
 

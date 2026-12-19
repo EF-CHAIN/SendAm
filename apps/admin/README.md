@@ -98,6 +98,11 @@ creation date.
    Routing, Parties, Timestamps, and Metadata.
 3. From the detail view an operator can **Decode XDR** (opens `XdrDecoderModal`), **Download PDF
    Receipt**, or expand **View Raw JSON** and **Copy JSON** to move the payload into another tool.
+4. Both pages render an optional read-only payout-partner leg from `tx.metadata.payout`:
+   `{ partner, status, reference, updatedAt, failureReason }` where `status` is one of
+   `not_started`, `pending`, `processing`, `paid`, `failed`, or `returned`. This contract is
+   **not yet produced by the API**; rows without `metadata.payout` display `Not applicable`,
+   and unknown statuses fall back to a neutral badge.
 
 ### KYC review (`/kyc`)
 
