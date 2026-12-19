@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { axe } from 'jest-axe';
 import OnboardingWizard from './OnboardingWizard.jsx';
 import { COUNTRY_PRESETS, formatE164 } from '@/lib/phoneFormat.js';
 
@@ -170,5 +171,81 @@ describe('CountryPhonePicker in OnboardingWizard', () => {
     // Click outside
     await user.click(container.firstChild);
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+  });
+
+  it('supports keyboard navigation: Enter opens, arrows/Home/End move, Enter or Space selects, and focus returns to trigger', async () => {
+    const user = userEvent.setup();
+    render(<OnboardingWizard />);
+
+    const trigger = screen.getByRole('button', { name: /Selected country: Nigeria/i });
+    trigger.focus();
+    expect(trigger).toHaveFocus();
+
+    // Open with Enter -> focus moves to currently selected option (Nigeria)
+    await user.keyboard('{Enter}');
+    const listbox = screen.getByRole('listbox', { name: /Select country/i });
+    const options = within(listbox).getAllByRole('option');
+    expect(options[0]).toHaveFocus();
+    expect(options[0]).toHaveAttribute('id', 'wizard-country-option-NG');
+    expect(listbox).toHaveAttribute('aria-activedescendant', 'wizard-country-option-NG');
+
+    // ArrowDown moves to Ghana, ArrowDown again moves to Kenya, ArrowUp moves back to Ghana
+    await user.keyboard('{ArrowDown}');
+    expect(options[1]).toHaveFocus();
+    await user.keyboard('{ArrowDown}');
+    expect(options[2]).toHaveFocus();
+    await user.keyboard('{ArrowUp}');
+    expect(options[1]).toHaveFocus();
+
+    // End jumps to last option, Home jumps back to first
+    await user.keyboard('{End}');
+    expect(options[options.length - 1]).toHaveFocus();
+    await user.keyboard('{Home}');
+    expect(options[0]).toHaveFocus();
+
+    // Move to Kenya (index 2) and select with Enter
+    await user.keyboard('{ArrowDown}{ArrowDown}{Enter}');
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    const updatedTrigger = screen.getByRole('button', { name: /Selected country: Kenya/i });
+    expect(updatedTrigger).toHaveFocus();
+
+    // Open again with ArrowDown -> focuses Kenya (index 2), move up to Ghana and select with Space
+    await user.keyboard('{ArrowDown}');
+    const reopened = within(screen.getByRole('listbox', { name: /Select country/i })).getAllByRole('option');
+    expect(reopened[2]).toHaveFocus();
+    await user.keyboard('{ArrowUp} ');
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    const ghanaTrigger = screen.getByRole('button', { name: /Selected country: Ghana/i });
+    expect(ghanaTrigger).toHaveFocus();
+  });
+
+  it('closes the country listbox on Escape and returns focus to the trigger button', async () => {
+    const user = userEvent.setup();
+    render(<OnboardingWizard />);
+
+    const trigger = screen.getByRole('button', { name: /Selected country: Nigeria/i });
+    trigger.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('listbox', { name: /Select country/i })).toBeInTheDocument();
+
+    await user.keyboard('{ArrowDown}{Escape}');
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    // Unchanged selection
+    expect(screen.getByRole('button', { name: /Selected country: Nigeria/i })).toBeInTheDocument();
+  });
+
+  it('has no axe accessibility violations when the country listbox is open', async () => {
+    const user = userEvent.setup();
+    const { container } = render(<OnboardingWizard />);
+
+    const trigger = screen.getByRole('button', { name: /Selected country: Nigeria/i });
+    trigger.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('listbox', { name: /Select country/i })).toBeInTheDocument();
+
+    const results = await axe(container);
+    expect(results.violations).toEqual([]);
   });
 });
