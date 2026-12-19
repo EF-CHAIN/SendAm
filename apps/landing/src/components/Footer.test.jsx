@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, within, waitFor } from "@testing-library/react";
 import Footer from "./Footer.jsx";
 import { ADMIN_URL, GITHUB_URL, STELLAR_URL, STELLAR_STATUS_URL } from "@/lib/links.js";
@@ -75,41 +75,72 @@ describe("Footer", () => {
     }
   });
 
-  it("renders the live Stellar network ping badge with pulsing dot and tooltip", () => {
-    renderFooter();
-
-    const badge = screen.getByRole("link", { name: /Stellar Mainnet/i });
-    expect(badge).toHaveAttribute("href", STELLAR_STATUS_URL);
-    expect(badge).toHaveAttribute("target", "_blank");
-    expect(badge).toHaveAttribute("rel", expect.stringContaining("noopener"));
-    expect(badge).toHaveAttribute("rel", expect.stringContaining("noreferrer"));
-    expect(badge).toHaveAttribute("title", "View official Stellar network status page");
-    expect(badge).toHaveAccessibleName(/Network status: Stellar Mainnet: Operational/i);
-
-    // Verify pulsing dot structure
-    const pingDot = badge.querySelector(".animate-ping");
-    expect(pingDot).not.toBeNull();
-    expect(pingDot.className).toContain("motion-reduce:hidden");
-  });
-
-  it("updates badge status when live network status API returns non-operational indicators", async () => {
-    const originalFetch = global.fetch;
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        status: { indicator: "minor", description: "Degraded performance" },
-      }),
+  describe("Stellar network status badge", () => {
+    let originalFetch;
+    beforeEach(() => {
+      originalFetch = global.fetch;
+    });
+    afterEach(() => {
+      global.fetch = originalFetch;
     });
 
-    try {
+    const mockStatus = (indicator) =>
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ status: { indicator } }),
+      });
+
+    it("uses the neutral network label and links to the official status page", async () => {
+      global.fetch = mockStatus("none");
+      renderFooter();
+
+      const badge = await screen.findByRole("link", { name: /Stellar network status: Operational/i });
+      expect(badge).toHaveAttribute("href", STELLAR_STATUS_URL);
+      expect(badge).toHaveAttribute("target", "_blank");
+      expect(badge).toHaveAttribute("rel", expect.stringContaining("noopener"));
+      expect(badge).toHaveAttribute("rel", expect.stringContaining("noreferrer"));
+      expect(badge).toHaveAttribute("title", "View official Stellar network status page");
+      expect(badge).toHaveTextContent("Stellar network status: Operational");
+      expect(screen.queryByText(/Mainnet/i)).not.toBeInTheDocument();
+
+      // Verify pulsing dot structure for a live, readable status
+      const pingDot = badge.querySelector(".animate-ping");
+      expect(pingDot).not.toBeNull();
+      expect(pingDot.className).toContain("motion-reduce:hidden");
+    });
+
+    it("shows a neutral 'Status unavailable' when the fetch fails, never Operational", async () => {
+      // e.g. blocked by the production CSP (connect-src 'self')
+      global.fetch = vi.fn().mockRejectedValue(new TypeError("Failed to fetch"));
+      renderFooter();
+
+      const badge = await screen.findByRole("link", { name: /Stellar network status: Status unavailable/i });
+      expect(badge).toHaveTextContent("Stellar network status: Status unavailable");
+      expect(badge.className).toContain("bg-slate-50/80");
+      expect(badge.className).not.toMatch(/emerald|amber|rose/);
+      expect(badge.querySelector(".animate-ping")).toBeNull();
+      expect(screen.queryByText(/Operational/i)).not.toBeInTheDocument();
+    });
+
+    it("shows 'Status unavailable' for a non-2xx response or an unknown indicator", async () => {
+      global.fetch = vi.fn().mockResolvedValue({ ok: false, json: async () => ({}) });
+      const { unmount } = renderFooter();
+      await screen.findByRole("link", { name: /Stellar network status: Status unavailable/i });
+      unmount();
+
+      global.fetch = mockStatus("maintenance");
+      renderFooter();
+      await screen.findByRole("link", { name: /Stellar network status: Status unavailable/i });
+    });
+
+    it("updates badge status when live network status API returns non-operational indicators", async () => {
+      global.fetch = mockStatus("minor");
       renderFooter();
       await waitFor(() => {
         expect(
-          screen.getByRole("link", { name: /Stellar Mainnet: Degraded/i })
+          screen.getByRole("link", { name: /Stellar network status: Degraded/i })
         ).toBeInTheDocument();
       });
-    } finally {
-      global.fetch = originalFetch;
-    }
+    });
   });
 });

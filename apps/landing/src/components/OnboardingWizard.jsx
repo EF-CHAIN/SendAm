@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { Smartphone, Lock, Send, CheckCircle2, ArrowRight, ArrowLeft, RefreshCw, Sparkles, ChevronDown, Camera, FileText, Trash2, UploadCloud } from 'lucide-react';
-import { whatsappUrl } from '@/lib/links.js';
+import { whatsappCta } from '@/lib/links.js';
 import { compressImageForUpload } from '@/lib/imageCompression.js';
 import { COUNTRY_PRESETS, formatE164 } from '@/lib/phoneFormat.js';
 
@@ -354,6 +354,10 @@ export default function OnboardingWizard() {
       setStepError('');
     }
   };
+
+  // With no VITE_WHATSAPP_NUMBER there is no real wallet to start, so the
+  // button points at "How it works" instead of a bare wa.me link.
+  const completionCta = whatsappCta('create wallet', 'Start Real Wallet on WhatsApp');
 
   const handleReset = () => {
     clearDraft();
@@ -736,19 +740,18 @@ export default function OnboardingWizard() {
                   Simulated Onboarding & Transfer Complete!
                 </h3>
                 <p className="text-sm text-slate-600 max-w-md mx-auto">
-                  Your phone number is active on the Stellar ledger. In live usage, you can now send payments in WhatsApp simply by typing:
+                  This was a simulation in your browser. Nothing was created on the Stellar network and no money moved. Once SendAm's WhatsApp bot is live, a payment like this one would be sent by typing:
                 </p>
                 <div className="inline-block bg-slate-900 text-emerald-400 font-mono text-sm px-4 py-2 rounded-lg shadow-sm">
                   send 25 usdc to {recipient}
                 </div>
                 <div className="pt-4 flex flex-col sm:flex-row items-center justify-center gap-3">
                   <a
-                    href={whatsappUrl('create wallet')}
-                    target="_blank"
-                    rel="noopener noreferrer"
+                    href={completionCta.href}
+                    {...(completionCta.external ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
                     className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-primary font-semibold text-white hover:bg-emerald-600 shadow-md shadow-emerald-600/20 transition"
                   >
-                    Start Real Wallet on WhatsApp
+                    {completionCta.label}
                     <ArrowRight className="w-4 h-4" />
                   </a>
                   <button
