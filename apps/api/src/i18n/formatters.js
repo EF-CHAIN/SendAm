@@ -58,7 +58,14 @@ const formatDateByLocale = (dateInput, locale = 'en', options = {}) => {
  * @param {string|number} amountStr - The numeric amount as string or number.
  * @param {string} [currencyOrAsset='USDC'] - Currency or asset code (e.g. 'USD', 'NGN', 'EUR', 'GBP', 'USDC', 'XLM').
  * @param {string} [locale='en'] - The ISO language code ('en', 'fr', 'es').
+ * @param {Intl.NumberFormatOptions} [fiatOptions={}] - Overrides for the fiat
+ *   branch only (e.g. `{ maximumFractionDigits: 0, currencyDisplay: 'narrowSymbol' }`
+ *   for a rounded value hint). Ignored for crypto assets.
  * @returns {string} The formatted localized amount string.
+ *
+ * @example
+ * formatAmountByLocale(31000, 'NGN', 'en', { minimumFractionDigits: 0, maximumFractionDigits: 0, currencyDisplay: 'narrowSymbol' });
+ * // returns "₦31,000"
  *
  * @example
  * formatAmountByLocale('1000.50', 'USD', 'en');
@@ -72,7 +79,7 @@ const formatDateByLocale = (dateInput, locale = 'en', options = {}) => {
  * formatAmountByLocale('500', 'XLM', 'es');
  * // returns "500 XLM"
  */
-const formatAmountByLocale = (amountStr, currencyOrAsset = 'USDC', locale = 'en') => {
+const formatAmountByLocale = (amountStr, currencyOrAsset = 'USDC', locale = 'en', fiatOptions = {}) => {
   const num = Number(amountStr);
   if (Number.isNaN(num)) return `${amountStr} ${currencyOrAsset}`;
 
@@ -92,11 +99,12 @@ const formatAmountByLocale = (amountStr, currencyOrAsset = 'USDC', locale = 'en'
         currency: currencyOrAsset.toUpperCase(),
         minimumFractionDigits: 2,
         maximumFractionDigits: 4,
+        ...fiatOptions,
       }).format(num);
     }
 
     // For XLM, USDC or custom crypto assets, preserve precision
-    const decimals = amountStr.includes('.') ? amountStr.split('.')[1].length : 0;
+    const decimals = String(amountStr).includes('.') ? String(amountStr).split('.')[1].length : 0;
     const formattedNum = new Intl.NumberFormat(targetLocale, {
       minimumFractionDigits: decimals > 0 ? Math.min(decimals, 2) : 0,
       maximumFractionDigits: 7,

@@ -51,6 +51,31 @@ const catalog = {
     template_missing_error: 'Template delivery failed or template is missing/rejected.',
     invalid_destination: '"{label}" isn\'t a saved contact or a valid Stellar address. Save it first, or send to a valid address directly.',
     fallback_menu: 'I can help you send money, check balance, receive money, or show receipts.',
+    // Background-job alerts: deposits (jobs/deposits.jobs.js) and SEP-24
+    // anchor status updates (jobs/sep24Poll.job.js), #1316.
+    deposit_received: 'You received {amount} {asset}{hint}.',
+    deposit_value_hint: ' (~{value})',
+    deposit_unrecognized_issuer: 'You received {amount} {asset} from an unrecognized issuer. This is not verified {asset} and no value has been assigned to it. Contact support if you were not expecting this.',
+    sep24_action_deposit: 'deposit',
+    sep24_action_withdrawal: 'withdrawal',
+    sep24_ref: ' (Ref: {id})',
+    sep24_detail: ': {message}',
+    sep24_link: ' Details: {url}',
+    sep24_stellar_tx: ' Stellar tx: {id}.',
+    sep24_pending_user_transfer_start: 'Action needed: please send your {amount} to complete your {action}{ref}.{link}',
+    sep24_pending_user_transfer_complete: 'Transfer received: your {amount} {action} is now being processed{ref}.',
+    sep24_pending_trust: 'Action needed: please establish a trustline for {asset} to receive your {amount} {action}{ref}.',
+    sep24_pending_user: 'Action required: our partner needs additional confirmation for your {amount} {action}{ref}.{detail}{link}',
+    sep24_pending_external: 'Update: your {amount} {action} is awaiting external payment rail confirmation{ref}.',
+    sep24_pending_anchor: 'Update: your {amount} {action} is being processed by our anchor partner{ref}.',
+    sep24_pending_stellar: 'Update: your {amount} {action} is settling on the Stellar network{ref}.',
+    sep24_completed: 'Your {amount} {action} has been completed{ref}.{stellarTx}',
+    sep24_refunded: 'Your {amount} {action} has been refunded{ref}{detail}.',
+    sep24_expired: 'Your {amount} {action} session has expired{ref}. Please start a new request when ready.',
+    sep24_error: 'Your {amount} {action} failed{ref}{detail}. Please contact support if funds were debited.',
+    sep24_no_market: 'Your {amount} {action} could not be completed because the market is currently unavailable{ref}.',
+    sep24_too_small: 'Your {amount} {action} failed because the amount is below the minimum limit{ref}.',
+    sep24_too_large: 'Your {amount} {action} failed because the amount exceeds the maximum limit{ref}.',
   },
   fr: {
     welcome_help: 'SendAm peut vous aider à envoyer de l\'argent, recevoir de l\'argent, consulter votre solde, vos contacts, l\'historique des transactions et vos reçus.',
@@ -82,6 +107,31 @@ const catalog = {
     template_missing_error: 'Échec de la livraison du modèle ou modèle manquant/rejeté.',
     invalid_destination: '"{label}" n\'est pas un contact enregistré ni une adresse Stellar valide. Enregistrez-le d\'abord ou envoyez directement à une adresse valide.',
     fallback_menu: 'Je peux vous aider à envoyer de l\'argent, consulter votre solde, recevoir de l\'argent ou afficher des reçus.',
+    // Background-job alerts: deposits (jobs/deposits.jobs.js) and SEP-24
+    // anchor status updates (jobs/sep24Poll.job.js), #1316.
+    deposit_received: 'Vous avez reçu {amount} {asset}{hint}.',
+    deposit_value_hint: ' (~{value})',
+    deposit_unrecognized_issuer: 'Vous avez reçu {amount} {asset} d\'un émetteur non reconnu. Ce n\'est pas du {asset} vérifié et aucune valeur ne lui a été attribuée. Contactez le support si vous ne vous y attendiez pas.',
+    sep24_action_deposit: 'dépôt',
+    sep24_action_withdrawal: 'retrait',
+    sep24_ref: ' (Réf. : {id})',
+    sep24_detail: ' : {message}',
+    sep24_link: ' Détails : {url}',
+    sep24_stellar_tx: ' Transaction Stellar : {id}.',
+    sep24_pending_user_transfer_start: 'Action requise : veuillez envoyer vos {amount} pour finaliser votre {action}{ref}.{link}',
+    sep24_pending_user_transfer_complete: 'Transfert reçu : votre {action} de {amount} est en cours de traitement{ref}.',
+    sep24_pending_trust: 'Action requise : veuillez créer une trustline pour {asset} afin de recevoir votre {action} de {amount}{ref}.',
+    sep24_pending_user: 'Action requise : notre partenaire a besoin d\'une confirmation supplémentaire pour votre {action} de {amount}{ref}.{detail}{link}',
+    sep24_pending_external: 'Mise à jour : votre {action} de {amount} attend la confirmation du réseau de paiement externe{ref}.',
+    sep24_pending_anchor: 'Mise à jour : votre {action} de {amount} est en cours de traitement par notre partenaire ancre{ref}.',
+    sep24_pending_stellar: 'Mise à jour : votre {action} de {amount} est en cours de règlement sur le réseau Stellar{ref}.',
+    sep24_completed: 'Votre {action} de {amount} est terminé{ref}.{stellarTx}',
+    sep24_refunded: 'Votre {action} de {amount} a été remboursé{ref}{detail}.',
+    sep24_expired: 'La session de votre {action} de {amount} a expiré{ref}. Veuillez lancer une nouvelle demande quand vous serez prêt.',
+    sep24_error: 'Votre {action} de {amount} a échoué{ref}{detail}. Contactez le support si des fonds ont été débités.',
+    sep24_no_market: 'Votre {action} de {amount} n\'a pas pu aboutir car le marché est actuellement indisponible{ref}.',
+    sep24_too_small: 'Votre {action} de {amount} a échoué car le montant est inférieur à la limite minimale{ref}.',
+    sep24_too_large: 'Votre {action} de {amount} a échoué car le montant dépasse la limite maximale{ref}.',
   },
   es: {
     welcome_help: 'SendAm puede ayudarle a enviar dinero, recibir dinero, consultar saldo, contactos, historial de transacciones y recibos.',
@@ -113,6 +163,31 @@ const catalog = {
     template_missing_error: 'Error en la entrega de la plantilla o plantilla ausente/rechazada.',
     invalid_destination: '"{label}" no es un contacto guardado ni una dirección Stellar válida. Guárdelo primero o envíe a una dirección válida directamente.',
     fallback_menu: 'Puedo ayudarle a enviar dinero, consultar saldo, recibir dinero o mostrar recibos.',
+    // Background-job alerts: deposits (jobs/deposits.jobs.js) and SEP-24
+    // anchor status updates (jobs/sep24Poll.job.js), #1316.
+    deposit_received: 'Recibió {amount} {asset}{hint}.',
+    deposit_value_hint: ' (~{value})',
+    deposit_unrecognized_issuer: 'Recibió {amount} {asset} de un emisor no reconocido. No es {asset} verificado y no se le ha asignado ningún valor. Contacte con soporte si no lo esperaba.',
+    sep24_action_deposit: 'depósito',
+    sep24_action_withdrawal: 'retiro',
+    sep24_ref: ' (Ref.: {id})',
+    sep24_detail: ': {message}',
+    sep24_link: ' Detalles: {url}',
+    sep24_stellar_tx: ' Transacción Stellar: {id}.',
+    sep24_pending_user_transfer_start: 'Acción necesaria: envíe sus {amount} para completar su {action}{ref}.{link}',
+    sep24_pending_user_transfer_complete: 'Transferencia recibida: su {action} de {amount} se está procesando{ref}.',
+    sep24_pending_trust: 'Acción necesaria: establezca una trustline para {asset} para recibir su {action} de {amount}{ref}.',
+    sep24_pending_user: 'Acción requerida: nuestro socio necesita una confirmación adicional para su {action} de {amount}{ref}.{detail}{link}',
+    sep24_pending_external: 'Actualización: su {action} de {amount} está pendiente de confirmación de la red de pago externa{ref}.',
+    sep24_pending_anchor: 'Actualización: su {action} de {amount} está siendo procesado por nuestro socio ancla{ref}.',
+    sep24_pending_stellar: 'Actualización: su {action} de {amount} se está liquidando en la red Stellar{ref}.',
+    sep24_completed: 'Su {action} de {amount} se ha completado{ref}.{stellarTx}',
+    sep24_refunded: 'Su {action} de {amount} ha sido reembolsado{ref}{detail}.',
+    sep24_expired: 'La sesión de su {action} de {amount} ha caducado{ref}. Inicie una nueva solicitud cuando esté listo.',
+    sep24_error: 'Su {action} de {amount} ha fallado{ref}{detail}. Contacte con soporte si se debitaron fondos.',
+    sep24_no_market: 'Su {action} de {amount} no pudo completarse porque el mercado no está disponible en este momento{ref}.',
+    sep24_too_small: 'Su {action} de {amount} ha fallado porque el importe está por debajo del límite mínimo{ref}.',
+    sep24_too_large: 'Su {action} de {amount} ha fallado porque el importe supera el límite máximo{ref}.',
   },
 };
 
@@ -120,12 +195,15 @@ const SUPPORTED_LOCALES = ['en', 'fr', 'es'];
 
 const t = (key, params = {}, locale = 'en') => {
   const loc = SUPPORTED_LOCALES.includes(locale) ? locale : 'en';
-  let message = (catalog[loc] && catalog[loc][key]) || (catalog['en'] && catalog['en'][key]) || key;
+  const message = (catalog[loc] && catalog[loc][key]) || (catalog['en'] && catalog['en'][key]) || key;
 
-  for (const [paramKey, paramVal] of Object.entries(params)) {
-    message = message.replaceAll(`{${paramKey}}`, paramVal != null ? String(paramVal) : '');
-  }
-  return message;
+  // Single pass, so a value that itself contains "{name}" (for example free
+  // text from an anchor) is inserted literally and never expanded again.
+  return message.replace(/\{(\w+)\}/g, (placeholder, paramKey) => {
+    if (!Object.prototype.hasOwnProperty.call(params, paramKey)) return placeholder;
+    const paramVal = params[paramKey];
+    return paramVal != null ? String(paramVal) : '';
+  });
 };
 
 module.exports = {
