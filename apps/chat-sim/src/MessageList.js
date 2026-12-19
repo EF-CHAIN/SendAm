@@ -521,7 +521,9 @@ export function parseQuickReplies(message) {
   return replies;
 }
 
-const STATUS_LABELS = { pending: 'sending', sent: 'sent', delivered: 'delivered', read: 'read' };
+const STATUS_LABELS = {
+  pending: 'sending', sent: 'sent', delivered: 'delivered', read: 'read', failed: 'failed to send',
+};
 
 /** Spoken form of a message, e.g. "You, 10:42: balance, delivered". */
 export function messageLabel(message) {

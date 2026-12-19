@@ -4,6 +4,7 @@ import ChatScreen from '../ChatScreen';
 import MessageList, { MessageAnnouncer, messageLabel } from '../MessageList';
 
 jest.mock('../api', () => ({
+  ...jest.requireActual('../api'),
   fetchMessages: jest.fn().mockResolvedValue([]),
 }));
 
@@ -183,6 +184,10 @@ describe('message labels', () => {
     const bubble = (who) => renderer.root.findAllByProps({ testID: `bubble-${who}` })[0].props.accessibilityLabel;
     expect(bubble('user')).toBe(`You, ${time}: balance, delivered`);
     expect(bubble('bot')).toBe(`SendAm, ${time}: 10 XLM`);
+  });
+
+  it('says when a message failed to send', () => {
+    expect(messageLabel({ sender: 'user', text: 'balance', status: 'failed' })).toBe('You: balance, failed to send');
   });
 
   it('describes attachments and list messages instead of raw payloads', () => {
