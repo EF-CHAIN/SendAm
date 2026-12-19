@@ -1,7 +1,8 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import TransactionDetail from './TransactionDetail';
 import { describe, it, expect, vi } from 'vitest';
+import { axe } from 'jest-axe';
 import * as adminApi from '@/lib/adminApi';
 
 vi.mock('@/lib/receiptPdf', () => ({
@@ -97,5 +98,74 @@ describe('TransactionDetail Component - Explorer Deep Links', () => {
       'href',
       'https://horizon.stellar.org/transactions/9876543210fedcba9876543210fedcba9876543210fedcba9876543210fedcba'
     );
+  });
+});
+
+describe('TransactionDetail Event Timeline', () => {
+  const renderDetail = (id) => render(
+    <MemoryRouter initialEntries={[`/transactions/${id}`]}>
+      <Routes>
+        <Route path="/transactions/:id" element={<TransactionDetail />} />
+      </Routes>
+    </MemoryRouter>
+  );
+
+  it('renders events in chronological order with testnet explorer link and passes axe', async () => {
+    const hash = 'abc123def4567890';
+    vi.spyOn(adminApi, 'getAdminTransaction').mockResolvedValueOnce({
+      data: {
+        _id: 'tx_tl_1',
+        type: 'transfer',
+        amount: '50',
+        asset: 'USDC',
+        status: 'success',
+        network: 'testnet',
+        createdAt: '2026-12-16T10:00:00Z',
+      },
+    });
+    vi.spyOn(adminApi, 'getTransactionEvents').mockResolvedValueOnce({
+      data: {
+        items: [
+          { id: 'e3', eventType: 'payment.settled', actorType: 'system', createdAt: '2026-12-16T10:00:12Z', payload: { txHash: hash } },
+          { id: 'e1', eventType: 'payment.initiated', actorType: 'user', createdAt: '2026-12-16T10:00:00Z', payload: {} },
+          { id: 'e2', eventType: 'custom.event', actorType: 'system', createdAt: '2026-12-16T10:00:05Z', payload: {} },
+        ],
+      },
+    });
+
+    const { container } = renderDetail('tx_tl_1');
+    const list = await screen.findByRole('list', { name: /transfer event timeline/i });
+    const items = within(list).getAllByRole('listitem');
+    expect(items).toHaveLength(3);
+    expect(items[0]).toHaveTextContent('Payment initiated');
+    expect(items[1]).toHaveTextContent('custom.event');
+    expect(items[2]).toHaveTextContent('Settled on Stellar');
+    expect(within(items[2]).getByRole('link', { name: /view on stellar\.expert/i }))
+      .toHaveAttribute('href', `https://stellar.expert/explorer/testnet/tx/${hash}`);
+
+    const results = await axe(container);
+    expect(results).toHaveNoViolations();
+  });
+
+  it('shows empty state when no events are recorded', async () => {
+    vi.spyOn(adminApi, 'getAdminTransaction').mockResolvedValueOnce({
+      data: { _id: 'tx_tl_empty', type: 'deposit', amount: '10', asset: 'USDC', status: 'pending', createdAt: '2026-12-16T10:00:00Z' },
+    });
+    vi.spyOn(adminApi, 'getTransactionEvents').mockResolvedValueOnce({ data: { items: [] } });
+
+    renderDetail('tx_tl_empty');
+    expect(await screen.findByText('No recorded events for this transfer')).toBeInTheDocument();
+  });
+
+  it('keeps the rest of the page visible when the events request fails', async () => {
+    vi.spyOn(adminApi, 'getAdminTransaction').mockResolvedValueOnce({
+      data: { _id: 'tx_tl_err', type: 'deposit', amount: '75', asset: 'USDC', status: 'success', createdAt: '2026-12-16T10:00:00Z' },
+    });
+    vi.spyOn(adminApi, 'getTransactionEvents').mockRejectedValueOnce(new Error('events down'));
+
+    renderDetail('tx_tl_err');
+    expect(await screen.findByRole('heading', { name: 'Transaction Detail' })).toBeInTheDocument();
+    expect(screen.getByText('75 USDC')).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Unable to load timeline events for this transfer.');
   });
 });
