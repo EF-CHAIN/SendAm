@@ -42,7 +42,7 @@ const { processMessage } = require('../src/whatsapp/assistant.service');
 const PHONE = '+2348000001267';
 const DESTINATION = 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7';
 
-const PIN_NOTICE = /PIN entered/;
+const PIN_NOTICE = /PIN entered|Code PIN saisi/;
 
 const coded = (code, message = code) => Object.assign(new Error(message), { code });
 const horizon = (transaction, operations) => Object.assign(new Error('Request failed with status code 400'), {
@@ -211,7 +211,7 @@ describe('payment failure after the PIN (#1267)', () => {
     });
     await send('1234');
     assert.equal(replies.length, 1);
-    assert.match(replies[0], /^Payment pending\. Receipt: /);
+    assert.match(replies[0], /^Payment on its way\. Receipt: SDA-/);
   });
 });
 
