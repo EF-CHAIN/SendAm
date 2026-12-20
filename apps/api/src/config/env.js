@@ -261,6 +261,7 @@ module.exports = {
     fxMaxRateAgeMs: Number(process.env.PRICING_FX_MAX_RATE_AGE_MS || 60000),
     fxMinProviders: Number(process.env.PRICING_FX_MIN_PROVIDERS || 1),
     fxMaxDisagreementBps: Number(process.env.PRICING_FX_MAX_DISAGREEMENT_BPS || 200),
+    maxSpreadBps: process.env.PRICING_FX_MAX_SPREAD_BPS ? Number(process.env.PRICING_FX_MAX_SPREAD_BPS) : null,
     fxAlertWebhookUrl: process.env.PRICING_FX_ALERT_WEBHOOK_URL || process.env.ERROR_MONITOR_WEBHOOK_URL,
     fxAlertToken: process.env.PRICING_FX_ALERT_TOKEN || process.env.ERROR_MONITOR_TOKEN,
     fxAlertCooldownMs: Number(process.env.PRICING_FX_ALERT_COOLDOWN_MS || 60000),
