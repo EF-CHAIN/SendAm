@@ -4,9 +4,9 @@
 
 import { EXCHANGE_RATES } from '@/lib/currencyConstants.js';
 
-// SendAm charges a flat 1%.
+// Example service fee rate used for illustrative landing calculator estimates.
 export const SENDAM_FEE_RATE = 0.01;
-export const SENDAM_FEE_PERCENT = 1;
+export const SENDAM_FEE_PERCENT = SENDAM_FEE_RATE * 100;
 
 // Traditional bank wire / money transfer fees typically range from 6% to 8%.
 export const TRADITIONAL_FEE_RATE = 0.07;
