@@ -122,21 +122,21 @@ const makePrisma = (txList) => {
 // ---------------------------------------------------------------------------
 // Confirmed: Horizon returns successful=true → success + receipt callback
 // ---------------------------------------------------------------------------
-test('reconcileStaleTransactions: txHash confirmed on Horizon → success and receipt callback fired', async () => {
+test('reconcileStaleTransactions: txHash confirmed on Horizon → success', async () => {
   const prisma = makePrisma([recentPendingTx()]);
-  const receipts = [];
+  const transitions = [];
 
   await reconcileStaleTransactions({
     prisma,
     horizonServer: makeHorizon({ txResult: 'found' }),
-    onReceipt: async (tx) => receipts.push(tx),
+    onTransition: async (tx, toState) => transitions.push([tx.id, toState]),
   });
 
   assert.equal(prisma._updated.length, 1);
   assert.equal(prisma._updated[0].data.status, 'success');
   assert.ok(prisma._updated[0].data.explorerUrl.includes('hash_abc'));
   assert.ok(prisma._updated[0].data.metadata.confirmedAt, 'confirmedAt must be recorded');
-  assert.equal(receipts.length, 1, 'receipt callback must fire exactly once on confirmation');
+  assert.deepEqual(transitions, [['tx_100', 'success']]);
 });
 
 // ---------------------------------------------------------------------------
@@ -288,10 +288,10 @@ test('reconcileStaleTransactions: looks up the hash through the real Horizon SDK
 // ---------------------------------------------------------------------------
 // No txHash path: match via payment history → success + receipt
 // ---------------------------------------------------------------------------
-test('reconcileStaleTransactions: no txHash, payment history match → success and receipt callback', async () => {
+test('reconcileStaleTransactions: no txHash, payment history match → success', async () => {
   const tx = expiredTx({ txHash: null, destination: 'G_RECIPIENT' });
   const prisma = makePrisma([tx]);
-  const receipts = [];
+  const transitions = [];
 
   const horizonWithHistory = makeHorizon({
     payments: [{ type: 'payment', amount: '50', to: 'G_RECIPIENT', transaction_hash: 'hash_from_history' }],
@@ -300,12 +300,12 @@ test('reconcileStaleTransactions: no txHash, payment history match → success a
   await reconcileStaleTransactions({
     prisma,
     horizonServer: horizonWithHistory,
-    onReceipt: async (t) => receipts.push(t),
+    onTransition: async (t, toState) => transitions.push([t.id, toState]),
   });
 
   assert.equal(prisma._updated[0].data.status, 'success');
   assert.equal(prisma._updated[0].data.txHash, 'hash_from_history');
-  assert.equal(receipts.length, 1);
+  assert.deepEqual(transitions, [['tx_old', 'success']]);
 });
 
 // ---------------------------------------------------------------------------
@@ -343,6 +343,66 @@ test('reconcileStaleTransactions: no match found, window still open → no prema
   });
 
   assert.equal(prisma._updated.length, 0, 'must not fail a transaction while its window is still open');
+});
+
+// ---------------------------------------------------------------------------
+// onTransition hook (#1276)
+// ---------------------------------------------------------------------------
+// Honours the status filter, so a second run only sees rows still open.
+const makeStatefulPrisma = (tx) => {
+  const prisma = makePrisma([tx]);
+  const findAll = prisma.transaction.findMany;
+  prisma.transaction.findMany = async ({ where }) =>
+    (await findAll()).filter((row) => where.status.in.includes(row.status));
+  return prisma;
+};
+
+const TRANSITION_CASES = [
+  ['hash confirmed', recentPendingTx(), { txResult: 'found' }, 'success'],
+  ['payment history match', expiredTx({ txHash: null }), { payments: [{ type: 'payment', amount: '50', transaction_hash: 'h' }] }, 'success'],
+  ['unsuccessful on ledger', recentPendingTx(), { txResult: 'failed' }, 'failed'],
+  ['hash not found after the window', expiredTx(), {}, 'expired'],
+  ['no hash and no evidence', expiredTx({ txHash: null }), {}, 'failed'],
+];
+
+for (const [name, tx, horizon, toState] of TRANSITION_CASES) {
+  test(`onTransition: ${name} → called once with ${toState}, not again on a second run`, async () => {
+    const prisma = makeStatefulPrisma(tx);
+    const calls = [];
+    const run = () => reconcileStaleTransactions({
+      prisma,
+      horizonServer: makeHorizon(horizon),
+      onTransition: async (updated, state) => calls.push([updated.id, updated.status, state]),
+    });
+
+    assert.equal((await run()).updatedCount, 1);
+    assert.equal((await run()).updatedCount, 0);
+    assert.deepEqual(calls, [[tx.id, toState, toState]]);
+  });
+
+  test(`onTransition: ${name} → a throwing callback keeps the ${toState} transition`, async () => {
+    const prisma = makeStatefulPrisma(tx);
+    const result = await reconcileStaleTransactions({
+      prisma,
+      horizonServer: makeHorizon(horizon),
+      onTransition: async () => { throw new Error('callback down'); },
+    });
+
+    assert.equal(result.updatedCount, 1);
+    assert.equal((await prisma.transaction.findUnique({ where: { id: tx.id } })).status, toState);
+  });
+}
+
+test('onTransition: not called when another writer wins the compare-and-set', async () => {
+  const prisma = makeStatefulPrisma(recentPendingTx());
+  prisma.transaction.updateMany = async () => ({ count: 0 });
+  const calls = [];
+  await reconcileStaleTransactions({
+    prisma,
+    horizonServer: makeHorizon({ txResult: 'found' }),
+    onTransition: async (...args) => calls.push(args),
+  });
+  assert.equal(calls.length, 0);
 });
 
 // ---------------------------------------------------------------------------
