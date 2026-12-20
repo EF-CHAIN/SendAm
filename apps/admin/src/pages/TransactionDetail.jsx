@@ -348,7 +348,11 @@ export default function TransactionDetail() {
               ? (
                 <button
                   type="button"
-                  onClick={() => navigate(`/users?phone=${encodeURIComponent(tx.userId.phoneNumber)}`)}
+                  onClick={() => navigate(
+                    tx.userId?.id || tx.userId?._id
+                      ? `/users/${encodeURIComponent(tx.userId.id || tx.userId._id)}`
+                      : `/users?phone=${encodeURIComponent(tx.userId.phoneNumber)}`
+                  )}
                   className="text-primary hover:underline text-left"
                 >
                   {tx.userId.phoneNumber}

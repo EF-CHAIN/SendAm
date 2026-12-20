@@ -337,6 +337,51 @@ const getStats = async (req, res, next) => {
   }
 };
 
+const maskPhoneForDetail = (phone) => {
+  if (typeof phone !== 'string' || !phone.trim()) return null;
+  const trimmed = phone.trim();
+  if (trimmed.length <= 4) return '****';
+  return `***${trimmed.slice(-4)}`;
+};
+
+const getUser = async (req, res, next) => {
+  try {
+    const user = await prisma.user.findUnique({
+      where: { id: req.params.id },
+      include: {
+        wallets: {
+          select: {
+            id: true,
+            chain: true,
+            publicKey: true,
+            network: true,
+            funded: true,
+            fundingState: true,
+            trustlineState: true,
+            createdAt: true,
+          },
+        },
+      },
+    });
+    if (!user) return sendError(res, 'User not found', 404);
+    const sanitized = {
+      ...user,
+      phoneNumber: maskPhoneForDetail(user.phoneNumber),
+      pinHash: undefined,
+      encryptedSecretKey: undefined,
+      wallets: Array.isArray(user.wallets)
+        ? withIdAliases(user.wallets.map((w) => ({ ...w, encryptedSecretKey: undefined })))
+        : [],
+    };
+    delete sanitized.pinHash;
+    delete sanitized.encryptedSecretKey;
+    const item = withIdAliases([sanitized])[0];
+    return sendSuccess(res, item);
+  } catch (error) {
+    return next(error);
+  }
+};
+
 const getUsers = async (req, res, next) => {
   try {
     const limit = parseLimit(req.query.limit);
@@ -357,6 +402,35 @@ const getUsers = async (req, res, next) => {
     const items = withIdAliases(result.items.map((user) => ({ ...user, pinHash: undefined })));
     sendCursorPaginated(res, items, { limit, nextCursor: result.nextCursor, prevCursor: result.prevCursor, total });
   } catch (error) { return next(error); }
+};
+
+const getWallet = async (req, res, next) => {
+  try {
+    const wallet = await prisma.wallet.findUnique({
+      where: { id: req.params.id },
+      include: { user: { select: { id: true, phoneNumber: true, whatsappName: true } } },
+    });
+    if (!wallet) return sendError(res, 'Wallet not found', 404);
+    const sanitizedOwner = wallet.user
+      ? {
+          id: wallet.user.id,
+          _id: wallet.user.id,
+          phoneNumber: maskPhoneForDetail(wallet.user.phoneNumber),
+          whatsappName: wallet.user.whatsappName,
+        }
+      : null;
+    const sanitized = {
+      ...wallet,
+      encryptedSecretKey: undefined,
+      userId: sanitizedOwner,
+    };
+    delete sanitized.encryptedSecretKey;
+    delete sanitized.user;
+    const item = withIdAliases([sanitized])[0];
+    return sendSuccess(res, item);
+  } catch (error) {
+    return next(error);
+  }
 };
 
 const getWallets = async (req, res, next) => {
@@ -1214,7 +1288,9 @@ module.exports = {
   resetCredential,
   revokeAdministratorSessions,
   getStats,
+  getUser,
   getUsers,
+  getWallet,
   getWallets,
   getTransaction,
   getTransactions,
