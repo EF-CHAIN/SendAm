@@ -57,14 +57,29 @@ const expiredTx = (overrides = {}) => ({
   ...overrides,
 });
 
-const makeHorizon = ({ txResult, payments = [] } = {}) => ({
+// `ledgerClosedAt` is the close time of the latest ledger Horizon reports;
+// it defaults to now. Pass `ledgerClosedAt: 'error'` to make that lookup fail.
+const makeHorizon = ({ txResult, payments = [], ledgerClosedAt = new Date() } = {}) => ({
   transactions: () => ({
-    transactionHash: () => ({
+    transaction: () => ({
       call: async () => {
         if (txResult === 'found') return { successful: true };
         if (txResult === 'failed') return { successful: false };
+        if (txResult === '429' || txResult === '503') {
+          throw Object.assign(new Error(`Request failed with status code ${txResult}`), { response: { status: Number(txResult) } });
+        }
         throw { response: { status: 404 } };
       },
+    }),
+  }),
+  ledgers: () => ({
+    order: () => ({
+      limit: () => ({
+        call: async () => {
+          if (ledgerClosedAt === 'error') throw new Error('socket hang up');
+          return { records: [{ closed_at: new Date(ledgerClosedAt).toISOString() }] };
+        },
+      }),
     }),
   }),
   payments: () => ({
@@ -178,6 +193,96 @@ test('reconcileStaleTransactions: Horizon 404 after ledger sequence window close
     'reason must be ledger_sequence_expired, not a wall-clock message',
   );
   assert.ok(prisma._updated[0].data.metadata.expiredAt);
+});
+
+// ---------------------------------------------------------------------------
+// maxTime boundary: expiry follows the latest closed ledger, not the local clock
+// ---------------------------------------------------------------------------
+test('reconcileStaleTransactions: Horizon 404 is only conclusive once a ledger closes past the window', async () => {
+  const lastWrite = new Date(Date.now() - 30 * 60 * 1000);
+  const windowEnd = lastWrite.getTime() + 5 * 60 * 1000;
+  const cases = [
+    { name: 'ledger still before the window end', ledgerClosedAt: windowEnd - 1000, expected: undefined },
+    { name: 'ledger exactly at the window end', ledgerClosedAt: windowEnd, expected: undefined },
+    { name: 'ledger past the window end', ledgerClosedAt: windowEnd + 1000, expected: 'expired' },
+  ];
+
+  for (const { name, ledgerClosedAt, expected } of cases) {
+    const prisma = makePrisma([expiredTx({ createdAt: lastWrite, updatedAt: lastWrite })]);
+
+    await reconcileStaleTransactions({
+      prisma,
+      horizonServer: makeHorizon({ txResult: '404', ledgerClosedAt }),
+    });
+
+    assert.equal(prisma._updated[0]?.data.status, expected, name);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Retried payment: the window runs from the last write, not from createdAt
+// ---------------------------------------------------------------------------
+test('reconcileStaleTransactions: Horizon 404 on a payment rewritten 1 min ago → no change even if created long ago', async () => {
+  const prisma = makePrisma([expiredTx({ updatedAt: new Date(Date.now() - 60 * 1000) })]);
+
+  await reconcileStaleTransactions({
+    prisma,
+    horizonServer: makeHorizon({ txResult: '404' }),
+  });
+
+  assert.equal(prisma._updated.length, 0, 'a freshly rebuilt envelope may still land');
+});
+
+// ---------------------------------------------------------------------------
+// Inconclusive Horizon answers never fail a payment that has a txHash
+// ---------------------------------------------------------------------------
+for (const txResult of ['429', '503']) {
+  test(`reconcileStaleTransactions: Horizon ${txResult} on an old txHash → no status change`, async () => {
+    const prisma = makePrisma([expiredTx()]);
+
+    await reconcileStaleTransactions({
+      prisma,
+      horizonServer: makeHorizon({ txResult }),
+    });
+
+    assert.equal(prisma._updated.length, 0, `a ${txResult} says nothing about the transaction`);
+  });
+}
+
+test('reconcileStaleTransactions: Horizon 404 but the latest ledger cannot be read → no status change', async () => {
+  const prisma = makePrisma([expiredTx()]);
+
+  await reconcileStaleTransactions({
+    prisma,
+    horizonServer: makeHorizon({ txResult: '404', ledgerClosedAt: 'error' }),
+  });
+
+  assert.equal(prisma._updated.length, 0, 'expiry cannot be proven without a ledger close time');
+});
+
+// ---------------------------------------------------------------------------
+// The real SDK builder: only the HTTP client is stubbed, so a wrong method
+// name on TransactionCallBuilder fails here instead of being hidden by a mock.
+// ---------------------------------------------------------------------------
+test('reconcileStaleTransactions: looks up the hash through the real Horizon SDK builder', async (t) => {
+  const { Horizon } = require('@stellar/stellar-sdk');
+  const requested = [];
+  t.mock.method(Horizon.AxiosClient, 'get', async (url) => {
+    requested.push(url);
+    if (url.includes('/transactions/hash_old')) {
+      return { data: { hash: 'hash_old', successful: true, created_at: '2026-12-01T00:00:00Z' } };
+    }
+    throw new Error(`unexpected request ${url}`);
+  });
+  const prisma = makePrisma([expiredTx()]);
+
+  await reconcileStaleTransactions({
+    prisma,
+    horizonServer: new Horizon.Server('https://horizon-testnet.stellar.org'),
+  });
+
+  assert.deepEqual(requested, ['https://horizon-testnet.stellar.org/transactions/hash_old']);
+  assert.equal(prisma._updated[0].data.status, 'success');
 });
 
 // ---------------------------------------------------------------------------

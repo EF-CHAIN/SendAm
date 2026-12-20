@@ -329,8 +329,8 @@ zero balance. Strings must use plain decimals (no grouping, currency symbols,
 or exponent notation); null, empty strings, booleans, NaN and infinity are rejected.
 Transaction limits and backend money rules are unchanged.
 
-The formatter tests run in the existing admin CI suite through the shared alias:
-`npm run test:admin -- src/lib/formatCurrency.test.js`.
+The formatter tests live next to it in `src/formatCurrency.test.js` and run with the rest of
+this package's suite: `npm run test:shared`.
 
 ### `formatDate(dateString)`
 

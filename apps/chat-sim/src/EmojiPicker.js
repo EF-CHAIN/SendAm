@@ -34,6 +34,7 @@ export default function EmojiPicker({ onSelect, onClose, bottom, maxHeight }) {
   const [category, setCategory] = useState('Smileys');
   const [query, setQuery] = useState('');
   const searchRef = useRef(null);
+  const tabRefs = useRef({});
   const search = query.trim().toLowerCase();
   const entries = (search ? CATEGORIES : CATEGORIES.filter(group => group.name === category))
     .flatMap(group => group.entries)
@@ -59,6 +60,18 @@ export default function EmojiPicker({ onSelect, onClose, bottom, maxHeight }) {
     };
   }, [onClose]);
 
+  // WAI-ARIA tabs on web: one tab stop for the row, arrow keys move between
+  // categories (wrapping), Home and End jump to the ends.
+  const onTabKeyDown = (event, index) => {
+    const target = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: CATEGORIES.length - 1 }[event.key];
+    if (target === undefined) return;
+    event.preventDefault();
+    const next = CATEGORIES[(target + CATEGORIES.length) % CATEGORIES.length].name;
+    setCategory(next);
+    setQuery('');
+    tabRefs.current[next]?.focus();
+  };
+
   return (
     <View
       testID="emoji-picker"
@@ -78,9 +91,13 @@ export default function EmojiPicker({ onSelect, onClose, bottom, maxHeight }) {
           value={query} onChangeText={setQuery} autoCorrect={false} autoCapitalize="none"
           className="border border-gray-300 rounded-lg px-3 py-2 text-base mb-2" />
         <View accessibilityRole="tablist" className="flex-row gap-1 mb-2">
-          {CATEGORIES.map(group => (
+          {CATEGORIES.map((group, index) => (
             <Pressable key={group.name} accessibilityRole="tab" accessibilityLabel={group.name}
               accessibilityState={{ selected: !search && group.name === category }}
+              ref={node => { tabRefs.current[group.name] = node; }}
+              {...(Platform.OS === 'web'
+                ? { focusable: group.name === category, onKeyDown: event => onTabKeyDown(event, index) }
+                : {})}
               onPress={() => { setCategory(group.name); setQuery(''); }}
               className={`flex-1 rounded-lg items-center justify-center ${!search && group.name === category ? 'bg-green-100' : 'bg-gray-100'}`}
               style={{ minHeight: 44 }}>

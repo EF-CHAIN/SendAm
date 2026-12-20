@@ -466,3 +466,120 @@ describe('SEP-24 Status Polling and Webhook Handlers (#946)', () => {
     });
   });
 });
+
+describe('SEP-24 status alerts are localized (#1316)', () => {
+  const base = {
+    kind: 'withdrawal',
+    amount: '50',
+    assetCode: 'USDC',
+    anchorTransactionId: 'anc-77',
+  };
+
+  const expected = {
+    completed: {
+      en: 'Your 50 USDC withdrawal has been completed (Ref: anc-77). Stellar tx: abc123.',
+      fr: 'Votre retrait de 50 USDC est terminé (Réf. : anc-77). Transaction Stellar : abc123.',
+      es: 'Su retiro de 50 USDC se ha completado (Ref.: anc-77). Transacción Stellar: abc123.',
+    },
+    refunded: {
+      en: 'Your 50 USDC withdrawal has been refunded (Ref: anc-77): Returned to wallet.',
+      fr: 'Votre retrait de 50 USDC a été remboursé (Réf. : anc-77) : Returned to wallet.',
+      es: 'Su retiro de 50 USDC ha sido reembolsado (Ref.: anc-77): Returned to wallet.',
+    },
+    error: {
+      en: 'Your 50 USDC withdrawal failed (Ref: anc-77): Invalid bank account. Please contact support if funds were debited.',
+      fr: 'Votre retrait de 50 USDC a échoué (Réf. : anc-77) : Invalid bank account. Contactez le support si des fonds ont été débités.',
+      es: 'Su retiro de 50 USDC ha fallado (Ref.: anc-77): Invalid bank account. Contacte con soporte si se debitaron fondos.',
+    },
+  };
+  const extras = {
+    completed: { stellarTransactionId: 'abc123' },
+    refunded: { message: 'Returned to wallet' },
+    error: { message: 'Invalid bank account' },
+  };
+
+  for (const [status, byLocale] of Object.entries(expected)) {
+    for (const [locale, text] of Object.entries(byLocale)) {
+      test(`${status} in ${locale}`, () => {
+        assert.equal(
+          sep24PollJob.formatSep24StatusMessage({ ...base, ...extras[status], anchorStatus: status, locale }),
+          text,
+        );
+      });
+    }
+  }
+
+  test('a deposit uses the localized deposit noun', () => {
+    const args = { ...base, kind: 'deposit', anchorStatus: 'pending_stellar' };
+    assert.equal(
+      sep24PollJob.formatSep24StatusMessage({ ...args, locale: 'en' }),
+      'Update: your 50 USDC deposit is settling on the Stellar network (Ref: anc-77).',
+    );
+    assert.match(sep24PollJob.formatSep24StatusMessage({ ...args, locale: 'fr' }), /votre dépôt de 50 USDC/);
+    assert.match(sep24PollJob.formatSep24StatusMessage({ ...args, locale: 'es' }), /su depósito de 50 USDC/);
+  });
+
+  test('an unsupported or missing locale falls back to English', () => {
+    const args = { ...base, ...extras.completed, anchorStatus: 'completed' };
+    assert.equal(sep24PollJob.formatSep24StatusMessage({ ...args, locale: 'de' }), expected.completed.en);
+    assert.equal(sep24PollJob.formatSep24StatusMessage({ ...args, locale: undefined }), expected.completed.en);
+    assert.equal(sep24PollJob.formatSep24StatusMessage(args), expected.completed.en);
+  });
+
+  test('links and anchor text are passed through unchanged, never re-interpolated', () => {
+    const text = sep24PollJob.formatSep24StatusMessage({
+      ...base,
+      anchorStatus: 'pending_user',
+      message: 'Upload ID {ref}',
+      moreInfoUrl: 'https://anchor.example/tx/anc-77?step=1',
+      locale: 'fr',
+    });
+    assert.equal(
+      text,
+      'Action requise : notre partenaire a besoin d\'une confirmation supplémentaire pour votre retrait de 50 USDC (Réf. : anc-77). : Upload ID {ref} Détails : https://anchor.example/tx/anc-77?step=1',
+    );
+  });
+
+  test('every alerting status has a translation in every locale; non-alerting statuses stay silent', () => {
+    const { catalog, SUPPORTED_LOCALES } = require('../src/i18n/messages');
+    for (const status of [...sep24PollJob.SEP24_ACTIVE_STATUSES, ...sep24PollJob.SEP24_TERMINAL_STATUSES]) {
+      const text = sep24PollJob.formatSep24StatusMessage({ ...base, anchorStatus: status, locale: 'en' });
+      if (status === 'incomplete') {
+        assert.equal(text, null);
+        continue;
+      }
+      for (const locale of SUPPORTED_LOCALES) {
+        assert.equal(typeof catalog[locale][`sep24_${status}`], 'string', `${locale}.sep24_${status}`);
+      }
+    }
+  });
+
+  test('applySep24StatusUpdate writes the alert in the transaction user\'s locale', async () => {
+    for (const [locale, pattern] of [['es', /^Su retiro de 50 USDC ha sido reembolsado/], ['fr', /^Votre retrait de 50 USDC a été remboursé/], [null, /^Your 50 USDC withdrawal has been refunded/]]) {
+      const id = `tx-locale-${locale || 'none'}`;
+      transactionsStore.set(id, {
+        id,
+        userId: 'user-loc',
+        user: { id: 'user-loc', phoneNumber: '+2348011112222', locale },
+        type: 'withdrawal',
+        amount: '50',
+        asset: 'USDC',
+        rail: 'sep24',
+        status: 'processing',
+        providerTransactionId: `anc-${id}`,
+        metadata: {
+          sep24: { anchorTransactionId: `anc-${id}`, anchorStatus: 'pending_anchor', kind: 'withdrawal', assetCode: 'USDC' },
+        },
+      });
+
+      const res = await sep24PollJob.applySep24StatusUpdate({
+        transaction: transactionsStore.get(id),
+        anchorTransaction: { id: `anc-${id}`, kind: 'withdrawal', status: 'refunded', message: 'Returned to wallet' },
+        source: 'poll',
+      });
+
+      assert.equal(res.notified, true);
+      assert.match(notificationsSent[notificationsSent.length - 1].body, pattern);
+    }
+  });
+});

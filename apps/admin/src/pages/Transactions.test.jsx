@@ -2,7 +2,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import Transactions from './Transactions';
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { http, HttpResponse } from 'msw';
 import { server } from '../mocks/server';
 
@@ -143,5 +143,87 @@ describe('Transactions Component', () => {
     expect(amounts).toEqual(['9 USDC', '100 USDC']);
     expect(screen.getByRole('columnheader', { name: /amount/i })).toHaveAttribute('aria-sort', 'ascending');
     expect(requests).toHaveLength(before);
+  });
+});
+
+// #1175: the date pills and the URL hold plain local days. The API reads a
+// plain day as a UTC day, so both the list and the CSV must be sent the exact
+// local-day bounds, or a Lagos operator's "Today" loses its first hour.
+describe('Transactions date range (#1175)', () => {
+  const originalTz = process.env.TZ;
+  let listRequests;
+  let exportRequests;
+
+  beforeEach(() => {
+    process.env.TZ = 'Africa/Lagos'; // UTC+1, no daylight saving
+    vi.useFakeTimers({ now: new Date('2026-12-19T14:00:00Z'), toFake: ['Date'] });
+    window.URL.createObjectURL = vi.fn(() => 'blob:export');
+    window.URL.revokeObjectURL = vi.fn();
+    listRequests = [];
+    exportRequests = [];
+    server.use(
+      http.get('*/api/admin/transactions/export', ({ request }) => {
+        exportRequests.push(Object.fromEntries(new URL(request.url).searchParams.entries()));
+        return new HttpResponse('id\n', { headers: { 'Content-Type': 'text/csv' } });
+      }),
+      http.get('*/api/admin/transactions', ({ request }) => {
+        listRequests.push(Object.fromEntries(new URL(request.url).searchParams.entries()));
+        return HttpResponse.json({
+          data: [{ _id: 'tx1', type: 'deposit', amount: '100', asset: 'USDC', status: 'Completed', createdAt: '2026-12-19T00:30:00.000Z' }],
+          pagination: { limit: 50, nextCursor: null, prevCursor: null, hasMore: false, total: 1 },
+        });
+      }),
+    );
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    process.env.TZ = originalTz;
+  });
+
+  const renderAt = (url) => render(
+    <MemoryRouter initialEntries={[url]}>
+      <Transactions />
+    </MemoryRouter>,
+  );
+
+  it('runs in a timezone ahead of UTC', () => {
+    expect(new Date(2026, 11, 19).getTimezoneOffset()).toBe(-60);
+  });
+
+  it('sends the list and the CSV export the same local-day bounds', async () => {
+    renderAt('/transactions?status=success&from=2026-12-19&to=2026-12-19');
+    await screen.findByText('100 USDC');
+
+    const localToday = { from: '2026-12-18T23:00:00.000Z', to: '2026-12-19T22:59:59.999Z' };
+    expect(listRequests.at(-1)).toMatchObject({ status: 'success', ...localToday });
+
+    await userEvent.click(screen.getByRole('button', { name: 'Export CSV' }));
+    await waitFor(() => expect(exportRequests).toHaveLength(1));
+    expect(exportRequests[0]).toMatchObject({ status: 'success', ...localToday });
+  });
+
+  it('keeps plain days in the controls so the URL stays readable', async () => {
+    renderAt('/transactions?status=success&from=2026-12-01&to=2026-12-19');
+    await screen.findByText('100 USDC');
+
+    expect(screen.getByLabelText('Status')).toHaveValue('success');
+    expect(screen.getByTestId('filter-from')).toHaveValue('2026-12-01');
+    expect(screen.getByTestId('filter-to')).toHaveValue('2026-12-19');
+    expect(screen.getByRole('button', { name: 'Last 7 Days' })).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('Last 30 Days queries 30 whole local days ending today and keeps the status', async () => {
+    renderAt('/transactions?status=failed');
+    await screen.findByText('100 USDC');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Last 30 Days' }));
+
+    await waitFor(() => expect(listRequests.at(-1)).toMatchObject({
+      status: 'failed',
+      from: '2026-11-19T23:00:00.000Z',
+      to: '2026-12-19T22:59:59.999Z',
+    }));
+    expect(screen.getByRole('button', { name: 'Last 30 Days' })).toHaveAttribute('aria-pressed', 'true');
   });
 });

@@ -63,14 +63,36 @@ and delivery receipts (`value.statuses`). Every message and status in the batch
 is processed independently, so one malformed sibling never discards the rest.
 
 Accepted inbound message types are `text`, `audio`, `voice`, `interactive`,
-`location`, `image`, `document`, and `sticker`
-(`apps/api/src/whatsapp/webhook.validator.js`). Only `text`, `audio`, and
-`voice` are processed; everything else — including an `interactive` reply from a
-quick-reply button or list picker — is acknowledged and dropped with the
+`button`, `location`, `image`, `document`, and `sticker`
+(`apps/api/src/whatsapp/webhook.validator.js`). `text`, `audio`, `voice`,
+`image`, `document`, button replies and list replies are queued for the
+assistant. Everything else (`location`, `sticker`, and `interactive` types
+other than `button_reply`/`list_reply`) is acknowledged and dropped with the
 `unsupported` outcome. The outbound payload shapes SendAm actually sends, the
 reference Cloud API shapes for interactive buttons and lists, and the
 text-token "action ids" that currently stand in for button ids are documented
 in [WhatsApp Message Payloads](../README.md#whatsapp-message-payloads).
+
+### Button and list replies
+
+`parseInteractiveInbound` (`apps/api/src/whatsapp/interactivePayloads.js`)
+normalises the three reply shapes Meta delivers. Each is queued on
+`whatsapp-inbound` with `text` set to the parsed `id`, and the parsed object is
+attached as `interactive`.
+
+| Customer taps | Inbound message | Parsed `interactive` (`text` = `id`) |
+|---|---|---|
+| A reply button on a session message | `{ "type": "interactive", "interactive": { "type": "button_reply", "button_reply": { "id": "confirm_payment", "title": "Confirm" } } }` | `{ type: 'button_reply', id: 'confirm_payment', title: 'Confirm', payload: 'confirm_payment' }` |
+| A row in a list message | `{ "type": "interactive", "interactive": { "type": "list_reply", "list_reply": { "id": "corridor:NG-GH", "title": "Nigeria to Ghana", "description": "NGN to GHS" } } }` | `{ type: 'list_reply', id: 'corridor:NG-GH', title: 'Nigeria to Ghana', description: 'NGN to GHS', payload: 'corridor:NG-GH' }` |
+| A quick-reply button on a **template** message | `{ "type": "button", "context": { "id": "wamid..." }, "button": { "payload": "CHECK_BALANCE", "text": "Check balance" } }` | `{ type: 'template_button', id: 'CHECK_BALANCE', title: 'Check balance', payload: 'CHECK_BALANCE' }` |
+
+Template messages are the only messages SendAm can send outside the 24-hour
+customer service window (`sendTemplateMessage`), so a reply to a re-engagement
+template arrives as `type: "button"`, not as an `interactive` reply. The
+validator requires `button.payload` or `button.text` to be a non-empty string
+(at most 4096 characters). When the template button has no payload, the button
+text is used as the `id`. A `button` message with neither is rejected as
+`invalid_schema`.
 
 Delivery receipts (`value.statuses`) are written to the durable webhook inbox
 before the request is acknowledged. If that ingestion fails the webhook returns

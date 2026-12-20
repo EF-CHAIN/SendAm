@@ -202,6 +202,54 @@ describe('whatsapp/webhook.validator', () => {
       assert.equal(resNoVoiceId.valid, false);
       assert.equal(resNoVoiceId.reason, 'Voice message must contain voice.id string');
     });
+
+    describe('template quick-reply button (type: button)', () => {
+      const buttonMessage = (button) => ({
+        id: 'wamid.btn1',
+        from: '2348012345678',
+        timestamp: '1700000000',
+        type: 'button',
+        button,
+      });
+
+      it('accepts a button with payload and text', () => {
+        assert.deepEqual(validateInboundMessage(buttonMessage({ payload: 'CHECK_BALANCE', text: 'Check balance' })), { valid: true });
+      });
+
+      it('accepts a button with only payload or only text', () => {
+        assert.equal(validateInboundMessage(buttonMessage({ payload: 'STOP' })).valid, true);
+        assert.equal(validateInboundMessage(buttonMessage({ text: 'Stop' })).valid, true);
+      });
+
+      it('rejects a button message without a button object', () => {
+        const missing = validateInboundMessage({ ...buttonMessage(undefined) });
+        assert.equal(missing.valid, false);
+        assert.equal(missing.reason, 'Button message must contain button object');
+        assert.equal(validateInboundMessage(buttonMessage('STOP')).valid, false);
+        assert.equal(validateInboundMessage(buttonMessage(['STOP'])).valid, false);
+      });
+
+      it('rejects a button with neither a payload nor a text string', () => {
+        for (const button of [{}, { payload: '' }, { text: '   ' }, { payload: 42 }, { text: { value: 'Stop' } }]) {
+          const res = validateInboundMessage(buttonMessage(button));
+          assert.equal(res.valid, false, JSON.stringify(button));
+          assert.equal(res.reason, 'Button message must contain button.payload or button.text string');
+        }
+      });
+
+      it('rejects a non-string payload or text next to a valid one', () => {
+        const res = validateInboundMessage(buttonMessage({ payload: { id: 'x' }, text: 'Stop' }));
+        assert.equal(res.valid, false);
+        assert.equal(res.reason, 'button.payload and button.text must be strings when present');
+        assert.equal(validateInboundMessage(buttonMessage({ payload: 'STOP', text: 7 })).valid, false);
+      });
+
+      it('rejects an oversized payload', () => {
+        const res = validateInboundMessage(buttonMessage({ payload: 'x'.repeat(4097) }));
+        assert.equal(res.valid, false);
+        assert.equal(res.reason, 'Button payload/text exceeds maximum length of 4096');
+      });
+    });
   });
 
   describe('validateStatusEntry', () => {

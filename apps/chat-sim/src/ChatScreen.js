@@ -668,6 +668,16 @@ export default function ChatScreen() {
     setRecordSeconds(0);
   }
 
+  // Web only, where the message box is multiline: Enter sends, Shift+Enter
+  // adds a line, and Enter that confirms an IME composition does neither.
+  // Preventing the default also stops React Native Web's own Enter handling.
+  function handleMessageKeyPress(event) {
+    const { key, shiftKey, isComposing, keyCode } = event.nativeEvent || {};
+    if (key !== 'Enter' || shiftKey || isComposing || keyCode === 229) return;
+    event.preventDefault();
+    handleSend();
+  }
+
   async function handleSend(customText, skipUserBubble = false) {
     const attachment = customText === undefined ? previewAttachment : null;
     const text = (customText !== undefined ? customText : attachment ? captionText : inputText).trim();
@@ -1758,6 +1768,7 @@ export default function ChatScreen() {
           selection={inputSelection}
           onSelectionChange={({ nativeEvent }) => setInputSelection(nativeEvent.selection)}
           onSubmitEditing={() => handleSend()}
+          {...(Platform.OS === 'web' ? { multiline: true, onKeyPress: handleMessageKeyPress } : {})}
           editable={!sending}
         />
         <Pressable

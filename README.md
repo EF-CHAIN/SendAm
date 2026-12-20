@@ -16,6 +16,8 @@ SendAm maps a WhatsApp phone number to a Stellar wallet and lets users send, rec
 - KYC, PIN verification, audit logs, limits, and risk scoring.
 - BullMQ background processing for webhook, voice, receipt, and settlement jobs.
 
+> Contributor & AI-agent quick reference: see [`AGENTS.md`](AGENTS.md) for workspace commands, Cargo crates, environment setup, and security invariants.
+
 ## Monorepo Structure
 
 ```text
@@ -445,7 +447,7 @@ npm test                            # from the repo root
 npm run test --workspace=apps/api   # equivalently
 ```
 
-The other workspaces have their own suites. CI runs the admin, landing and chat-sim ones; `test:shared` and the Playwright suites are run locally (`test:visual` has its own workflow):
+The other workspaces have their own suites. CI runs the admin, landing, chat-sim and shared ones; the Playwright suites are run locally (`test:visual` has its own workflow):
 
 ```bash
 npm run test:admin       # admin dashboard (Vitest + jest-axe)

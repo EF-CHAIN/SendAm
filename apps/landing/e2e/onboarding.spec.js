@@ -142,7 +142,11 @@ test.describe('OnboardingWizard E2E Journey & Form Validation', () => {
     await expect(
       wizard.getByRole('heading', { name: /Simulated Onboarding & Transfer Complete!/i })
     ).toBeVisible({ timeout: 5000 });
-    await expect(wizard.getByRole('link', { name: /Start Real Wallet on WhatsApp/i })).toBeVisible();
+    await expect(wizard.getByText(/Nothing was created on the Stellar network/i)).toBeVisible();
+    // The e2e build has no VITE_WHATSAPP_NUMBER, so the CTA is the coming-soon fallback.
+    await expect(
+      wizard.getByRole('link', { name: /Start Real Wallet on WhatsApp|WhatsApp bot coming soon/i })
+    ).toBeVisible();
 
     // Reset simulation returns cleanly to Step 1
     await wizard.getByRole('button', { name: /Reset Simulation/i }).click();
