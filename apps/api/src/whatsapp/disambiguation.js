@@ -111,6 +111,7 @@ async function sendDisambiguationPrompt({
   ambiguousIntent,
   notify,
   db,
+  isMetaNotifier,
 }) {
   const locale = user.locale || 'en';
   const options = buildDisambiguationOptions(ambiguousIntent.amount);
@@ -133,36 +134,42 @@ async function sendDisambiguationPrompt({
   });
 
   const promptText = formatDisambiguationPrompt(ambiguousIntent.amount, options, locale);
+  const interactive = {
+    type: 'button',
+    body: { text: t('disambiguation_question', { amount: ambiguousIntent.amount }, locale) },
+    action: {
+      buttons: options.map((opt) => ({
+        type: 'reply',
+        reply: {
+          id: `disambiguate:${opt.id}`,
+          title: opt.label.slice(0, 20),
+        },
+      })),
+    },
+  };
 
-  // Try WhatsApp interactive quick buttons if Meta transport is active
-  if (config.messageTransport === 'meta') {
+  // Try WhatsApp interactive quick buttons if Meta transport is active and using the Meta notifier
+  const useMetaInteractive = isMetaNotifier === undefined
+    ? config.messageTransport === 'meta'
+    : Boolean(isMetaNotifier && config.messageTransport === 'meta');
+  if (useMetaInteractive) {
     try {
       await sendMetaMessage(
         phoneNumber,
         'interactive',
-        {
-          type: 'button',
-          body: { text: t('disambiguation_question', { amount: ambiguousIntent.amount }, locale) },
-          action: {
-            buttons: options.map((opt) => ({
-              type: 'reply',
-              reply: {
-                id: `disambiguate:${opt.id}`,
-                title: opt.label.slice(0, 20),
-              },
-            })),
-          },
-        },
+        interactive,
         AbortSignal.timeout(3000)
       );
       return;
     } catch (_err) {
       logger.warn('whatsapp_interactive_disambiguation_failed');
+      await notify(phoneNumber, promptText);
+      return;
     }
   }
 
-  // Fallback to text menu
-  await notify(phoneNumber, promptText);
+  // Fallback to text menu while exposing the structured interactive payload to non-Meta callers (e.g. sim)
+  await notify(phoneNumber, promptText, { interactive });
 }
 
 /**
