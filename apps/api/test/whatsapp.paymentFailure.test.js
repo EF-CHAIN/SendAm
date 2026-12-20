@@ -42,7 +42,7 @@ const { processMessage } = require('../src/whatsapp/assistant.service');
 const PHONE = '+2348000001267';
 const DESTINATION = 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7';
 
-const PIN_NOTICE = /PIN entered/;
+const PIN_NOTICE = /PIN entered|Code PIN saisi/;
 
 const coded = (code, message = code) => Object.assign(new Error(message), { code });
 const horizon = (transaction, operations) => Object.assign(new Error('Request failed with status code 400'), {
@@ -126,9 +126,9 @@ beforeEach(async () => {
       },
     },
   };
-  // As requestConfirmation leaves it.
+  // The copy of pendingSend that releases before #1274 left in the session.
   await conversationFsm.saveSession(PHONE, {
-    state: conversationFsm.STATES.AWAITING_PIN,
+    state: 'AWAITING_PIN',
     context: user.pendingSend,
   });
 });

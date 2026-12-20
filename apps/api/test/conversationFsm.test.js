@@ -5,6 +5,29 @@ process.env.DATABASE_URL = process.env.DATABASE_URL || 'postgresql://user:pass@l
 
 const { test, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
+const { Prisma } = require('@prisma/client');
+
+const stub = (request, exports) => {
+  const id = require.resolve(request);
+  require.cache[id] = { id, filename: id, loaded: true, exports };
+};
+const payments = [];
+stub('../src/payment/payment.orchestrator', {
+  executePayment: async (args) => {
+    payments.push(args);
+    return {
+      transaction: {
+        id: args.transactionId, status: 'pending', amount: args.amount, asset: args.asset,
+        destination: args.destination, createdAt: new Date(),
+      },
+      receipt: null,
+    };
+  },
+});
+stub('../src/compliance/pin.service', { verifyPin: (pin) => pin === '1234' });
+
+const { t } = require('../src/i18n/messages');
+const { processMessage } = require('../src/whatsapp/assistant.service');
 const conversationFsm = require('../src/whatsapp/conversationFsm');
 const {
   STATES,
@@ -44,13 +67,11 @@ const createMockRedis = () => {
 
 beforeEach(() => {
   _resetMemoryStores();
+  payments.length = 0;
 });
 
 test('FSM exports required states and 10-minute TTL', () => {
-  assert.equal(STATES.IDLE, 'IDLE');
-  assert.equal(STATES.AWAITING_AMOUNT, 'AWAITING_AMOUNT');
-  assert.equal(STATES.AWAITING_CONFIRMATION, 'AWAITING_CONFIRMATION');
-  assert.equal(STATES.AWAITING_PIN, 'AWAITING_PIN');
+  assert.deepEqual(STATES, { IDLE: 'IDLE', AWAITING_AMOUNT: 'AWAITING_AMOUNT' });
   assert.equal(SESSION_TTL_SECONDS, 600); // 10 minutes
 });
 
@@ -79,8 +100,8 @@ test('user state is preserved across server restarts via Redis', async () => {
 
   // Step 1: Server 1 stores session in Redis
   await saveSession(TEST_PHONE, {
-    state: STATES.AWAITING_CONFIRMATION,
-    context: { recipient: 'Chisom', amount: '100', asset: 'USDC' },
+    state: STATES.AWAITING_AMOUNT,
+    context: { recipient: 'Chisom', asset: 'USDC' },
   }, { redis: mockRedis });
 
   // SIMULATE SERVER RESTART: In-memory memorySessionStore wiped
@@ -88,62 +109,20 @@ test('user state is preserved across server restarts via Redis', async () => {
 
   // Server 2 reads from Redis
   const session = await getSession(TEST_PHONE, { redis: mockRedis });
-  assert.equal(session.state, STATES.AWAITING_CONFIRMATION);
+  assert.equal(session.state, STATES.AWAITING_AMOUNT);
   assert.equal(session.context.recipient, 'Chisom');
-  assert.equal(session.context.amount, '100');
   assert.equal(session.context.asset, 'USDC');
   assert.equal(session.expired, undefined);
 });
 
-test('validates FSM state transitions and rejects invalid jumps', async () => {
-  const mockRedis = createMockRedis();
-
-  // IDLE -> AWAITING_AMOUNT
-  let session = await transition(
-    TEST_PHONE,
-    STATES.AWAITING_AMOUNT,
-    { recipient: 'Kofi' },
-    { redis: mockRedis }
-  );
+test('transition stores the context and IDLE clears it', async () => {
+  const redis = createMockRedis();
+  const session = await transition(TEST_PHONE, STATES.AWAITING_AMOUNT, { recipient: 'Kofi' }, { redis });
   assert.equal(session.state, STATES.AWAITING_AMOUNT);
   assert.equal(session.context.recipient, 'Kofi');
 
-  // AWAITING_AMOUNT -> AWAITING_CONFIRMATION
-  session = await transition(
-    TEST_PHONE,
-    STATES.AWAITING_CONFIRMATION,
-    { amount: '50', asset: 'XLM' },
-    { redis: mockRedis }
-  );
-  assert.equal(session.state, STATES.AWAITING_CONFIRMATION);
-  assert.equal(session.context.recipient, 'Kofi');
-  assert.equal(session.context.amount, '50');
-
-  // AWAITING_CONFIRMATION -> AWAITING_PIN
-  session = await transition(
-    TEST_PHONE,
-    STATES.AWAITING_PIN,
-    { confirmedAt: new Date().toISOString() },
-    { redis: mockRedis }
-  );
-  assert.equal(session.state, STATES.AWAITING_PIN);
-
-  // AWAITING_PIN -> IDLE
-  session = await transition(
-    TEST_PHONE,
-    STATES.IDLE,
-    {},
-    { redis: mockRedis }
-  );
-  assert.equal(session.state, STATES.IDLE);
-
-  // Invalid jump: IDLE -> AWAITING_PIN directly should throw
-  await assert.rejects(
-    async () => {
-      await transition(TEST_PHONE, STATES.AWAITING_PIN, {}, { redis: mockRedis });
-    },
-    /Invalid FSM transition/
-  );
+  assert.equal((await transition(TEST_PHONE, STATES.IDLE, {}, { redis })).state, STATES.IDLE);
+  assert.equal(redis.store.size, 0);
 });
 
 test('session expires cleanly after inactivity with informative resume prompt', async () => {
@@ -154,7 +133,7 @@ test('session expires cleanly after inactivity with informative resume prompt', 
   // Save an expired session in Redis
   const sessionData = {
     phoneNumber: TEST_PHONE,
-    state: STATES.AWAITING_PIN,
+    state: 'AWAITING_PIN', // saved by a release before #1274
     context: { recipient: 'Kwame', amount: '75', asset: 'USDC' },
     updatedAt: new Date(past).toISOString(),
     expiresAt: expiredAt,
@@ -183,174 +162,254 @@ test('session expires cleanly after inactivity with informative resume prompt', 
   // Test resume action
   const resumed = await resumeSession(TEST_PHONE, { redis: mockRedis });
   assert.ok(resumed);
-  assert.equal(resumed.state, STATES.AWAITING_PIN);
+  assert.equal(resumed.state, STATES.AWAITING_AMOUNT);
   assert.equal(resumed.context.recipient, 'Kwame');
   assert.equal(resumed.context.amount, '75');
 });
 
-test('handleFsmMessage drives multi-step flow with cancellation', async () => {
-  const mockRedis = createMockRedis();
+// ── handleFsmMessage ──────────────────────────────────────────────────────────
+
+const ONE_MINUTE = 60 * 1000;
+
+// Drives handleFsmMessage alone, with onSend as a fake.
+const createFsm = ({ onSend } = {}) => {
+  const redis = createMockRedis();
   const replies = [];
-  const notify = async (to, text) => replies.push(text);
-
-  // Start in AWAITING_AMOUNT
-  await saveSession(TEST_PHONE, {
-    state: STATES.AWAITING_AMOUNT,
-    context: { recipient: 'Fatima' },
-  }, { redis: mockRedis });
-
-  // Step 1: User provides amount
-  replies.length = 0;
-  let res = await handleFsmMessage(TEST_PHONE, '25 XLM', {
-    notify,
-    redis: mockRedis,
-  });
-  assert.equal(res.handled, true);
-  assert.equal(res.state, STATES.AWAITING_CONFIRMATION);
-  assert.ok(replies[0].includes('Send 25 XLM to Fatima'));
-  assert.ok(replies[0].includes('Reply YES to confirm'));
-
-  // Step 2: User confirms
-  replies.length = 0;
-  res = await handleFsmMessage(TEST_PHONE, 'YES', {
-    notify,
-    redis: mockRedis,
-  });
-  assert.equal(res.handled, true);
-  assert.equal(res.state, STATES.AWAITING_PIN);
-  assert.ok(replies[0].includes('enter your 4-digit PIN'));
-
-  // Step 3: User cancels
-  replies.length = 0;
-  res = await handleFsmMessage(TEST_PHONE, 'cancel', {
-    notify,
-    redis: mockRedis,
-  });
-  assert.equal(res.handled, true);
-  assert.equal(res.state, STATES.IDLE);
-  assert.ok(replies[0].includes('Transaction cancelled'));
-
-  // Verify session is cleared in Redis
-  const finalSession = await getSession(TEST_PHONE, { redis: mockRedis });
-  assert.equal(finalSession.state, STATES.IDLE);
-});
-
-test('handleFsmMessage handles expired session with interactive resume response', async () => {
-  const mockRedis = createMockRedis();
-  const replies = [];
-  const notify = async (to, text) => replies.push(text);
-
-  // Expired session in Redis
-  const past = Date.now() - 20 * 60 * 1000;
-  await mockRedis.set(
-    `whatsapp:fsm:session:${TEST_PHONE}`,
-    JSON.stringify({
-      phoneNumber: TEST_PHONE,
-      state: STATES.AWAITING_CONFIRMATION,
-      context: { recipient: 'Zainab', amount: '200', asset: 'XLM' },
-      expiresAt: new Date(past + 10 * 60 * 1000).toISOString(),
+  const sends = [];
+  return {
+    redis,
+    replies,
+    sends,
+    store: (state, context, { expired = false } = {}) => redis.set(
+      `whatsapp:fsm:session:${TEST_PHONE}`,
+      JSON.stringify({
+        phoneNumber: TEST_PHONE,
+        state,
+        context,
+        expiresAt: new Date(Date.now() + (expired ? -ONE_MINUTE : ONE_MINUTE)).toISOString(),
+      }),
+    ),
+    say: (text) => handleFsmMessage(TEST_PHONE, text, {
+      redis,
+      notify: async (_to, body) => { replies.push(body); },
+      onSend: onSend || (async (intent) => { sends.push(intent); }),
     }),
-    'EX',
-    600
-  );
+  };
+};
 
-  // User sends a message -> receives informative resume prompt
-  replies.length = 0;
-  let res = await handleFsmMessage(TEST_PHONE, 'hello', {
-    notify,
-    redis: mockRedis,
-  });
-  assert.equal(res.handled, true);
-  assert.equal(res.promptType, 'resume_inquiry');
-  assert.ok(replies[0].includes('Zainab'));
-  assert.ok(replies[0].includes('200 XLM'));
-
-  // User replies YES -> session is resumed
-  replies.length = 0;
-  res = await handleFsmMessage(TEST_PHONE, 'YES', {
-    notify,
-    redis: mockRedis,
-  });
-  assert.equal(res.handled, true);
-  assert.equal(res.state, STATES.AWAITING_CONFIRMATION);
-  assert.ok(replies[0].includes('Resumed'));
-  assert.ok(replies[0].includes('Zainab'));
-
-  const active = await getSession(TEST_PHONE, { redis: mockRedis });
-  assert.equal(active.state, STATES.AWAITING_CONFIRMATION);
-  assert.equal(active.context.recipient, 'Zainab');
+test('the amount reply hands the send over and clears the session', async () => {
+  for (const [text, context, expected] of [
+    ['50', { recipient: 'Ada' }, { amount: '50', asset: 'XLM', recipient: 'Ada' }],
+    ['25 usdc', { recipient: 'Ada' }, { amount: '25', asset: 'USDC', recipient: 'Ada' }],
+    ['.5', { recipient: 'Ada', asset: 'USDC' }, { amount: '.5', asset: 'USDC', recipient: 'Ada' }],
+  ]) {
+    const fsm = createFsm();
+    await fsm.store(STATES.AWAITING_AMOUNT, context);
+    const result = await fsm.say(text);
+    assert.equal(result.handled, true);
+    assert.equal(result.state, STATES.IDLE);
+    assert.deepEqual(fsm.sends, [expected]);
+    assert.equal(fsm.redis.store.size, 0);
+  }
 });
 
-test('conversational flow integration with processMessage across steps', async () => {
-  const { processMessage } = require('../src/whatsapp/assistant.service');
-  const phone = '+2348001122339';
-  let userState = {
-    id: 'u_fsm_int_1',
-    phoneNumber: phone,
-    whatsappName: 'Charlie',
-    pendingSend: null,
-    locale: 'en',
-  };
+test('an unusable amount asks again and keeps the session', async () => {
+  const fsm = createFsm();
+  await fsm.store(STATES.AWAITING_AMOUNT, { recipient: 'Ada' });
+  for (const text of ['lots', '0', '.', '1.2.3']) {
+    await fsm.say(text);
+    assert.equal(fsm.replies.at(-1), t('fsm_amount_invalid', {}, 'en'), text);
+  }
+  assert.deepEqual(fsm.sends, []);
+  await fsm.say('50');
+  assert.equal(fsm.sends.length, 1);
+});
 
-  const fakeDb = {
+test('cancel ends the flow without a send', async () => {
+  const fsm = createFsm();
+  await fsm.store(STATES.AWAITING_AMOUNT, { recipient: 'Ada' });
+  const result = await fsm.say('cancel');
+  assert.equal(result.state, STATES.IDLE);
+  assert.deepEqual(fsm.replies, [t('fsm_cancelled', {}, 'en')]);
+  assert.deepEqual(fsm.sends, []);
+  assert.equal(fsm.redis.store.size, 0);
+});
+
+test('a hand-over that throws keeps the session, so the retried job can finish it', async () => {
+  let fail = true;
+  const sends = [];
+  const fsm = createFsm({
+    onSend: async (intent) => {
+      if (fail) throw new Error('database down');
+      sends.push(intent);
+    },
+  });
+  await fsm.store(STATES.AWAITING_AMOUNT, { recipient: 'Ada' });
+  await assert.rejects(fsm.say('50'), /database down/);
+  fail = false;
+  await fsm.say('50');
+  assert.equal(sends.length, 1);
+});
+
+test('an expired session offers to resume, then asks for the amount again', async () => {
+  const fsm = createFsm();
+  await fsm.store(STATES.AWAITING_AMOUNT, { recipient: 'Zainab' }, { expired: true });
+
+  assert.equal((await fsm.say('hello')).promptType, 'resume_inquiry');
+  assert.match(fsm.replies.at(-1), /Zainab/);
+
+  assert.equal((await fsm.say('YES')).state, STATES.AWAITING_AMOUNT);
+  assert.equal(fsm.replies.at(-1), t('fsm_resumed_amount', { recipient: 'Zainab' }, 'en'));
+
+  await fsm.say('50');
+  assert.deepEqual(fsm.sends, [{ amount: '50', asset: 'XLM', recipient: 'Zainab' }]);
+});
+
+test('an expired session that already has an amount is handed over on resume', async () => {
+  const fsm = createFsm();
+  await fsm.store('AWAITING_CONFIRMATION', { recipient: 'Zainab', amount: '200', asset: 'USDC' }, { expired: true });
+  await fsm.say('hello');
+  assert.match(fsm.replies.at(-1), /200 USDC to Zainab/);
+  await fsm.say('YES');
+  assert.deepEqual(fsm.sends, [{ amount: '200', asset: 'USDC', recipient: 'Zainab' }]);
+  assert.equal(fsm.redis.store.size, 0);
+});
+
+test('a session that copies a pendingSend is dropped, never resumed or sent', async () => {
+  for (const expired of [false, true]) {
+    const fsm = createFsm();
+    await fsm.store('AWAITING_PIN', { destination: 'G_PAID', amount: '5', asset: 'XLM', alias: 'ada' }, { expired });
+    assert.equal((await fsm.say('1234')).handled, false);
+    assert.deepEqual([fsm.sends, fsm.replies], [[], []]);
+    assert.equal(fsm.redis.store.size, 0);
+  }
+});
+
+test('no message is ever swallowed: handled means one reply or one send, and nothing reports completed', async () => {
+  const states = ['IDLE', 'AWAITING_AMOUNT', 'AWAITING_CONFIRMATION', 'AWAITING_PIN'];
+  const contexts = [{ recipient: 'Ada' }, { recipient: 'Ada', amount: '50', asset: 'XLM' }];
+  const texts = ['1234', '50', '50 XLM', 'yes', 'no', 'cancel', 'hello', ''];
+  for (const state of states) {
+    for (const context of contexts) {
+      for (const expired of [false, true]) {
+        for (const text of texts) {
+          const fsm = createFsm();
+          await fsm.store(state, context, { expired });
+          const result = await fsm.say(text);
+          const label = JSON.stringify({ state, context, expired, text });
+          assert.equal(fsm.replies.length + fsm.sends.length, result.handled ? 1 : 0, label);
+          assert.equal('completed' in result, false, label);
+        }
+      }
+    }
+  }
+});
+
+// ── End to end through processMessage ─────────────────────────────────────────
+
+const ADDRESS = 'GCFUBXHMSAG6SQ64VDW24EATZ6VSCCDGAN57X2HGBUXLUUPUC4XR5S6Z';
+
+const createChat = ({ aliases = [] } = {}) => {
+  const user = {
+    id: 'u_1274', phoneNumber: TEST_PHONE, whatsappName: 'Charlie', locale: 'en', pinHash: 'hash',
+    pendingSend: null, supportUnrecognizedCount: 0,
+  };
+  const apply = (data) => {
+    Object.assign(user, data);
+    if (data.pendingSend === Prisma.DbNull) user.pendingSend = null;
+  };
+  const prisma = {
     user: {
-      findUnique: async () => userState,
-      create: async ({ data }) => {
-        userState = { id: 'u_fsm_int_1', ...data };
-        return userState;
-      },
-      update: async ({ data }) => {
-        Object.assign(userState, data);
-        return userState;
+      findUnique: async () => ({ ...user }),
+      update: async ({ data }) => { apply(data); return { ...user }; },
+      updateMany: async ({ data }) => {
+        if (data.pendingSend !== undefined && !user.pendingSend) return { count: 0 };
+        apply(data);
+        return { count: 1 };
       },
     },
+    alias: {
+      findUnique: async ({ where }) => aliases.find((a) => a.alias === where.userId_alias.alias) || null,
+      findFirst: async ({ where }) => aliases.find((a) => a.target === where.target) || null,
+      findMany: async () => aliases,
+    },
     transaction: { findFirst: async () => null, findMany: async () => [] },
-    alias: { findFirst: async () => null, findUnique: async () => null },
+    quote: { create: async ({ data }) => ({ id: 'q_1274', ...data }) },
   };
-
+  // The security notice sent for every PIN is not a reply under test.
   const replies = [];
-  const notify = async (to, text) => replies.push(text);
+  const notify = async (_to, body) => { if (!/PIN entered/.test(body)) replies.push(body); };
+  return { user, replies, say: (text) => processMessage(TEST_PHONE, 'Charlie', text, { notify, prisma }) };
+};
 
-  // Step 1: User says "send to Ada" without amount
-  await processMessage(phone, 'Charlie', 'send to Ada', {
-    notify,
-    prisma: fakeDb,
-  });
+test('send Ada -> 50 -> PIN pays exactly once and sends the receipt', async () => {
+  const chat = createChat({ aliases: [{ alias: 'ada', target: ADDRESS }] });
+  await chat.say('send Ada');
+  assert.equal(chat.replies.at(-1), t('send_amount_prompt', { recipient: 'Ada' }, 'en'));
 
-  assert.equal(replies.length, 1);
-  assert.ok(replies[0].includes('How much would you like to send to Ada'));
+  await chat.say('50');
+  assert.match(chat.replies.at(-1), /^Please confirm this payment:\nAmount: 50 XLM XLM\nTo: ada\n/);
+  assert.equal(chat.user.pendingSend.destination, ADDRESS);
+  assert.equal((await getSession(TEST_PHONE)).state, STATES.IDLE);
+  assert.equal(payments.length, 0);
 
-  // Verify FSM session state is AWAITING_AMOUNT
-  const sessionStep1 = await getSession(phone);
-  assert.equal(sessionStep1.state, STATES.AWAITING_AMOUNT);
-  assert.equal(sessionStep1.context.recipient, 'Ada');
+  await chat.say('1234');
+  assert.equal(payments.length, 1);
+  assert.equal(payments[0].destination, ADDRESS);
+  assert.equal(payments[0].amount, '50');
+  assert.equal(payments[0].asset, 'XLM');
+  assert.match(chat.replies.at(-1), /^Payment pending\. Receipt: /);
+  assert.equal(chat.replies.length, 3);
 
-  // Step 2: User provides amount "50 XLM"
-  replies.length = 0;
-  await processMessage(phone, 'Charlie', '50 XLM', {
-    notify,
-    prisma: fakeDb,
-  });
-
-  assert.equal(replies.length, 1);
-  assert.ok(replies[0].includes('Send 50 XLM to Ada'));
-  assert.ok(replies[0].includes('Reply YES to confirm'));
-
-  const sessionStep2 = await getSession(phone);
-  assert.equal(sessionStep2.state, STATES.AWAITING_CONFIRMATION);
-  assert.equal(sessionStep2.context.amount, '50');
-
-  // Step 3: User confirms with "YES"
-  replies.length = 0;
-  await processMessage(phone, 'Charlie', 'YES', {
-    notify,
-    prisma: fakeDb,
-  });
-
-  assert.equal(replies.length, 1);
-  assert.ok(replies[0].includes('enter your 4-digit PIN'));
-
-  const sessionStep3 = await getSession(phone);
-  assert.equal(sessionStep3.state, STATES.AWAITING_PIN);
+  await chat.say('1234');
+  assert.equal(payments.length, 1);
+  assert.equal(chat.replies.at(-1), t('already_processed', {}, 'en'));
 });
 
+test('send Bob with no matching contact ends with invalid_destination, never a PIN prompt', async () => {
+  const chat = createChat();
+  await chat.say('send Bob');
+  await chat.say('50 XLM');
+  assert.deepEqual(chat.replies, [
+    t('send_amount_prompt', { recipient: 'Bob' }, 'en'),
+    t('invalid_destination', { label: 'Bob' }, 'en'),
+  ]);
+  assert.equal(chat.user.pendingSend, null);
+  assert.equal((await getSession(TEST_PHONE)).state, STATES.IDLE);
+
+  await chat.say('1234');
+  assert.equal(payments.length, 0);
+});
+
+test('a near match gets the contact picker, then the normal confirmation', async () => {
+  const chat = createChat({ aliases: [{ alias: 'amina', target: ADDRESS }] });
+  await chat.say('send Aminaa');
+  await chat.say('50');
+  assert.equal(chat.replies.at(-1), t('contact_confirm_single', { label: 'amina' }, 'en'));
+  await chat.say('yes');
+  await chat.say('1234');
+  assert.equal(payments.length, 1);
+  assert.equal(payments[0].destination, ADDRESS);
+});
+
+test('a new recipient still goes through the high-risk check', async () => {
+  const chat = createChat();
+  await chat.say(`send ${ADDRESS}`);
+  await chat.say('50');
+  assert.match(chat.replies.at(-1), /HIGH-RISK RECIPIENT DETECTED/);
+  await chat.say('1234');
+  assert.equal(payments.length, 0);
+  await chat.say('yes');
+  await chat.say('1234');
+  assert.equal(payments.length, 1);
+});
+
+test('a PIN typed into a session left by an older release gets a confirmation, not silence', async () => {
+  const chat = createChat({ aliases: [{ alias: 'ada', target: ADDRESS }] });
+  await saveSession(TEST_PHONE, { state: 'AWAITING_PIN', context: { recipient: 'Ada', amount: '50', asset: 'XLM' } });
+  await chat.say('1234');
+  assert.match(chat.replies.at(-1), /^Please confirm this payment:/);
+  assert.equal(payments.length, 0);
+  await chat.say('1234');
+  assert.equal(payments.length, 1);
+});

@@ -136,7 +136,12 @@ test('the numbered contact list is French', async () => {
 
 test('the multi-step send flow stays in French from amount to cancellation', async () => {
   const replies = [];
-  const options = { locale: 'fr', notify: async (_to, text) => { replies.push(text); } };
+  const sends = [];
+  const options = {
+    locale: 'fr',
+    notify: async (_to, text) => { replies.push(text); },
+    onSend: async (intent) => { sends.push(intent); },
+  };
   const say = (text) => fsm.handleFsmMessage(PHONE, text, options);
 
   const chat = createChat('fr');
@@ -146,47 +151,32 @@ test('the multi-step send flow stays in French from amount to cancellation', asy
   await say('beaucoup');
   assert.equal(replies.at(-1), 'Veuillez saisir un montant valide (ex. : 50 ou 50 XLM) ou répondre "annuler".');
 
-  await fsm.handleFsmMessage(PHONE, '50', { ...options, onRequestQuote: async () => ({ fee: '0.1' }) });
-  assert.equal(
-    replies.at(-1),
-    'Veuillez confirmer : envoi de 50 XLM à Kofi.\nFrais : 0.1 XLM\nRépondez OUI pour confirmer ou NO pour annuler.',
-  );
-
-  await say('hein');
-  assert.equal(replies.at(-1), t('fsm_confirm_invalid', {}, 'fr'));
-  await say('OUI');
-  assert.equal(replies.at(-1), t('fsm_pin_prompt', {}, 'fr'));
-  await say('abc');
-  assert.equal(replies.at(-1), t('fsm_pin_invalid', {}, 'fr'));
   const result = await say('annuler');
   assert.equal(result.state, fsm.STATES.IDLE);
   assert.equal(replies.at(-1), t('fsm_cancelled', {}, 'fr'));
+  assert.deepEqual(sends, []);
 });
 
 test('resumed sessions are translated, and the Spanish prompt offers an accepted word', async () => {
   const replies = [];
   const expire = (state, context) => fsm.clearSession(PHONE, { archiveExpired: true, expiredSession: { state, context } });
+  const sends = [];
   const say = (text, locale) => fsm.handleFsmMessage(PHONE, text, {
-    locale, notify: async (_to, reply) => { replies.push(reply); },
+    locale,
+    notify: async (_to, reply) => { replies.push(reply); },
+    onSend: async (intent) => { sends.push(intent); },
   });
 
-  const context = { amount: '20', asset: 'USDC', recipient: 'Kofi' };
-  const cases = [
-    [fsm.STATES.AWAITING_AMOUNT, 'fsm_resumed_amount'],
-    [fsm.STATES.AWAITING_CONFIRMATION, 'fsm_resumed_confirm'],
-    [fsm.STATES.AWAITING_PIN, 'fsm_resumed_pin'],
-  ];
   for (const [locale, yes] of [['fr', 'OUI'], ['es', 'SI']]) {
-    for (const [state, key] of cases) {
-      await fsm.clearSession(PHONE);
-      await expire(state, context);
-      await say('?', locale);
-      assert.match(replies.at(-1), new RegExp(`(Répondez|Responda) ${yes} `));
-      const result = await say(yes, locale);
-      assert.equal(result.state, state);
-      assert.equal(replies.at(-1), t(key, { amount: '20 USDC', recipient: 'Kofi' }, locale));
-    }
+    await fsm.clearSession(PHONE);
+    await expire(fsm.STATES.AWAITING_AMOUNT, { recipient: 'Kofi' });
+    await say('?', locale);
+    assert.match(replies.at(-1), new RegExp(`(Répondez|Responda) ${yes} `));
+    const result = await say(yes, locale);
+    assert.equal(result.state, fsm.STATES.AWAITING_AMOUNT);
+    assert.equal(replies.at(-1), t('fsm_resumed_amount', { recipient: 'Kofi' }, locale));
   }
+  assert.deepEqual(sends, []);
 
   await fsm.clearSession(PHONE);
   await expire(fsm.STATES.AWAITING_AMOUNT, {});
