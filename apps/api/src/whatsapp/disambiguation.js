@@ -1,6 +1,7 @@
 const { sendMetaMessage } = require('../services/whatsappMedia');
 const config = require('../config/env');
 const logger = require('../utils/logger');
+const { t } = require('../i18n/messages');
 
 const KNOWN_CURRENCIES = [
   'usd', 'dollar', 'dollars', 'bucks', 'buck',
@@ -90,12 +91,15 @@ function buildDisambiguationOptions(amount) {
 /**
  * Formats user-facing text prompt for disambiguation.
  */
-function formatDisambiguationPrompt(amount, options) {
+function formatDisambiguationPrompt(amount, options, locale = 'en') {
   const choices = options
     .map((opt) => `${opt.index}. [${opt.label}]`)
     .join('\n');
 
-  return `Which currency and corridor did you mean for ${amount}?\n\n${choices}\n\nReply with 1, 2, or 3, or "no" to cancel.`;
+  return t('disambiguation_prompt', {
+    question: t('disambiguation_question', { amount }, locale),
+    choices,
+  }, locale);
 }
 
 /**
@@ -108,6 +112,7 @@ async function sendDisambiguationPrompt({
   notify,
   db,
 }) {
+  const locale = user.locale || 'en';
   const options = buildDisambiguationOptions(ambiguousIntent.amount);
   const now = new Date();
   const expiresAt = new Date(now.getTime() + DISAMBIGUATION_TTL_MS);
@@ -127,7 +132,7 @@ async function sendDisambiguationPrompt({
     data: { pendingSend },
   });
 
-  const promptText = formatDisambiguationPrompt(ambiguousIntent.amount, options);
+  const promptText = formatDisambiguationPrompt(ambiguousIntent.amount, options, locale);
 
   // Try WhatsApp interactive quick buttons if Meta transport is active
   if (config.messageTransport === 'meta') {
@@ -137,7 +142,7 @@ async function sendDisambiguationPrompt({
         'interactive',
         {
           type: 'button',
-          body: { text: `Which currency and corridor did you mean for ${ambiguousIntent.amount}?` },
+          body: { text: t('disambiguation_question', { amount: ambiguousIntent.amount }, locale) },
           action: {
             buttons: options.map((opt) => ({
               type: 'reply',
@@ -174,6 +179,7 @@ async function handleDisambiguationReply({
   const pending = user.pendingSend;
   if (!pending || pending.step !== 'AWAITING_DISAMBIGUATION') return false;
 
+  const locale = user.locale || 'en';
   const lowered = String(text || '').trim().toLowerCase();
 
   if (lowered === 'no' || lowered === 'cancel') {
@@ -181,7 +187,7 @@ async function handleDisambiguationReply({
       where: { id: user.id },
       data: { pendingSend: null },
     });
-    await notify(phoneNumber, 'Payment cancelled.');
+    await notify(phoneNumber, t('payment_cancelled', {}, locale));
     return true;
   }
 
@@ -204,10 +210,7 @@ async function handleDisambiguationReply({
   }
 
   if (!selected) {
-    await notify(
-      phoneNumber,
-      `Please select a valid option (1, 2, or 3) from the choices above, or reply "no" to cancel.`
-    );
+    await notify(phoneNumber, t('disambiguation_invalid', {}, locale));
     return true;
   }
 
@@ -249,10 +252,7 @@ async function handleDisambiguationReply({
       },
     });
 
-    await notify(
-      phoneNumber,
-      `Selected ${selected.label}. Who would you like to send this to? (Reply with recipient contact name, phone number, or Stellar address)`
-    );
+    await notify(phoneNumber, t('disambiguation_recipient', { label: selected.label }, locale));
   }
 
   return true;

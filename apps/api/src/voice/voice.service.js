@@ -6,6 +6,7 @@ const prisma = require('../common/prisma');
 const { canonicalizePhoneNumber } = require('../utils/validators');
 const { ProviderSkippedError } = require('../compliance/providerErrors');
 const { outboundHeaders } = require('../observability/context');
+const { t } = require('../i18n/messages');
 const { verifyVoiceCommand, enrollVoiceProfile } = require('./speakerVerification');
 const { transcribeVoiceWithFallback, transcribeWithWhisper } = require('./whisperFallback.service');
 
@@ -49,10 +50,18 @@ const downloadWhatsAppMedia = async (mediaId) => {
   return Buffer.from(media.data);
 };
 
+// speakerVerification failure reasons; anything else gets voice_failed_other.
+const VERIFICATION_FAILURE_KEYS = {
+  anti_spoofing_failed: 'voice_failed_spoofing',
+  below_threshold: 'voice_failed_mismatch',
+  embedding_mismatch: 'voice_failed_profile',
+};
+
 const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsappMessageId }) => {
   const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
   let user = await prisma.user.findUnique({ where: { phoneNumber: canonicalPhone } });
   if (!user) user = await prisma.user.create({ data: { phoneNumber: canonicalPhone, whatsappName } });
+  const locale = user.locale || 'en';
 
   const record = await prisma.voiceCommand.create({
     data: {
@@ -71,7 +80,7 @@ const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsap
   };
 
   try {
-    await sendTextMessage(canonicalPhone, 'Got your voice note. Verifying your voice...', {
+    await sendTextMessage(canonicalPhone, t('voice_received', {}, locale), {
       notification: notificationMeta,
     });
     const audio = await downloadWhatsAppMedia(mediaId);
@@ -79,7 +88,7 @@ const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsap
     const profile = await prisma.voiceProfile.findUnique({ where: { userId: user.id } });
     if (!profile) {
       await enrollVoiceProfile(user.id, audio);
-      await sendTextMessage(canonicalPhone, 'Voice profile enrolled. Please send the voice note again to verify.', {
+      await sendTextMessage(canonicalPhone, t('voice_enrolled', {}, locale), {
         notification: notificationMeta,
       });
       await prisma.voiceCommand.update({
@@ -91,17 +100,8 @@ const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsap
 
     const verification = await verifyVoiceCommand(user.id, audio);
     if (!verification.verified) {
-      let msg = 'Voice verification failed. ';
-      if (verification.reason === 'anti_spoofing_failed') {
-        msg += 'Potential spoofing detected. For security, this voice note cannot be processed.';
-      } else if (verification.reason === 'below_threshold') {
-        msg += 'Voice does not match enrolled profile. Please try again or use text.';
-      } else if (verification.reason === 'embedding_mismatch') {
-        msg += 'Voice profile error. Please re-enroll by sending a new voice note.';
-      } else {
-        msg += 'Please try again or use text to authorize payments.';
-      }
-      await sendTextMessage(canonicalPhone, msg, { notification: notificationMeta });
+      const failureKey = VERIFICATION_FAILURE_KEYS[verification.reason] || 'voice_failed_other';
+      await sendTextMessage(canonicalPhone, t(failureKey, {}, locale), { notification: notificationMeta });
       await prisma.voiceCommand.update({
         where: { id: record.id },
         data: { status: 'verification_failed', error: `Speaker verification failed: ${verification.reason}` },
@@ -109,7 +109,7 @@ const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsap
       return;
     }
 
-    await sendTextMessage(canonicalPhone, 'Voice verified. Processing payment...', { notification: notificationMeta });
+    await sendTextMessage(canonicalPhone, t('voice_verified', {}, locale), { notification: notificationMeta });
 
     const { transcript } = await transcribeVoiceWithFallback(audio, {
       primaryTranscribe: transcribeWithDeepgram,
@@ -127,7 +127,7 @@ const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsap
       where: { id: record.id },
       data: { status: 'failed', error: error.message },
     });
-    await sendTextMessage(canonicalPhone, 'I could not read that voice note. Please try again or type the payment.', {
+    await sendTextMessage(canonicalPhone, t('voice_unreadable', {}, locale), {
       notification: notificationMeta,
     });
   }
