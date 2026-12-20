@@ -3,7 +3,26 @@ const config = require('../config/env');
 const { outboundHeaders } = require('../observability/context');
 const logger = require('../utils/logger');
 
+const DEFAULT_MIN_CONFIDENCE = 0.75;
+
 let _whisperImpl = null;
+
+function normalizeTranscriptResult(result) {
+  if (typeof result === 'string') {
+    return { transcript: result.trim(), confidence: null };
+  }
+  if (result && typeof result === 'object') {
+    const rawText = result.transcript ?? result.text ?? '';
+    const parsedConf = result.confidence !== undefined && result.confidence !== null
+      ? Number(result.confidence)
+      : null;
+    return {
+      transcript: String(rawText).trim(),
+      confidence: Number.isFinite(parsedConf) ? parsedConf : null,
+    };
+  }
+  return { transcript: '', confidence: null };
+}
 
 function setWhisperImpl(fn) {
   _whisperImpl = fn;
@@ -81,46 +100,92 @@ async function transcribeVoiceWithFallback(audioBuffer, options = {}) {
     primaryTranscribe,
     fallbackTranscribe = transcribeWithWhisper,
     onFallback,
+    minConfidence = config.voice?.minTranscriptConfidence ?? DEFAULT_MIN_CONFIDENCE,
   } = options;
 
   let primaryError = null;
+  let primaryNormalized = null;
 
   try {
     if (primaryTranscribe) {
       const result = await primaryTranscribe(audioBuffer);
+      primaryNormalized = normalizeTranscriptResult(result);
+    } else {
+      // Default primary: Deepgram transcription
+      if (!config.voice?.deepgramApiKey) {
+        throw new Error('Deepgram is not configured. Set DEEPGRAM_API_KEY.');
+      }
+
+      const response = await axios.post(
+        'https://api.deepgram.com/v1/listen?model=nova-2&smart_format=true',
+        audioBuffer,
+        {
+          headers: {
+            Authorization: `Token ${config.voice.deepgramApiKey}`,
+            'Content-Type': options.contentType || 'audio/ogg',
+            ...outboundHeaders(),
+          },
+          timeout: 60000,
+        }
+      );
+
+      const alt = response.data?.results?.channels?.[0]?.alternatives?.[0];
+      primaryNormalized = normalizeTranscriptResult({
+        transcript: alt?.transcript || '',
+        confidence: alt?.confidence ?? null,
+      });
+    }
+  } catch (err) {
+    primaryError = err;
+  }
+
+  // Primary succeeded: check whether confidence is below minimum threshold
+  if (!primaryError && primaryNormalized) {
+    const lowConfidence = primaryNormalized.confidence !== null && primaryNormalized.confidence < minConfidence;
+    const emptyTranscript = !primaryNormalized.transcript;
+
+    if (!lowConfidence && !emptyTranscript) {
       return {
-        transcript: typeof result === 'string' ? result : (result?.transcript || ''),
+        transcript: primaryNormalized.transcript,
+        confidence: primaryNormalized.confidence,
         provider: 'deepgram',
         fallback: false,
+        belowThreshold: false,
+        minConfidence,
       };
     }
 
-    // Default primary: Deepgram transcription
-    if (!config.voice?.deepgramApiKey) {
-      throw new Error('Deepgram is not configured. Set DEEPGRAM_API_KEY.');
+    // Automatically fall back to Whisper when primary confidence is low or empty
+    logger.warn('deepgram_low_confidence_fallback_to_whisper', {
+      confidence: primaryNormalized.confidence,
+      minConfidence,
+      emptyTranscript,
+    });
+
+    if (typeof onFallback === 'function') {
+      try {
+        onFallback({ reason: 'low_confidence', confidence: primaryNormalized.confidence, minConfidence });
+      } catch (_) {
+        // onFallback is a best-effort observer
+      }
     }
 
-    const response = await axios.post(
-      'https://api.deepgram.com/v1/listen?model=nova-2&smart_format=true',
-      audioBuffer,
-      {
-        headers: {
-          Authorization: `Token ${config.voice.deepgramApiKey}`,
-          'Content-Type': options.contentType || 'audio/ogg',
-          ...outboundHeaders(),
-        },
-        timeout: 60000,
-      }
-    );
+    const fallbackRaw = await fallbackTranscribe(audioBuffer, options);
+    const fallbackNormalized = normalizeTranscriptResult(fallbackRaw);
 
-    const transcript = response.data?.results?.channels?.[0]?.alternatives?.[0]?.transcript || '';
+    const fallbackLow = fallbackNormalized.confidence !== null && fallbackNormalized.confidence < minConfidence;
+    const fallbackEmpty = !fallbackNormalized.transcript;
+
     return {
-      transcript: transcript.trim(),
-      provider: 'deepgram',
-      fallback: false,
+      transcript: fallbackNormalized.transcript,
+      confidence: fallbackNormalized.confidence,
+      primaryConfidence: primaryNormalized.confidence,
+      provider: 'whisper_fallback',
+      fallback: true,
+      fallbackReason: 'low_confidence',
+      belowThreshold: fallbackLow || fallbackEmpty,
+      minConfidence,
     };
-  } catch (err) {
-    primaryError = err;
   }
 
   if (primaryError) {
@@ -139,14 +204,18 @@ async function transcribeVoiceWithFallback(audioBuffer, options = {}) {
         }
       }
 
-      const fallbackResult = await fallbackTranscribe(audioBuffer, options);
-      const transcript = typeof fallbackResult === 'string' ? fallbackResult : (fallbackResult?.transcript || '');
+      const fallbackRaw = await fallbackTranscribe(audioBuffer, options);
+      const fallbackNormalized = normalizeTranscriptResult(fallbackRaw);
+      const fallbackLow = fallbackNormalized.confidence !== null && fallbackNormalized.confidence < minConfidence;
 
       return {
-        transcript: transcript.trim(),
+        transcript: fallbackNormalized.transcript,
+        confidence: fallbackNormalized.confidence,
         provider: 'whisper_fallback',
         fallback: true,
         primaryError: primaryError.message,
+        belowThreshold: fallbackLow || !fallbackNormalized.transcript,
+        minConfidence,
       };
     }
 
@@ -156,6 +225,8 @@ async function transcribeVoiceWithFallback(audioBuffer, options = {}) {
 }
 
 module.exports = {
+  DEFAULT_MIN_CONFIDENCE,
+  normalizeTranscriptResult,
   transcribeWithWhisper,
   transcribeVoiceWithFallback,
   isFallbackEligibleError,
