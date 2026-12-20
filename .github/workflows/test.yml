@@ -127,6 +127,9 @@ jobs:
       # frontends import through the @shared alias, and their tests.
       - name: Shared package tests
         run: npm run test:shared
+      # Verify admin MSW mock responses conform to apps/api/openapi.json.
+      - name: OpenAPI <-> Admin MSW contract check
+        run: node apps/api/scripts/validate-openapi-msw.js
       # Build both Vite frontends so a compile break in either app fails the
       # check and blocks the merge, exactly like a failing test.
       - run: npm run build:landing
