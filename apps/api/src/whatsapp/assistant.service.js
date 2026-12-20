@@ -58,6 +58,24 @@ const queuePdfReceipt = (transactionId) => {
 
 const PENDING_SEND_TTL_MS = 10 * 60 * 1000;
 const NATIVE_ASSET = 'XLM';
+const CORRIDORS = ['NGN:GHS', 'NGN:KES', 'NGN:USDC', 'USD:NGN', 'GHS:NGN'];
+
+const buildLocalizedCorridorMenu = (locale) => buildCorridorSelectionMenu({
+  corridors: CORRIDORS.map((pair) => {
+    const key = `corridor_${pair.replace(':', '_').toLowerCase()}`;
+    return {
+      id: `corridor:${pair}`,
+      title: t(`${key}_title`, {}, locale),
+      description: t(`${key}_description`, {}, locale),
+    };
+  }),
+  bodyText: t('corridor_menu_body', {}, locale),
+  buttonText: t('corridor_menu_button', {}, locale),
+  sectionTitle: t('corridor_menu_section', {}, locale),
+  footer: t('corridor_menu_footer', {}, locale),
+});
+
+const formatMemo = ({ memo, memoType }, locale) => t('memo_line', { type: memoType || 'text', memo }, locale);
 
 const quoteExpiryMs = (quoteExpiresAt) => {
   const ms = quoteExpiresAt ? new Date(quoteExpiresAt).getTime() : NaN;
@@ -245,20 +263,20 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
         } },
       });
       if (candidates.length === 1) {
-        await notify(phoneNumber, `Did you mean ${candidates[0].label}? Reply yes to select or no to cancel.`);
+        await notify(phoneNumber, t('contact_confirm_single', { label: candidates[0].label }, locale));
         return;
       }
       if (notify === sendTextMessage && config.messageTransport === 'meta') {
         try {
           await sendMetaMessage(phoneNumber, 'interactive', {
             type: 'list',
-            body: { text: 'Which saved contact did you mean?' },
+            body: { text: t('contact_pick_question', {}, locale) },
             action: {
-              button: 'Choose contact',
+              button: t('contact_pick_button', {}, locale),
               sections: [{ rows: candidates.map(({ label, target }, i) => ({
                 id: `contact:${token}:${i + 1}`,
                 title: Array.from(label).slice(0, 24).join(''),
-                description: `Destination ending in ${target.slice(-4)}`,
+                description: t('contact_pick_destination', { suffix: target.slice(-4) }, locale),
               })) }],
             },
           }, AbortSignal.timeout(3000));
@@ -267,8 +285,10 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
           logger.warn('whatsapp_contact_picker_failed');
         }
       }
-      const choices = candidates.map(({ label, target }, i) => `${i + 1}. ${label} (ends in ${target.slice(-4)})`);
-      await notify(phoneNumber, ['Which saved contact did you mean? Reply with its number or no to cancel.', ...choices].join('\n'));
+      const choices = candidates.map(({ label, target }, i) => t('contact_pick_choice', {
+        index: i + 1, label, suffix: target.slice(-4),
+      }, locale));
+      await notify(phoneNumber, [t('contact_pick_prompt', {}, locale), ...choices].join('\n'));
       return;
     }
   }
@@ -418,7 +438,7 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
     await notify(phoneNumber, warnMsg);
   } else {
     const formattedAmount = formatAmountByLocale(intent.amount, intent.asset, locale);
-    const memoLine = intent.memo ? `\nMemo (${intent.memoType || 'text'}): ${intent.memo}` : '';
+    const memoLine = intent.memo ? `\n${formatMemo(intent, locale)}` : '';
     const quoteLine = buildConfirmationQuoteLines({
       phoneNumber,
       asset: intent.asset,
@@ -539,7 +559,7 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
     if (lowered.startsWith(`contact:${token}:`)) index = Number(lowered.split(':')[2]);
     const selectedContact = Number.isInteger(index) && candidates[index - 1];
     if (!selectedContact) {
-      await notify(phoneNumber, 'Select a contact from the current prompt or reply no to cancel.');
+      await notify(phoneNumber, t('contact_pick_invalid', {}, locale));
       return true;
     }
     await db.user.update({ where: { id: user.id }, data: { pendingSend: Prisma.DbNull } });
@@ -564,7 +584,7 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
         data: { pendingSend: updatedPending },
       });
 
-      const memoLine = updatedPending.memo ? `Memo (${updatedPending.memoType || 'text'}): ${updatedPending.memo}\n` : '';
+      const memoLine = updatedPending.memo ? `${formatMemo(updatedPending, locale)}\n` : '';
       const quoteLine = buildConfirmationQuoteLines({
         phoneNumber,
         asset: updatedPending.asset,
@@ -675,7 +695,7 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
     ? await findOpenHandoff(db, user.id)
     : null;
   if (activeHandoff) {
-    await notify(phoneNumber, `Your support request ${activeHandoff.caseNumber} is with our human support team. Automated assistance will resume after the case is closed.`);
+    await notify(phoneNumber, t('handoff_active', { caseNumber: activeHandoff.caseNumber }, locale));
     return;
   }
 
@@ -768,7 +788,7 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
 
   if (normalized === 'help') {
     const supportCase = await handoffByRequest({ prisma: db, user });
-    await notify(phoneNumber, `I've connected you with human support. Your case number is ${supportCase.caseNumber}. Automated assistance will resume after the case is closed.`);
+    await notify(phoneNumber, t('handoff_requested', { caseNumber: supportCase.caseNumber }, locale));
     return;
   }
 
@@ -786,21 +806,24 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
     await resetUnrecognizedCount({ prisma: db, user });
     if (notify === sendTextMessage && config.messageTransport === 'meta') {
       try {
-        const corridorMenu = buildCorridorSelectionMenu();
+        const corridorMenu = buildLocalizedCorridorMenu(locale);
         await sendMetaMessage(phoneNumber, 'interactive', corridorMenu, AbortSignal.timeout(3000));
         return;
       } catch {
         logger.warn('whatsapp_corridor_menu_failed');
       }
     }
-    await notify(phoneNumber, 'Available Corridors:\n1. NGN -> GHS (Ghana)\n2. NGN -> KES (Kenya)\n3. NGN -> USDC (Stellar)\n4. USD -> NGN (Nigeria)\n5. GHS -> NGN (Nigeria)\n\nTap or reply with a corridor to select.');
+    await notify(phoneNumber, t('corridor_list', {}, locale));
     return;
   }
 
   if (normalized.startsWith('corridor:')) {
     await resetUnrecognizedCount({ prisma: db, user });
     const corridor = normalized.replace('corridor:', '').toUpperCase();
-    await notify(phoneNumber, `Selected corridor: ${corridor}. To send funds, reply with an amount, e.g. "Send 100 ${corridor.split(/[:\-_]/)[0] || 'XLM'} to <recipient>".`);
+    await notify(phoneNumber, t('corridor_selected', {
+      corridor,
+      currency: corridor.split(/[:\-_]/)[0] || NATIVE_ASSET,
+    }, locale));
     return;
   }
 
@@ -809,7 +832,7 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
     await walletService.ensureWalletsForUser({ user });
     const balances = await walletService.balancesForUser({ userId: user.id });
     const lines = balances.flatMap((b) => {
-      if (b.error) return [`${b.chain}: unavailable (${b.error})`];
+      if (b.error) return [t('balance_unavailable', { chain: b.chain, error: b.error }, locale)];
       return (b.assets || []).map((a) => {
         const total = `${a.asset}: ${formatAmountByLocale(a.value, a.asset, locale)}`;
         return a.spendable === undefined ? total : `${total} (${t('balance_spendable', {
@@ -873,7 +896,7 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
       await conversationFsm.transition(phoneNumber, conversationFsm.STATES.AWAITING_AMOUNT, {
         recipient: candidateRecipient,
       });
-      await notify(phoneNumber, `How much would you like to send to ${candidateRecipient}? (e.g. 50 or 50 XLM)`);
+      await notify(phoneNumber, t('send_amount_prompt', { recipient: candidateRecipient }, locale));
       return;
     }
   }
@@ -899,7 +922,7 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
 
   const handoff = await handoffUnrecognizedMessage({ prisma: db, user });
   if (handoff.escalated) {
-    await notify(phoneNumber, `I've connected you with human support. Your case number is ${handoff.supportCase.caseNumber}. Automated assistance is paused until the case is closed.`);
+    await notify(phoneNumber, t('handoff_escalated', { caseNumber: handoff.supportCase.caseNumber }, locale));
     return;
   }
   await notify(phoneNumber, t('fallback_menu', {}, locale));
