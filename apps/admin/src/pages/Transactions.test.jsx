@@ -227,3 +227,23 @@ describe('Transactions date range (#1175)', () => {
     expect(screen.getByRole('button', { name: 'Last 30 Days' })).toHaveAttribute('aria-pressed', 'true');
   });
 });
+
+describe('Transactions formatted amounts', () => {
+  it('formats NGN and USDC decimal strings using formatAmountSafe', async () => {
+    const now = new Date().toISOString();
+    server.use(
+      http.get('*/api/admin/transactions', () =>
+        HttpResponse.json({
+          data: [
+            { _id: 'tx-ngn', type: 'withdrawal', amount: '25000', asset: 'NGN', status: 'success', createdAt: now },
+            { _id: 'tx-usdc', type: 'deposit', amount: '12.3456789', asset: 'USDC', status: 'success', createdAt: now },
+          ],
+          pagination: { limit: 50, nextCursor: null, prevCursor: null, hasMore: false, total: 2 },
+        })
+      )
+    );
+    renderPage();
+    expect(await screen.findByText('₦25,000.00')).toBeInTheDocument();
+    expect(screen.getByText('12.3456789 USDC')).toBeInTheDocument();
+  });
+});
