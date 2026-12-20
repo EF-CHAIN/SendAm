@@ -297,6 +297,49 @@ const getBalanceSummary = async () => {
   }));
 };
 
+const CORRIDOR_LOOKBACK_DAYS = 365;
+
+const mapCorridorAnalyticsRows = (rows = []) => rows.map((row) => ({
+  timestamp: row.bucket instanceof Date ? row.bucket.toISOString() : new Date(row.bucket).toISOString(),
+  corridor: row.corridor,
+  volume: Number(row.volume ?? 0),
+  txCount: Number(row.txCount ?? 0),
+  fees: Number(row.fees ?? 0),
+  avgLatencyMs: row.avgLatencyMs === null || row.avgLatencyMs === undefined ? null : Number(row.avgLatencyMs),
+}));
+
+const getCorridorAnalytics = async ({
+  since = new Date(Date.now() - CORRIDOR_LOOKBACK_DAYS * 24 * 60 * 60 * 1000),
+  client = prisma,
+} = {}) => {
+  if (typeof client?.$queryRaw !== 'function') {
+    return [];
+  }
+  const rows = await client.$queryRaw`
+    SELECT
+      date_trunc('day', "createdAt" AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS "bucket",
+      UPPER("fiatCurrency") AS "corridor",
+      COALESCE(SUM("regulatoryAmount"), 0)::double precision AS "volume",
+      COUNT(*)::integer AS "txCount",
+      COALESCE(SUM(
+        CASE
+          WHEN jsonb_typeof("metadata"->'fee') = 'number' THEN ("metadata"->>'fee')::double precision
+          WHEN jsonb_typeof("metadata"->'fee') = 'string' AND ("metadata"->>'fee') ~ '^-?\d+(\.\d+)?$' THEN ("metadata"->>'fee')::double precision
+          ELSE 0
+        END
+      ), 0)::double precision AS "fees",
+      AVG(EXTRACT(EPOCH FROM ("updatedAt" - "createdAt")) * 1000)::double precision AS "avgLatencyMs"
+    FROM "Transaction"
+    WHERE "status" = 'success'
+      AND "createdAt" >= ${since}
+      AND "fiatCurrency" IS NOT NULL
+      AND BTRIM("fiatCurrency") <> ''
+    GROUP BY 1, 2
+    ORDER BY 1 ASC, 2 ASC
+  `;
+  return mapCorridorAnalyticsRows(rows);
+};
+
 const getStats = async (req, res, next) => {
   try {
     const [
@@ -309,6 +352,7 @@ const getStats = async (req, res, next) => {
       pendingKyc,
       voiceCommands,
       balances,
+      corridorAnalytics,
     ] = await Promise.all([
       prisma.user.count(),
       prisma.wallet.count(),
@@ -319,6 +363,7 @@ const getStats = async (req, res, next) => {
       prisma.kycProfile.count({ where: { status: { in: ['pending', 'review'] } } }),
       prisma.voiceCommand.count(),
       getBalanceSummary(),
+      getCorridorAnalytics(),
     ]);
 
     sendSuccess(res, {
@@ -331,6 +376,7 @@ const getStats = async (req, res, next) => {
       pendingKyc,
       voiceCommands,
       balances,
+      corridorAnalytics,
     });
   } catch (error) {
     next(error);
@@ -1260,6 +1306,8 @@ module.exports = {
   validateStellarToml,
   getMemoReconciliationCheckpoints,
   resolveMemoReconciliationCheckpoint,
+  mapCorridorAnalyticsRows,
+  getCorridorAnalytics,
 };
 
 

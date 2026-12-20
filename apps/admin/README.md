@@ -67,6 +67,19 @@ transactions, failed transactions, pending transactions, pending KYC) followed b
 the rate source. The `baseCurrency` equivalent renders as `unavailable` when the API omits
 `baseAmount`.
 
+`GET /api/admin/stats` also returns `corridorAnalytics`, aggregated in PostgreSQL over
+successful transactions (`status = 'success'`) from the last 365 days, grouped by UTC day
+and `fiatCurrency` (rows without `fiatCurrency` are excluded):
+
+| Field | Unit / Type | Source |
+| --- | --- | --- |
+| `timestamp` | ISO-8601 UTC day string | `date_trunc('day', "createdAt" AT TIME ZONE 'UTC')` |
+| `corridor` | Uppercase currency code (e.g. `NGN`, `KES`, `GHS`) | `UPPER("fiatCurrency")` |
+| `volume` | Number (base transaction units) | `SUM("regulatoryAmount")` |
+| `txCount` | Integer | `COUNT(*)` |
+| `fees` | Number (defaults to `0` when absent/non-numeric) | `SUM(metadata.fee)` |
+| `avgLatencyMs` | Number (milliseconds) or `null` | `AVG(EXTRACT(EPOCH FROM ("updatedAt" - "createdAt")) * 1000)` |
+
 ### Users (`/users`)
 
 - Filter and page the user table, then drill into **Onboarding Status** to see the blockers that
