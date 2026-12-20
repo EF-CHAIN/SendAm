@@ -36,6 +36,8 @@ const {
   handleDisambiguationReply,
 } = require('./disambiguation');
 const { buildCorridorSelectionMenu } = require('./interactivePayloads');
+const { FAILURE_KEYS, paymentFailureKey } = require('./paymentFailure');
+const { captureException } = require('../observability/errors');
 const config = require('../config/env');
 const logger = require('../utils/logger');
 const conversationFsm = require('./conversationFsm');
@@ -422,6 +424,31 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
   }
 };
 
+// Never rethrows the payment error: the pending send is already claimed, so a
+// job retry could not pay again and would only see a stray PIN (#1267).
+const replyPaymentFailed = async ({ phoneNumber, user, error, transactionId, notify, locale }) => {
+  const messageKey = paymentFailureKey(error);
+  const reference = transactionId.slice(0, 8).toUpperCase();
+  const details = {
+    transactionId,
+    reference,
+    userId: user.id,
+    messageKey,
+    code: error?.code,
+    message: error?.message,
+  };
+  if (messageKey === FAILURE_KEYS.GENERIC) {
+    logger.error('whatsapp_payment_failed_unexpected', details);
+    captureException(error, { source: 'whatsapp_payment', transactionId }).catch(() => null);
+  } else {
+    logger.warn('whatsapp_payment_failed', details);
+  }
+  // The session still holds the claimed send; left in place, the customer's
+  // next message would be checked as a PIN.
+  await conversationFsm.clearSession(phoneNumber).catch(() => null);
+  await notify(phoneNumber, t(messageKey, { reference }, locale));
+};
+
 const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultPrisma }) => {
   // Steps that legitimately have no destination yet (#980 disambiguation and
   // recipient prompts, contact pick). Anything else without a destination
@@ -571,17 +598,26 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
     return true;
   }
 
-  const result = await executePayment({
-    sender: user,
-    recipientPhoneNumber: pending.recipientPhoneNumber,
-    destination: pending.destination,
-    amount: pending.amount,
-    asset: pending.asset,
-    memo: pending.memo,
-    memoType: pending.memoType,
-    routeType: pending.routeType,
-    ...(pending.quoteId ? { quoteId: pending.quoteId } : {}),
-  });
+  // Chosen here so a failure can be traced to its transaction row and logs.
+  const transactionId = crypto.randomUUID();
+  let result;
+  try {
+    result = await executePayment({
+      transactionId,
+      sender: user,
+      recipientPhoneNumber: pending.recipientPhoneNumber,
+      destination: pending.destination,
+      amount: pending.amount,
+      asset: pending.asset,
+      memo: pending.memo,
+      memoType: pending.memoType,
+      routeType: pending.routeType,
+      ...(pending.quoteId ? { quoteId: pending.quoteId } : {}),
+    });
+  } catch (error) {
+    await replyPaymentFailed({ phoneNumber, user, error, transactionId, notify, locale });
+    return true;
+  }
 
   const standardReceipt = buildStandardReceipt(result.transaction, { mask: true });
   const receiptMsg = `${t('payment_success', {
@@ -834,6 +870,13 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
     || normalized.startsWith('contact:')
   ) {
     await notify(phoneNumber, t('request_expired', {}, locale));
+    return;
+  }
+
+  // A PIN with no payment waiting for it: a duplicate, or a redelivered job
+  // whose payment was already claimed (#1267).
+  if (/^\d{4,6}$/.test(normalized)) {
+    await notify(phoneNumber, t('already_processed', {}, locale));
     return;
   }
 
