@@ -213,6 +213,7 @@ Two flows that are often assumed to be buttons are worth calling out:
 
 - Every SendAm flow is text-first, so a WhatsApp client that does not render interactive elements loses nothing: the same commands and confirmation tokens are sent as messages and voice notes.
 - Inbound types other than `text`, `audio`, and `voice` — including `interactive`, `location`, `image`, `document`, and `sticker` — pass schema validation but are dropped as `unsupported` instead of failing the batch.
+- `WHATSAPP_FALLBACK_TEMPLATE_NAME` sets a template used automatically for notifications outside the 24-hour window. It goes out in the customer's language when that language is in `WHATSAPP_FALLBACK_TEMPLATE_LOCALES` (comma list of `en`, `fr`, `es`), otherwise in `WHATSAPP_FALLBACK_TEMPLATE_LANGUAGE`.
 - Outside Meta's 24-hour customer service window, free-form text is refused: the caller must supply an approved `templateName` (the template payload above) or the send is recorded as a permanent failure with `Meta customer service window expired (24h). Approved template required.`
 - When a sender exceeds the per-sender rate limit, the bot sends one `replies.rateLimited()` notice and then stays quiet, rather than returning a non-2xx that would make Meta retry the webhook.
 

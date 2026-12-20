@@ -415,10 +415,11 @@ test('processor: a closed 24h window with no fallback template refuses the resen
 
 test('processor: a closed 24h window uses the configured fallback template', async () => {
   const config = require('../src/config/env');
-  const previous = config.whatsapp.fallbackTemplateName;
-  config.whatsapp.fallbackTemplateName = 'sendam_update';
+  const previous = { ...config.whatsapp };
+  Object.assign(config.whatsapp, { fallbackTemplateName: 'sendam_update', fallbackTemplateLocales: ['en', 'fr'] });
   try {
-    const prisma = resetProcessorState([baseNotification()]);
+    const prisma = resetProcessorState([baseNotification({ userId: 'u_fr' })]);
+    prisma.user = { findUnique: async ({ where }) => (where.id === 'u_fr' ? { locale: 'fr' } : null) };
     const job = await enqueueStatusRetry(prisma);
     stubState.lastInboundAt = new Date(Date.now() - 25 * 60 * 60 * 1000);
     stubState.axiosResponse = () => ({ data: { messages: [{ id: 'wamid.template.1' }] } });
@@ -429,10 +430,11 @@ test('processor: a closed 24h window uses the configured fallback template', asy
     assert.equal(stubState.axiosCalls.length, 1);
     assert.equal(stubState.axiosCalls[0].payload.type, 'template');
     assert.equal(stubState.axiosCalls[0].payload.template.name, 'sendam_update');
+    assert.equal(stubState.axiosCalls[0].payload.template.language.code, 'fr', 'a resend keeps the customer\'s language');
     assert.equal(prisma._byId.get(result.resendNotificationId).providerMessageId, 'wamid.template.1');
     assert.equal(prisma._rows().length, 2, 'the template path does not write an extra row');
   } finally {
-    config.whatsapp.fallbackTemplateName = previous;
+    Object.assign(config.whatsapp, { fallbackTemplateLocales: undefined }, previous);
   }
 });
 
