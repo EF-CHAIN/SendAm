@@ -1,6 +1,6 @@
 process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
 
-const { test, describe, beforeEach, afterEach } = require('node:test');
+const { test, describe, beforeEach, afterEach, mock } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { Keypair } = require('@stellar/stellar-sdk');
@@ -50,6 +50,7 @@ injectMock('pricing/fxAggregator', {
 const quoteStore = new Map();
 const recipientWallets = new Map();
 const executedPayments = [];
+let executePaymentCalls = 0;
 
 const senderUser = {
   id: 'u_sender_1',
@@ -133,6 +134,7 @@ const pricingService = require('../src/pricing/pricing.service');
 
 injectMock('payment/payment.orchestrator', {
   executePayment: async (args) => {
+    executePaymentCalls += 1;
     const storedQuote = args.quoteId ? quoteStore.get(args.quoteId) : null;
     if (storedQuote) {
       await pricingService.validateQuoteForExecution({
@@ -163,12 +165,15 @@ injectMock('compliance/pin.service', {
 });
 
 const { processMessage } = require('../src/whatsapp/assistant.service');
+const { t } = require('../src/i18n/messages');
 const { getRecipientDisplayCurrency } = require('../src/utils/validators');
 const conversationFsm = require('../src/whatsapp/conversationFsm');
 
 beforeEach(async () => {
   quoteStore.clear();
   executedPayments.length = 0;
+  executePaymentCalls = 0;
+  senderUser.phoneNumber = '+2348000000001';
   ratesByPair.clear();
   failRateProvider = false;
   senderUser.locale = 'en';
@@ -324,5 +329,107 @@ describe('Local-currency confirmation quote (#1275)', () => {
     assert.doesNotMatch(messages[0], /about/i);
     assert.match(messages[0], /Rate: 1 USDC = 1550 NGN/);
     assert.match(messages[0], /Quote valid for: 1 min/);
+  });
+});
+
+describe('Pending send is capped at the quote expiry (#1266)', () => {
+  const START = new Date('2026-12-16T10:37:07.123Z');
+  const MINUTE = 60 * 1000;
+  const ISO_TIMESTAMP = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
+  let messages;
+
+  const say = (text) => processMessage(senderUser.phoneNumber, 'Ada', text, {
+    notify: async (_to, body) => { messages.push(body); },
+    prisma: prismaMock,
+  });
+  const startPayment = async () => {
+    ratesByPair.set('USDC:NGN', '1550');
+    await say('send 10 USDC to +2348098765432');
+  };
+
+  beforeEach(() => {
+    messages = [];
+    mock.timers.enable({ apis: ['Date'], now: START });
+  });
+  afterEach(() => mock.timers.reset());
+
+  test('a PIN at minute 4 still pays', async () => {
+    await startPayment();
+    assert.equal(senderUser.pendingSend.expiresAt, senderUser.pendingSend.quoteExpiresAt);
+    mock.timers.setTime(START.getTime() + 4 * MINUTE);
+    await say('1234');
+    assert.equal(executedPayments.length, 1);
+  });
+
+  for (const [name, elapsed] of [['at minute 6', 6 * MINUTE], ['at the exact expiry', 5 * MINUTE]]) {
+    test(`a PIN ${name} gets the expiry reply and never reaches executePayment`, async () => {
+      await startPayment();
+      mock.timers.setTime(START.getTime() + elapsed);
+      await say('1234');
+      assert.equal(messages.length, 2);
+      assert.equal(messages[1], t('payment_expired', {}, 'en'));
+      assert.equal(executePaymentCalls, 0);
+      assert.ok(!senderUser.pendingSend?.destination);
+    });
+  }
+
+  test('after the expiry reply the customer can start the payment again', async () => {
+    await startPayment();
+    mock.timers.setTime(START.getTime() + 6 * MINUTE);
+    await say('1234');
+    await startPayment();
+    assert.match(messages[2], /^Please confirm this payment:/);
+    await say('1234');
+    assert.equal(executedPayments.length, 1);
+  });
+
+  test('a send stored before the cap existed still expires with its quote', async () => {
+    await startPayment();
+    senderUser.pendingSend.expiresAt = new Date(START.getTime() + 10 * MINUTE).toISOString();
+    mock.timers.setTime(START.getTime() + 6 * MINUTE);
+    await say('1234');
+    assert.equal(messages[1], t('payment_expired', {}, 'en'));
+    assert.equal(executePaymentCalls, 0);
+  });
+
+  test('without a quote the 10-minute limit applies', async () => {
+    const create = mock.method(prismaMock.quote, 'create', async () => { throw new Error('quotes unavailable'); });
+    try {
+      await startPayment();
+    } finally {
+      create.mock.restore();
+    }
+    assert.equal(senderUser.pendingSend.quoteId, undefined);
+    assert.equal(senderUser.pendingSend.expiresAt, new Date(START.getTime() + 10 * MINUTE).toISOString());
+    assert.doesNotMatch(messages[0], /Quote valid for/);
+  });
+
+  test('the confirmation shows minutes left and the sender local time, never an ISO timestamp', async () => {
+    const cases = [
+      ['en', '+2348000000001', /Quote valid for: 5 min \(until 11:42\sAM GMT\+1\)/],
+      ['fr', '+2348000000001', /Devis valable pendant : 5 min \(jusqu'à 11:42 UTC\+1\)/],
+      ['es', '+2348000000001', /Cotización válida por: 5 min \(hasta las 11:42 GMT\+1\)/],
+      ['en', '+254712345678', /\(until 01:42\sPM GMT\+3\)/],
+      ['en', '+12025550123', /\(until 10:42\sAM UTC\)/],
+    ];
+    for (const [locale, phoneNumber, expected] of cases) {
+      Object.assign(senderUser, { locale, phoneNumber, pendingSend: null });
+      await conversationFsm.clearSession(phoneNumber);
+      await startPayment();
+      assert.match(messages.at(-1), expected);
+      assert.doesNotMatch(messages.at(-1), ISO_TIMESTAMP);
+    }
+  });
+
+  test('the high-risk confirmation shows the remaining time, rounded down', async () => {
+    await startPayment();
+    Object.assign(senderUser.pendingSend, {
+      step: 'AWAITING_HIGH_RISK_CONFIRMATION', isHighRisk: true, highRiskConfirmed: false,
+    });
+    mock.timers.setTime(START.getTime() + 1.5 * MINUTE);
+    await say('YES');
+    assert.match(messages.at(-1), /Quote valid for: 3 min \(until 11:42\sAM GMT\+1\)/);
+    assert.doesNotMatch(messages.at(-1), ISO_TIMESTAMP);
+    assert.equal(senderUser.pendingSend.expiresAt, senderUser.pendingSend.quoteExpiresAt);
   });
 });

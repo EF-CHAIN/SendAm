@@ -11,7 +11,7 @@ const defaultPrisma = require('../common/prisma');
 const { canonicalizePhoneNumber, isValidPhoneNumber, getRecipientDisplayCurrency } = require('../utils/validators');
 const { parseConsentCommand, applyConsentKeyword, isMessageAllowed } = require('../compliance/consent.service');
 const { t, SUPPORTED_LOCALES } = require('../i18n/messages');
-const { formatAmountByLocale } = require('../i18n/formatters');
+const { formatAmountByLocale, formatDateByLocale, getTimeZoneForPhone } = require('../i18n/formatters');
 const { handleRecurringMessage } = require('../payment/recurringPayments');
 const { buildStandardReceipt, formatChannelReceiptMessage } = require('../services/receipt.service');
 const {
@@ -59,6 +59,15 @@ const queuePdfReceipt = (transactionId) => {
 const PENDING_SEND_TTL_MS = 10 * 60 * 1000;
 const NATIVE_ASSET = 'XLM';
 
+const quoteExpiryMs = (quoteExpiresAt) => {
+  const ms = quoteExpiresAt ? new Date(quoteExpiresAt).getTime() : NaN;
+  return Number.isNaN(ms) ? Infinity : ms;
+};
+
+// A pending send must not outlive its quote: executePayment rejects expired ones.
+const pendingSendExpiry = (now, quoteExpiresAt) =>
+  new Date(Math.min(now.getTime() + PENDING_SEND_TTL_MS, quoteExpiryMs(quoteExpiresAt)));
+
 const isTargetCurrencyConfigured = (currency) => {
   if (!currency) return false;
   if (typeof isConfiguredCurrency === 'function') return isConfiguredCurrency(currency);
@@ -76,16 +85,22 @@ const isTargetCurrencyConfigured = (currency) => {
 const formatQuoteValidityDuration = (expiresAt, now, locale) => {
   const expiresMs = new Date(expiresAt).getTime();
   if (Number.isNaN(expiresMs)) return null;
-  const remainingMs = Math.max(0, expiresMs - now.getTime());
-  if (remainingMs >= 60 * 1000) {
-    const count = Math.max(1, Math.round(remainingMs / 60000));
-    return t('duration_minutes', { count }, locale);
-  }
-  const count = Math.max(1, Math.round(remainingMs / 1000));
-  return t('duration_seconds', { count }, locale);
+  const seconds = Math.max(1, Math.round((expiresMs - now.getTime()) / 1000));
+  if (seconds >= 60) return t('duration_minutes', { count: Math.floor(seconds / 60) }, locale);
+  return t('duration_seconds', { count: seconds }, locale);
 };
 
+// Time of day only, with the zone shown because it is inferred from the phone number.
+const formatQuoteExpiryTime = (expiresAt, phoneNumber, locale) => formatDateByLocale(expiresAt, locale, {
+  year: undefined,
+  month: undefined,
+  day: undefined,
+  timeZone: getTimeZoneForPhone(phoneNumber),
+  timeZoneName: 'short',
+});
+
 const buildConfirmationQuoteLines = ({
+  phoneNumber,
   asset,
   quoteFee,
   quoteExpiresAt,
@@ -114,7 +129,10 @@ const buildConfirmationQuoteLines = ({
   if (quoteExpiresAt) {
     const duration = formatQuoteValidityDuration(quoteExpiresAt, now, locale);
     if (duration) {
-      lines.push(t('payment_quote_valid_for', { duration }, locale));
+      lines.push(t('payment_quote_valid_for', {
+        duration,
+        time: formatQuoteExpiryTime(quoteExpiresAt, phoneNumber, locale),
+      }, locale));
     }
   }
   return lines.length ? `${lines.join('\n')}\n` : '';
@@ -299,7 +317,6 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
   const fingerprint = `SDA-FP-${crypto.createHash('sha256').update(addressStr).digest('hex').slice(0, 8).toUpperCase()}`;
 
   const now = new Date();
-  const expiresAt = new Date(now.getTime() + PENDING_SEND_TTL_MS);
   const stateId = `ps_${now.getTime()}_${crypto.randomBytes(4).toString('hex')}`;
   const step = isHighRisk ? 'AWAITING_HIGH_RISK_CONFIRMATION' : 'AWAITING_PIN';
 
@@ -378,7 +395,7 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
     routeType: 'domestic',
     recipientPhoneNumber,
     requestedAt: now.toISOString(),
-    expiresAt: expiresAt.toISOString(),
+    expiresAt: pendingSendExpiry(now, quote?.expiresAt).toISOString(),
     isHighRisk,
     highRiskConfirmed: false,
     fingerprint,
@@ -403,6 +420,7 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
     const formattedAmount = formatAmountByLocale(intent.amount, intent.asset, locale);
     const memoLine = intent.memo ? `\nMemo (${intent.memoType || 'text'}): ${intent.memo}` : '';
     const quoteLine = buildConfirmationQuoteLines({
+      phoneNumber,
       asset: intent.asset,
       quoteFee: quote?.fee,
       quoteExpiresAt: pendingSend.quoteExpiresAt,
@@ -476,16 +494,16 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
     return true;
   }
 
-  const expireTime = pendingState.expiresAt
+  const ttlExpireTime = pendingState.expiresAt
     ? new Date(pendingState.expiresAt).getTime()
     : new Date(pendingState.requestedAt).getTime() + PENDING_SEND_TTL_MS;
 
-  if (Date.now() > expireTime) {
+  // Also checked against the quote for sends stored before expiresAt was capped.
+  if (Date.now() >= Math.min(ttlExpireTime, quoteExpiryMs(pendingState.quoteExpiresAt))) {
     await db.user.update({ where: { id: user.id }, data: { pendingSend: Prisma.DbNull } });
-    await conversationFsm.clearSession(phoneNumber, {
-      archiveExpired: true,
-      expiredSession: { context: pendingState },
-    }).catch(() => null);
+    // Not archived for resuming: the restored send would still be expired, and
+    // the resume prompt would swallow the customer's next "send" message.
+    await conversationFsm.clearSession(phoneNumber).catch(() => null);
     await notify(phoneNumber, t('payment_expired', {}, locale));
     return true;
   }
@@ -534,14 +552,12 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
   if (isHighRiskStep) {
     if (['yes', 'oui', 'si', 'confirm_payment', 'confirm'].includes(lowered)) {
       const now = new Date();
-      const quoteExpiresAt = pendingState.quoteExpiresAt ? new Date(pendingState.quoteExpiresAt).getTime() : Infinity;
-      const newExpiresAt = new Date(Math.min(now.getTime() + PENDING_SEND_TTL_MS, quoteExpiresAt));
       const updatedPending = {
         ...pendingState,
         step: 'AWAITING_PIN',
         highRiskConfirmed: true,
         requestedAt: now.toISOString(),
-        expiresAt: newExpiresAt.toISOString(),
+        expiresAt: pendingSendExpiry(now, pendingState.quoteExpiresAt).toISOString(),
       };
       await db.user.update({
         where: { id: user.id },
@@ -550,6 +566,7 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
 
       const memoLine = updatedPending.memo ? `Memo (${updatedPending.memoType || 'text'}): ${updatedPending.memo}\n` : '';
       const quoteLine = buildConfirmationQuoteLines({
+        phoneNumber,
         asset: updatedPending.asset,
         quoteFee: updatedPending.quoteFee,
         quoteExpiresAt: updatedPending.quoteExpiresAt,
