@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
 
 const { t } = require('../src/i18n/messages');
-const { formatDateByLocale, formatAmountByLocale } = require('../src/i18n/formatters');
+const { formatDateByLocale, formatAmountByLocale, getTimeZoneForPhone } = require('../src/i18n/formatters');
 
 test('t returns correct translations and replaces template params', () => {
   assert.equal(t('opt_out_success', {}, 'en').includes('unsubscribed'), true);
@@ -33,6 +33,14 @@ test('formatDateByLocale produces localized date string', () => {
   const frFormatted = formatDateByLocale(date, 'fr');
   assert.equal(typeof enFormatted, 'string');
   assert.equal(typeof frFormatted, 'string');
+});
+
+test('getTimeZoneForPhone maps corridor countries and falls back to UTC', () => {
+  assert.equal(getTimeZoneForPhone('+2348012345678'), 'Africa/Lagos');
+  assert.equal(getTimeZoneForPhone('+233201234567'), 'Africa/Accra');
+  assert.equal(getTimeZoneForPhone('+254712345678'), 'Africa/Nairobi');
+  assert.equal(getTimeZoneForPhone('+12025550123'), 'UTC');
+  assert.equal(getTimeZoneForPhone(undefined), 'UTC');
 });
 
 // #1316: deposit and SEP-24 anchor status alerts.
