@@ -1,6 +1,38 @@
 import { http, HttpResponse } from 'msw';
 
 export const handlers = [
+  // /receipt/SDA-pending and /receipt/SDA-missing show those states; any other
+  // id is a completed payment.
+  http.get('*/api/receipts/:id', ({ params }) => {
+    const receiptId = params.id.startsWith('SDA-') ? params.id : `SDA-${params.id}`;
+    if (receiptId === 'SDA-missing') {
+      return HttpResponse.json({ success: false, message: 'Receipt not found' }, { status: 404 });
+    }
+    const pending = receiptId === 'SDA-pending';
+    const hash = '3389e9f0f1a65f19736cacf544c2e825313e8447f569233bb8db39aa607c8889';
+    return HttpResponse.json({
+      success: true,
+      message: 'Receipt verified successfully',
+      data: {
+        receipt: {
+          receiptId,
+          transactionId: receiptId.slice(4),
+          transactionHash: pending ? 'pending' : hash,
+          asset: 'USDC',
+          amount: '25.50',
+          fee: '0.0000100',
+          status: pending ? 'processing' : 'success',
+          timestamp: '2026-01-05T10:00:00.000Z',
+          sender: '+234******0001',
+          recipient: '+233*****4567',
+          receiptUrl: pending
+            ? `https://send-am-web.vercel.app/receipt/${receiptId}`
+            : `https://stellar.expert/explorer/testnet/tx/${hash}`,
+          metadata: { rail: 'stellar', memo: null, memoType: null, network: null, assetIssuer: null },
+        },
+      },
+    });
+  }),
   http.get('*/api/compliance/onboarding', () => {
     return HttpResponse.json({
       success: true,

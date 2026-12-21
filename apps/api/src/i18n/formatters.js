@@ -1,3 +1,5 @@
+const { getPhoneCountry } = require('../utils/validators');
+
 /**
  * Map of supported ISO 639-1 language codes to BCP 47 locale identifiers.
  *
@@ -8,6 +10,22 @@ const LOCALE_MAP = {
   fr: 'fr-FR',
   es: 'es-ES',
 };
+
+// Corridor countries, each with a single time zone.
+const COUNTRY_TIME_ZONES = {
+  NG: 'Africa/Lagos',
+  GH: 'Africa/Accra',
+  KE: 'Africa/Nairobi',
+};
+
+/**
+ * Returns the IANA time zone for a phone number's country, or 'UTC' when the
+ * country is not listed. Users have no stored time zone.
+ *
+ * @param {string} phoneNumber
+ * @returns {string}
+ */
+const getTimeZoneForPhone = (phoneNumber) => COUNTRY_TIME_ZONES[getPhoneCountry(phoneNumber)] || 'UTC';
 
 /**
  * Formats a Date object or date input string/timestamp according to customer locale.
@@ -122,6 +140,7 @@ const formatAmountByLocale = (amountStr, currencyOrAsset = 'USDC', locale = 'en'
 
 module.exports = {
   formatDateByLocale,
+  getTimeZoneForPhone,
   formatAmountByLocale,
   LOCALE_MAP,
 };
