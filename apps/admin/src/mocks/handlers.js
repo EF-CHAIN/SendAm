@@ -120,13 +120,47 @@ export const handlers = [
           status: "Completed",
           createdAt: new Date().toISOString(),
         },
+        {
+          _id: "tx-payout-paid",
+          type: "withdrawal",
+          amount: "50",
+          asset: "USDC",
+          status: "Completed",
+          createdAt: new Date().toISOString(),
+          metadata: {
+            payout: {
+              partner: "Flutterwave",
+              status: "paid",
+              reference: "FLW-PAY-1001",
+              updatedAt: new Date().toISOString(),
+              failureReason: null,
+            },
+          },
+        },
+        {
+          _id: "tx-payout-failed",
+          type: "withdrawal",
+          amount: "25",
+          asset: "USDC",
+          status: "Completed",
+          createdAt: new Date().toISOString(),
+          metadata: {
+            payout: {
+              partner: "Paystack",
+              status: "failed",
+              reference: "PST-PAY-1002",
+              updatedAt: new Date().toISOString(),
+              failureReason: "Recipient bank account rejected transfer",
+            },
+          },
+        },
       ],
       pagination: {
         limit: 50,
         nextCursor: "cursor-page-2",
         prevCursor: null,
         hasMore: true,
-        total: 1,
+        total: 3,
       },
     });
   }),
