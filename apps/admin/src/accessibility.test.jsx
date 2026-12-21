@@ -147,7 +147,7 @@ describe('admin dashboard accessibility', () => {
       await waitFor(() => {
         expect(screen.getByRole('heading', { name: 'Dashboard Overview' })).toBeInTheDocument();
       }, { timeout: 5000 });
-      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+      expect(loadingStatus).not.toBeInTheDocument();
       expectNoSkippedHeadingLevels();
 
       // Stat values are data, not headings.

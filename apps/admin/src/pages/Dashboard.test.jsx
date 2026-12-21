@@ -16,7 +16,7 @@ describe('Dashboard Component', () => {
     expect(screen.getByText('exchangerate-api')).toBeInTheDocument();
   });
 
-  it('renders the Live Activity ticker component with pause controls', async () => {
+  it('renders the Live Activity ticker component with no simulated rows by default', async () => {
     render(<Dashboard />);
 
     await waitFor(() => {
@@ -24,7 +24,9 @@ describe('Dashboard Component', () => {
     });
 
     expect(screen.getByTestId('live-activity-ticker')).toBeInTheDocument();
-    expect(screen.getByTestId('ticker-status-live')).toBeInTheDocument();
+    expect(screen.getByTestId('ticker-status-disconnected')).toHaveTextContent('Not connected');
     expect(screen.getByTestId('ticker-pause-button')).toBeInTheDocument();
+    expect(screen.queryAllByTestId('live-activity-item')).toHaveLength(0);
+    expect(screen.getByText('No live activity yet')).toBeInTheDocument();
   });
 });
