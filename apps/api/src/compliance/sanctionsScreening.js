@@ -68,16 +68,48 @@ const candidateNames = (entity) => {
   return names.map(normalizeName).filter(Boolean);
 };
 
+const sortedTokens = (normalized) => normalized.split(' ').filter(Boolean).sort();
+
+const compactForm = (normalized) => normalized.replace(/\s+/g, '');
+
+const tokensPhoneticallyMatch = (a, b) => {
+  if (a === b) return true;
+  const sA = soundex(a);
+  const mA = metaphone(a);
+  return Boolean((sA && sA === soundex(b)) || (mA && mA === metaphone(b)));
+};
+
+const isMultiTokenPhoneticMatch = (leftNormalized, rightNormalized) => {
+  const left = leftNormalized.split(' ').filter(Boolean);
+  const right = rightNormalized.split(' ').filter(Boolean);
+  if (left.length !== right.length || left.length === 0) return false;
+  if (left.length === 1) return tokensPhoneticallyMatch(left[0], right[0]);
+
+  // Match tokens in any order (handles inverted first/last names with phonetic variants)
+  const used = new Set();
+  for (const tokenA of left) {
+    const idx = right.findIndex((tokenB, i) => !used.has(i) && tokensPhoneticallyMatch(tokenA, tokenB));
+    if (idx === -1) return false;
+    used.add(idx);
+  }
+  return true;
+};
+
 const isNameMatch = (searchedName, entity) => {
   const normalized = normalizeName(searchedName);
-  const candidateSoundex = soundex(normalized);
-  const candidateMetaphone = metaphone(normalized);
+  if (!normalized) return { exact: false, phonetic: false };
+
+  const searchedSorted = sortedTokens(normalized).join(' ');
+  const searchedCompact = compactForm(normalized);
   const names = candidateNames(entity);
-  const exact = names.some((name) => name === normalized);
-  const phonetic = names.some((name) => (
-    (candidateSoundex && soundex(name) === candidateSoundex)
-    || (candidateMetaphone && metaphone(name) === candidateMetaphone)
+
+  const exact = names.some((name) => (
+    name === normalized
+    || compactForm(name) === searchedCompact
+    || (searchedSorted.includes(' ') && sortedTokens(name).join(' ') === searchedSorted)
   ));
+
+  const phonetic = exact || names.some((name) => isMultiTokenPhoneticMatch(normalized, name));
   return { exact, phonetic };
 };
 
