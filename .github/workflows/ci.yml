@@ -53,3 +53,35 @@ jobs:
         run: |
           git diff --name-only "$BASE_SHA" "$HEAD_SHA" \
             | xargs -d '\n' --no-run-if-empty node apps/api/scripts/check-test-coverage.js
+
+  attest-soroban-wasm:
+    name: Attest Soroban WASM provenance
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain with WASM target
+        run: |
+          rustup toolchain install stable --target wasm32-unknown-unknown
+          rustup default stable
+      - name: Build release Soroban WASM artifacts
+        working-directory: contracts
+        run: cargo build --release --target wasm32-unknown-unknown
+      - name: Check compiled WASM artifacts
+        id: wasm
+        run: |
+          FILES=$(ls contracts/target/wasm32-unknown-unknown/release/*.wasm 2>/dev/null || true)
+          if [ -n "$FILES" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Attest build provenance for Soroban WASMs
+        if: steps.wasm.outputs.present == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'contracts/target/wasm32-unknown-unknown/release/*.wasm'
