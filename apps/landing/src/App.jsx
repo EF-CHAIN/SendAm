@@ -13,7 +13,9 @@ import NotFound from './pages/NotFound.jsx';
 import { useTheme } from './lib/theme.js';
 
 const OnboardingStatus = lazy(() => import('./pages/OnboardingStatus.jsx'));
+const TrackTransfer = lazy(() => import('./pages/TrackTransfer.jsx'));
 const Receipt = lazy(() => import('./pages/Receipt.jsx'));
+const TRACK_PAGE_ENABLED = import.meta.env.VITE_ENABLE_TRACK_PAGE === 'true';
 
 export default function App() {
   const { theme, toggleTheme } = useTheme();
@@ -28,7 +30,7 @@ export default function App() {
             <Routes>
               <Route path="/" element={<Home />} />
               <Route path="/onboarding" element={<OnboardingStatus />} />
-              <Route path="/receipt/:id" element={<Receipt />} />
+              <Route path="/receipt/:id" element={TRACK_PAGE_ENABLED ? <TrackTransfer /> : <Receipt />} />
               <Route path="*" element={<NotFound />} />
             </Routes>
           </Suspense>
