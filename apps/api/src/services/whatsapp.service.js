@@ -447,22 +447,28 @@ const sendTextMessage = async (to, body, options = {}) => {
   // the caller enforces it, or when a template is available to fall back to:
   // an explicit templateName, or — for outbound notifications — the configured
   // generic fallback template. The last inbound time comes from Redis (written
-  // on every inbound message) or the caller's lastCustomerInteractionAt,
-  // whichever is later.
+  // on every inbound message), the notified user's row, or the caller's
+  // lastCustomerInteractionAt, whichever is latest.
   const fallbackTemplate = templateName
     ? { name: templateName, language: templateLanguage, components: templateComponents }
     : (notification && fallbackTemplateName
       ? { name: fallbackTemplateName, language: fallbackTemplateLanguage, components: buildFallbackTemplateComponents(body) }
       : null);
-  const lastInboundAt = enforceWindow || fallbackTemplate
-    ? await resolveLastInboundAt(to, lastCustomerInteractionAt)
+  const delivery = enforceWindow || fallbackTemplate
+    ? await windowTracker.selectDeliveryMode(notification?.userId, Date.now(), {
+      phoneNumber: to,
+      lastInboundAt: lastCustomerInteractionAt,
+      prisma: prismaClient || prisma,
+      resolveLastInboundAt,
+    })
     : null;
-  if ((enforceWindow || fallbackTemplate) && !isWithinConversationWindow(lastInboundAt)) {
+  if (delivery?.mode === windowTracker.DELIVERY_MODE.TEMPLATE_REQUIRED) {
+    const { lastInboundAt } = delivery;
     if (fallbackTemplate) {
       const data = await sendTemplateMessage(to, fallbackTemplate.name, fallbackTemplate.language, fallbackTemplate.components, options);
       const providerMessageId = data?.messages?.[0]?.id || null;
       const outcome = data ? 'accepted' : 'unknown';
-      logger.info('whatsapp_template_fallback', {
+      logger.warn('whatsapp_template_fallback', {
         template: fallbackTemplate.name,
         outcome,
         providerMessageId,
