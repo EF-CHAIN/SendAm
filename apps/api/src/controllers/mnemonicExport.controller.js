@@ -42,11 +42,104 @@
 // changes. Whether WhatsApp is an acceptable second factor for this product
 // is a maintainer decision, recorded in the PR, not settled here.
 
+const crypto = require('node:crypto');
 const prisma = require('../common/prisma');
 const logger = require('../utils/logger');
 const whatsapp = require('../services/whatsapp.service');
 const { writeAuditLog } = require('../common/audit.service');
 const { sendSuccess, sendError } = require('../utils/response');
+
+/** Maximum window after step-up verification during which a grant can be claimed (2 minutes). */
+const DEFAULT_STEP_UP_CLAIM_TTL_MS = 2 * 60 * 1000;
+
+const stepUpClaimTtlMs = () => {
+  const configured = Number(process.env.MNEMONIC_EXPORT_CLAIM_TTL_MS);
+  return Number.isFinite(configured) && configured > 0
+    ? configured
+    : DEFAULT_STEP_UP_CLAIM_TTL_MS;
+};
+
+/** In-memory device-binding registry keyed by grantId (stores only SHA-256 digests). */
+const grantDeviceBindings = new Map();
+
+/**
+ * Computes a deterministic SHA-256 device-binding digest from session and
+ * device headers so a grant initiated on one device/session cannot be verified
+ * or claimed from a different device.
+ */
+const computeDeviceFingerprint = (req) => {
+  const sessionId = String(req?.restSession?.id || '');
+  const deviceId = String(
+    req?.get?.('x-device-id')
+    || req?.headers?.['x-device-id']
+    || req?.get?.('x-client-device-id')
+    || req?.headers?.['x-client-device-id']
+    || '',
+  ).trim();
+  const userAgent = String(req?.get?.('user-agent') || req?.headers?.['user-agent'] || '').trim();
+  return crypto
+    .createHash('sha256')
+    .update(`${sessionId}|${deviceId}|${userAgent}`)
+    .digest('hex');
+};
+
+const bindGrantDevice = (grantId, fingerprint, expiresAt) => {
+  if (!grantId || !fingerprint) return;
+  const expMs = expiresAt ? new Date(expiresAt).getTime() : Date.now() + 15 * 60 * 1000;
+  grantDeviceBindings.set(String(grantId), { fingerprint, expiresAtMs: expMs });
+  // Opportunistic sweep of stale entries to keep memory bounded.
+  const now = Date.now();
+  if (grantDeviceBindings.size > 500) {
+    for (const [id, entry] of grantDeviceBindings.entries()) {
+      if (entry.expiresAtMs <= now) grantDeviceBindings.delete(id);
+    }
+  }
+};
+
+const verifyGrantDeviceBinding = (grantId, req) => {
+  const binding = grantDeviceBindings.get(String(grantId));
+  if (!binding) return true;
+  const current = computeDeviceFingerprint(req);
+  const a = Buffer.from(binding.fingerprint, 'utf8');
+  const b = Buffer.from(current, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+};
+
+const clearGrantDeviceBinding = (grantId) => {
+  if (grantId) grantDeviceBindings.delete(String(grantId));
+};
+
+/**
+ * Enforces strict no-store / no-cache headers on all mnemonic export endpoints
+ * so recovery grants and secret payloads can never be cached by proxies or browsers.
+ */
+const applyNoStoreHeaders = (res) => {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.set('Pragma', 'no-cache');
+  res.set('Expires', '0');
+  res.set('Surrogate-Control', 'no-store');
+};
+
+const recordRejectionAudit = async ({ userId, walletId, grantId, step, reason }) => {
+  try {
+    await writeAuditLog({
+      actorType: 'user',
+      actorId: userId,
+      action: 'wallet.export.rejected',
+      entityType: 'Wallet',
+      entityId: walletId || 'unknown',
+      metadata: {
+        grantId,
+        step,
+        reason,
+        rejectedAt: new Date().toISOString(),
+      },
+    });
+  } catch (err) {
+    logger.warn('wallet_export_rejection_audit_failed', { grantId, reason, message: err.message });
+  }
+};
 
 // `mnemonic.service` pulls in `crypto.service`, which refuses to load without
 // a valid ENCRYPTION_KEY. Requiring it at module scope would make MOUNTING
@@ -79,6 +172,7 @@ const STATUS_BY_CODE = Object.freeze({
   pin_rejected: 401,
   challenge_rejected: 401,
   export_not_authorized: 403,
+  device_mismatch: 403,
   grant_expired: 410,
   grant_consumed: 409,
   challenge_attempts_exceeded: 429,
@@ -165,6 +259,7 @@ const deliverChallenge = async ({ phoneNumber, code }) => {
  * POST /api/wallet/export/request — start an export and send the challenge.
  */
 const requestExport = async (req, res, next) => {
+  applyNoStoreHeaders(res);
   try {
     const userId = req.restUser.id;
     const walletId = await resolveWalletId({
@@ -183,6 +278,9 @@ const requestExport = async (req, res, next) => {
       sendChallenge: req.deliverChallenge || deliverChallenge,
     });
 
+    const deviceFingerprint = computeDeviceFingerprint(req);
+    bindGrantDevice(grant.id, deviceFingerprint, grant.challengeExpiresAt);
+
     return sendSuccess(res, {
       grantId: grant.id,
       status: grant.status,
@@ -192,6 +290,7 @@ const requestExport = async (req, res, next) => {
       channel: CHALLENGE_CHANNEL,
       challengeDigits: service().CHALLENGE_DIGITS,
       maxAttempts: service().CHALLENGE_MAX_ATTEMPTS,
+      stepUpClaimTtlMs: stepUpClaimTtlMs(),
     }, 'Export challenge sent', 201);
   } catch (error) {
     return respondToExportError(res, next, error);
@@ -205,6 +304,7 @@ const requestExport = async (req, res, next) => {
  * is no partial-credit state in this process for a caller to exploit.
  */
 const verifyExport = async (req, res, next) => {
+  applyNoStoreHeaders(res);
   try {
     const userId = req.restUser.id;
     const { grantId, code, pin } = req.body || {};
@@ -213,6 +313,19 @@ const verifyExport = async (req, res, next) => {
     if (!owned) return sendError(res, 'Export grant not found.', 404, {
       code: service().EXPORT_ERROR_CODES.GRANT_NOT_FOUND,
     });
+
+    if (!verifyGrantDeviceBinding(owned.id, req)) {
+      await recordRejectionAudit({
+        userId,
+        walletId: owned.walletId,
+        grantId: owned.id,
+        step: 'verify',
+        reason: 'device_mismatch',
+      });
+      return sendError(res, 'Export grant must be verified from the same device and session.', 403, {
+        code: 'device_mismatch',
+      });
+    }
 
     const authorized = await service().verifyExportChallenge({
       grantId: owned.id,
@@ -227,6 +340,16 @@ const verifyExport = async (req, res, next) => {
       authorizedAt: authorized.authorizedAt,
     }, 'Export authorized');
   } catch (error) {
+    if (error?.code === service().EXPORT_ERROR_CODES.GRANT_EXPIRED
+      || error?.code === service().EXPORT_ERROR_CODES.GRANT_CONSUMED) {
+      await recordRejectionAudit({
+        userId: req.restUser?.id,
+        walletId: null,
+        grantId: req.body?.grantId || null,
+        step: 'verify',
+        reason: error.code,
+      });
+    }
     return respondToExportError(res, next, error);
   }
 };
@@ -236,10 +359,12 @@ const verifyExport = async (req, res, next) => {
  *
  * The service performs the single-use claim as a conditional update, so two
  * concurrent requests cannot both succeed; this handler adds the ownership
- * check the service does not make, and makes sure the response is not stored
- * anywhere on the way back.
+ * check the service does not make, enforces device-binding and short-lived
+ * post-verification step-up expiry, emits audit trails for rejected replays or
+ * expiries, and makes sure the response is not stored anywhere on the way back.
  */
 const claimExport = async (req, res, next) => {
+  applyNoStoreHeaders(res);
   try {
     const userId = req.restUser.id;
     const { grantId } = req.body || {};
@@ -249,16 +374,48 @@ const claimExport = async (req, res, next) => {
       code: service().EXPORT_ERROR_CODES.GRANT_NOT_FOUND,
     });
 
+    if (!verifyGrantDeviceBinding(owned.id, req)) {
+      await recordRejectionAudit({
+        userId,
+        walletId: owned.walletId,
+        grantId: owned.id,
+        step: 'claim',
+        reason: 'device_mismatch',
+      });
+      return sendError(res, 'Export grant must be claimed from the same device and session.', 403, {
+        code: 'device_mismatch',
+      });
+    }
+
+    // Enforce strict short-lived post-verification step-up expiry before
+    // consuming the grant, even if the outer challenge window has not lapsed.
+    if (owned.status === service().GRANT_STATUS.AUTHORIZED && owned.authorizedAt) {
+      const authorizedMs = new Date(owned.authorizedAt).getTime();
+      if (Number.isFinite(authorizedMs) && (Date.now() - authorizedMs) > stepUpClaimTtlMs()) {
+        await prisma.mnemonicExportGrant.updateMany({
+          where: { id: owned.id, userId, consumedAt: null },
+          data: { status: service().GRANT_STATUS.EXPIRED },
+        });
+        clearGrantDeviceBinding(owned.id);
+        await recordRejectionAudit({
+          userId,
+          walletId: owned.walletId,
+          grantId: owned.id,
+          step: 'claim',
+          reason: 'step_up_expired',
+        });
+        return sendError(res, 'Step-up export authorization has expired. Please start a new export.', 410, {
+          code: service().EXPORT_ERROR_CODES.GRANT_EXPIRED,
+        });
+      }
+    }
+
     const payload = await service().consumeExport({
       grantId: owned.id,
       prismaClient: prisma,
     });
 
-    // This body carries key material. Keep it out of every cache between here
-    // and the client.
-    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-    res.set('Pragma', 'no-cache');
-    res.set('Surrogate-Control', 'no-store');
+    clearGrantDeviceBinding(owned.id);
 
     // The service already wrote `wallet.export.completed`. This line exists so
     // the HTTP boundary is visible in operational logs too, and it names only
@@ -270,6 +427,17 @@ const claimExport = async (req, res, next) => {
 
     return sendSuccess(res, payload, 'Export completed');
   } catch (error) {
+    if (error?.code === service().EXPORT_ERROR_CODES.GRANT_EXPIRED
+      || error?.code === service().EXPORT_ERROR_CODES.GRANT_CONSUMED) {
+      clearGrantDeviceBinding(req.body?.grantId);
+      await recordRejectionAudit({
+        userId: req.restUser?.id,
+        walletId: null,
+        grantId: req.body?.grantId || null,
+        step: 'claim',
+        reason: error.code,
+      });
+    }
     return respondToExportError(res, next, error);
   }
 };
@@ -283,6 +451,7 @@ const claimExport = async (req, res, next) => {
  * revoking is idempotent, so a double tap is not an error.
  */
 const revokeExport = async (req, res, next) => {
+  applyNoStoreHeaders(res);
   try {
     const userId = req.restUser.id;
     const { grantId } = req.body || {};
@@ -310,6 +479,8 @@ const revokeExport = async (req, res, next) => {
       });
     }
 
+    clearGrantDeviceBinding(owned.id);
+
     await writeAuditLog({
       actorType: 'user',
       actorId: userId,
@@ -330,8 +501,12 @@ const revokeExport = async (req, res, next) => {
 
 module.exports = {
   CHALLENGE_CHANNEL,
+  DEFAULT_STEP_UP_CLAIM_TTL_MS,
   STATUS_BY_CODE,
   statusForCode,
+  stepUpClaimTtlMs,
+  computeDeviceFingerprint,
+  applyNoStoreHeaders,
   deliverChallenge,
   resolveWalletId,
   assertOwnedGrant,
