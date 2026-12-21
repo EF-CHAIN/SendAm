@@ -512,3 +512,336 @@ test('no error message leaks key material or signature bytes', () => {
     assert.ok(!/^S[A-Z2-7]{55}$/m.test(err.message));
   }
 });
+
+// ── Threshold weight validation & signer rotation dry-run (#1381) ─────────
+
+test('validateThresholdInvariants accepts low <= med <= high <= totalWeight', () => {
+  const report = multisig.validateThresholdInvariants({ accountRecord: accountRecord() });
+  assert.equal(report.valid, true);
+  assert.equal(report.lowThreshold, 1);
+  assert.equal(report.medThreshold, 1);
+  assert.equal(report.highThreshold, 2);
+  assert.equal(report.totalWeight, 3);
+  assert.equal(report.activeSignerCount, 3);
+  assert.equal(report.marginAboveHigh, 1);
+  assert.deepEqual(report.violations, []);
+});
+
+test('validateThresholdInvariants rejects medThreshold > sum(signerWeights) and highThreshold > totalWeight', () => {
+  const brickedMed = multisig.validateThresholdInvariants({
+    lowThreshold: 1,
+    medThreshold: 4,
+    highThreshold: 4,
+    signers: [
+      { key: custody.publicKey(), weight: 1 },
+      { key: compliance.publicKey(), weight: 1 },
+    ],
+  });
+  assert.equal(brickedMed.valid, false);
+  assert.ok(
+    brickedMed.violations.some((v) => v.code === multisig.MULTISIG_ERROR_CODES.ACCOUNT_LOCKOUT_RISK),
+  );
+
+  assert.throws(
+    () => multisig.assertThresholdInvariants({
+      lowThreshold: 1,
+      medThreshold: 2,
+      highThreshold: 3,
+      signers: [{ key: custody.publicKey(), weight: 2 }],
+    }),
+    (e) => e.code === multisig.MULTISIG_ERROR_CODES.ACCOUNT_LOCKOUT_RISK,
+  );
+});
+
+test('validateThresholdInvariants rejects threshold ordering violations and out-of-range uint8 weights', () => {
+  assert.throws(
+    () => multisig.assertThresholdInvariants({
+      lowThreshold: 2,
+      medThreshold: 1,
+      highThreshold: 2,
+      signers: [{ key: custody.publicKey(), weight: 3 }],
+    }),
+    (e) => e.code === multisig.MULTISIG_ERROR_CODES.INVALID_THRESHOLD_CONFIG,
+  );
+
+  assert.throws(
+    () => multisig.assertThresholdInvariants({
+      lowThreshold: 1,
+      medThreshold: 3,
+      highThreshold: 2,
+      signers: [{ key: custody.publicKey(), weight: 5 }],
+    }),
+    (e) => e.code === multisig.MULTISIG_ERROR_CODES.INVALID_THRESHOLD_CONFIG,
+  );
+
+  assert.throws(
+    () => multisig.assertThresholdInvariants({
+      lowThreshold: 0,
+      medThreshold: 0,
+      highThreshold: 0,
+      signers: [{ key: custody.publicKey(), weight: 0 }],
+    }),
+    (e) => e.code === multisig.MULTISIG_ERROR_CODES.ACCOUNT_LOCKOUT_RISK,
+  );
+
+  assert.throws(
+    () => multisig.assertThresholdInvariants({
+      lowThreshold: 1,
+      medThreshold: 1,
+      highThreshold: 256,
+      signers: [{ key: custody.publicKey(), weight: 255 }],
+    }),
+    (e) => e.code === multisig.MULTISIG_ERROR_CODES.INVALID_THRESHOLD_CONFIG,
+  );
+});
+
+test('dryRunSignerRotation blocks signer removal that leaves account unable to reach highThreshold', () => {
+  const twoOfTwo = accountRecord({
+    signers: [
+      { key: custody.publicKey(), weight: 1, type: 'ed25519_public_key' },
+      { key: compliance.publicKey(), weight: 1, type: 'ed25519_public_key' },
+    ],
+    thresholds: { low_threshold: 1, med_threshold: 2, high_threshold: 2 },
+  });
+
+  const removalTx = buildTx({
+    extraOps: [
+      StellarSdk.Operation.setOptions({
+        signer: { ed25519PublicKey: compliance.publicKey(), weight: 0 },
+      }),
+    ],
+    signers: [custody, compliance],
+  });
+
+  const dryRun = multisig.dryRunSignerRotation({
+    accountRecord: twoOfTwo,
+    transaction: removalTx,
+  });
+  assert.equal(dryRun.valid, false);
+  assert.equal(dryRun.after.totalWeight, 1);
+  assert.equal(dryRun.after.highThreshold, 2);
+
+  assert.throws(
+    () => multisig.assertSafeSetOptions({ accountRecord: twoOfTwo, transaction: removalTx }),
+    (e) => e.code === multisig.MULTISIG_ERROR_CODES.ACCOUNT_LOCKOUT_RISK,
+  );
+});
+
+test('dryRunSignerRotation blocks masterWeight=0 when remaining signers cannot satisfy highThreshold', () => {
+  const twoOfTwo = accountRecord({
+    signers: [
+      { key: custody.publicKey(), weight: 1, type: 'ed25519_public_key' },
+      { key: compliance.publicKey(), weight: 1, type: 'ed25519_public_key' },
+    ],
+    thresholds: { low_threshold: 1, med_threshold: 1, high_threshold: 2 },
+  });
+
+  assert.throws(
+    () => multisig.assertSafeSetOptions({
+      accountRecord: twoOfTwo,
+      operations: [{ type: 'setOptions', masterWeight: 0 }],
+    }),
+    (e) => e.code === multisig.MULTISIG_ERROR_CODES.ACCOUNT_LOCKOUT_RISK,
+  );
+});
+
+test('dryRunSignerRotation blocks threshold bricking (raising med/high above totalWeight)', () => {
+  const tx = buildTx({
+    extraOps: [
+      StellarSdk.Operation.setOptions({
+        medThreshold: 4,
+        highThreshold: 4,
+      }),
+    ],
+    signers: [custody, compliance],
+  });
+
+  assert.throws(
+    () => multisig.assertSafeSetOptions({ accountRecord: accountRecord(), transaction: tx }),
+    (e) => e.code === multisig.MULTISIG_ERROR_CODES.ACCOUNT_LOCKOUT_RISK,
+  );
+});
+
+test('atomic add-then-remove signer sequence passes both atomic and non-atomic dry-runs', () => {
+  const replacement = StellarSdk.Keypair.random();
+  const twoOfTwo = accountRecord({
+    signers: [
+      { key: custody.publicKey(), weight: 1, type: 'ed25519_public_key' },
+      { key: compliance.publicKey(), weight: 1, type: 'ed25519_public_key' },
+    ],
+    thresholds: { low_threshold: 1, med_threshold: 2, high_threshold: 2 },
+  });
+
+  const rotationTx = buildTx({
+    extraOps: [
+      StellarSdk.Operation.setOptions({
+        signer: { ed25519PublicKey: replacement.publicKey(), weight: 1 },
+      }),
+      StellarSdk.Operation.setOptions({
+        signer: { ed25519PublicKey: compliance.publicKey(), weight: 0 },
+      }),
+    ],
+    signers: [custody, compliance],
+  });
+
+  const atomicRun = multisig.assertSafeSetOptions({
+    accountRecord: twoOfTwo,
+    transaction: rotationTx,
+    atomic: true,
+  });
+  assert.equal(atomicRun.valid, true);
+  assert.equal(atomicRun.safeIfNonAtomic, true);
+  assert.equal(atomicRun.operationsApplied, 2);
+  assert.equal(atomicRun.steps[0].totalWeight, 3);
+  assert.equal(atomicRun.after.totalWeight, 2);
+  assert.deepEqual(
+    atomicRun.signersAfter.map((s) => s.key).sort(),
+    [custody.publicKey(), replacement.publicKey()].sort(),
+  );
+
+  // Also passes non-atomic validation because step 0 raised weight to 3 before step 1 removed 1.
+  const nonAtomicRun = multisig.assertSafeSetOptions({
+    accountRecord: twoOfTwo,
+    transaction: rotationTx,
+    atomic: false,
+  });
+  assert.equal(nonAtomicRun.valid, true);
+  assert.equal(nonAtomicRun.intermediateLockoutSteps.length, 0);
+});
+
+test('remove-then-add sequence is flagged unsafe for non-atomic execution but allowed atomically', () => {
+  const replacement = StellarSdk.Keypair.random();
+  const twoOfTwo = accountRecord({
+    signers: [
+      { key: custody.publicKey(), weight: 1, type: 'ed25519_public_key' },
+      { key: compliance.publicKey(), weight: 1, type: 'ed25519_public_key' },
+    ],
+    thresholds: { low_threshold: 1, med_threshold: 2, high_threshold: 2 },
+  });
+
+  const reverseOps = [
+    { type: 'setOptions', signer: { ed25519PublicKey: compliance.publicKey(), weight: 0 } },
+    { type: 'setOptions', signer: { ed25519PublicKey: replacement.publicKey(), weight: 1 } },
+  ];
+
+  const atomicRun = multisig.dryRunSignerRotation({
+    accountRecord: twoOfTwo,
+    operations: reverseOps,
+    atomic: true,
+  });
+  assert.equal(atomicRun.valid, true);
+  assert.equal(atomicRun.safeIfNonAtomic, false);
+  assert.equal(atomicRun.intermediateLockoutSteps.length, 1);
+
+  assert.throws(
+    () => multisig.assertSafeSetOptions({
+      accountRecord: twoOfTwo,
+      operations: reverseOps,
+      atomic: false,
+    }),
+    (e) => e.code === multisig.MULTISIG_ERROR_CODES.ACCOUNT_LOCKOUT_RISK,
+  );
+});
+
+test('buildAtomicRotationPlan orders add-before-remove and builds valid Stellar setOptions ops', () => {
+  const replacement = StellarSdk.Keypair.random();
+  const plan = multisig.buildAtomicRotationPlan({
+    accountRecord: accountRecord(),
+    addSigners: [{ key: replacement.publicKey(), weight: 1 }],
+    removeSigners: [operator.publicKey()],
+    thresholds: { lowThreshold: 1, medThreshold: 2, highThreshold: 2 },
+  });
+
+  assert.equal(plan.dryRun.valid, true);
+  assert.equal(plan.dryRun.safeIfNonAtomic, true);
+  assert.equal(plan.operations.length, 3);
+  assert.equal(plan.stellarOperations.length, 3);
+  // First op adds replacement; second removes outgoing signer; third applies thresholds.
+  assert.equal(plan.operations[0].signer.ed25519PublicKey, replacement.publicKey());
+  assert.equal(plan.operations[0].signer.weight, 1);
+  assert.equal(plan.operations[1].signer.ed25519PublicKey, operator.publicKey());
+  assert.equal(plan.operations[1].signer.weight, 0);
+  assert.equal(plan.operations[2].medThreshold, 2);
+  assert.equal(plan.dryRun.after.totalWeight, 3);
+  assert.equal(plan.dryRun.after.highThreshold, 2);
+
+  // Bricking rotation plan is blocked before building operations.
+  assert.throws(
+    () => multisig.buildAtomicRotationPlan({
+      accountRecord: accountRecord(),
+      removeSigners: [compliance.publicKey(), operator.publicKey()],
+      thresholds: { highThreshold: 2 },
+    }),
+    (e) => e.code === multisig.MULTISIG_ERROR_CODES.ACCOUNT_LOCKOUT_RISK,
+  );
+
+  // Overlapping add and remove for the same key is rejected.
+  assert.throws(
+    () => multisig.buildAtomicRotationPlan({
+      accountRecord: accountRecord(),
+      addSigners: [{ key: operator.publicKey(), weight: 2 }],
+      removeSigners: [operator.publicKey()],
+    }),
+    (e) => e.code === multisig.MULTISIG_ERROR_CODES.INVALID_ROTATION_PLAN,
+  );
+});
+
+test('submitAuthorized and authorizeForSubmission block bricking setOptions before submission', async () => {
+  const brickingTx = buildTx({
+    extraOps: [
+      StellarSdk.Operation.setOptions({
+        signer: { ed25519PublicKey: compliance.publicKey(), weight: 0 },
+      }),
+      StellarSdk.Operation.setOptions({
+        signer: { ed25519PublicKey: operator.publicKey(), weight: 0 },
+      }),
+    ],
+    signers: [custody, compliance],
+  });
+
+  let submitCalls = 0;
+  await assert.rejects(
+    () => multisig.submitAuthorized({
+      transaction: brickingTx,
+      accountRecord: accountRecord(),
+      networkPassphrase: TESTNET,
+      submit: async () => { submitCalls += 1; },
+    }),
+    (e) => e.code === multisig.MULTISIG_ERROR_CODES.ACCOUNT_LOCKOUT_RISK,
+  );
+  assert.equal(submitCalls, 0, 'bricking setOptions must never reach submit');
+
+  await assert.rejects(
+    () => multisig.authorizeForSubmission({
+      transaction: brickingTx,
+      accountRecord: accountRecord(),
+      networkPassphrase: TESTNET,
+    }),
+    (e) => e.code === multisig.MULTISIG_ERROR_CODES.ACCOUNT_LOCKOUT_RISK && e.preSubmission === true,
+  );
+
+  // A safe atomic add-then-remove rotation transaction IS permitted through submitAuthorized.
+  const replacement = StellarSdk.Keypair.random();
+  const safeRotationTx = buildTx({
+    extraOps: [
+      StellarSdk.Operation.setOptions({
+        signer: { ed25519PublicKey: replacement.publicKey(), weight: 1 },
+      }),
+      StellarSdk.Operation.setOptions({
+        signer: { ed25519PublicKey: operator.publicKey(), weight: 0 },
+      }),
+    ],
+    signers: [custody, compliance],
+  });
+
+  const { authorization, result } = await multisig.submitAuthorized({
+    transaction: safeRotationTx,
+    accountRecord: accountRecord(),
+    networkPassphrase: TESTNET,
+    submit: async () => { submitCalls += 1; return { hash: 'rotated' }; },
+  });
+  assert.equal(authorization.authorized, true);
+  assert.equal(authorization.setOptionsDryRun.valid, true);
+  assert.equal(result.hash, 'rotated');
+  assert.equal(submitCalls, 1);
+});

@@ -135,7 +135,13 @@ const MULTISIG_ERROR_CODES = Object.freeze({
   NO_SIGNATURES: 'no_signatures',
   INVALID_ACCOUNT_RECORD: 'invalid_account_record',
   UNSUPPORTED_OPERATION: 'unsupported_operation',
+  INVALID_THRESHOLD_CONFIG: 'invalid_threshold_config',
+  ACCOUNT_LOCKOUT_RISK: 'account_lockout_risk',
+  INVALID_ROTATION_PLAN: 'invalid_rotation_plan',
 });
+
+/** Maximum uint8 threshold/signer weight allowed by Stellar protocol. */
+const MAX_STELLAR_WEIGHT = 255;
 
 /**
  * Operations that move value out of the source account and whose magnitude we
@@ -366,6 +372,610 @@ const signerWeights = (accountRecord) => {
   return weights;
 };
 
+// ── Pre-submission threshold invariant validator & rotation dry-run (#1381) ──
+
+const isUint8Weight = (value) => Number.isInteger(value) && value >= 0 && value <= MAX_STELLAR_WEIGHT;
+
+/**
+ * Extract the signer identifier from either a Stellar SDK `setOptions` signer
+ * object (`{ ed25519PublicKey, sha256Hash, preAuthTx, weight }`) or a Horizon
+ * signer descriptor (`{ key, weight }`).
+ *
+ * @param {object} signer
+ * @returns {{ key: string, kind: string, weight: number }}
+ */
+const parseSetOptionsSigner = (signer) => {
+  if (!signer || typeof signer !== 'object') {
+    throw codedError(
+      'setOptions signer must be an object with a key and weight.',
+      MULTISIG_ERROR_CODES.INVALID_ROTATION_PLAN,
+    );
+  }
+  const weight = Number(signer.weight);
+  if (!isUint8Weight(weight)) {
+    throw codedError(
+      `Signer weight must be an integer between 0 and ${MAX_STELLAR_WEIGHT}; got ${signer.weight}.`,
+      MULTISIG_ERROR_CODES.INVALID_THRESHOLD_CONFIG,
+      { weight: signer.weight },
+    );
+  }
+
+  if (signer.ed25519PublicKey !== undefined || signer.key !== undefined) {
+    const key = String(signer.ed25519PublicKey ?? signer.key ?? '');
+    if (!StellarSdk.StrKey.isValidEd25519PublicKey(key)) {
+      throw codedError(
+        `Not a valid Stellar Ed25519 signer public key: ${key}`,
+        MULTISIG_ERROR_CODES.INVALID_ROTATION_PLAN,
+      );
+    }
+    return { key, kind: 'ed25519_public_key', weight };
+  }
+  if (signer.sha256Hash !== undefined) {
+    const raw = Buffer.isBuffer(signer.sha256Hash)
+      ? signer.sha256Hash.toString('hex')
+      : String(signer.sha256Hash);
+    return { key: `sha256:${raw}`, kind: 'sha256_hash', weight };
+  }
+  if (signer.preAuthTx !== undefined) {
+    const raw = Buffer.isBuffer(signer.preAuthTx)
+      ? signer.preAuthTx.toString('hex')
+      : String(signer.preAuthTx);
+    return { key: `preAuthTx:${raw}`, kind: 'preauth_tx', weight };
+  }
+
+  throw codedError(
+    'setOptions signer must specify ed25519PublicKey, key, sha256Hash, or preAuthTx.',
+    MULTISIG_ERROR_CODES.INVALID_ROTATION_PLAN,
+  );
+};
+
+/**
+ * Determine whether an operation modifies account thresholds or signer weights.
+ *
+ * @param {object} op
+ * @returns {boolean}
+ */
+const isSetOptionsWeightMutation = (op) => {
+  if (!op || typeof op !== 'object') return false;
+  if (op.type && op.type !== 'setOptions') return false;
+  return (
+    op.masterWeight !== undefined
+    || op.lowThreshold !== undefined
+    || op.medThreshold !== undefined
+    || op.highThreshold !== undefined
+    || op.signer !== undefined
+  );
+};
+
+/**
+ * Normalize a Horizon account record into a mutable threshold + signer snapshot.
+ *
+ * @param {object} accountRecord
+ * @returns {{ accountId: string|null, lowThreshold: number, medThreshold: number,
+ *             highThreshold: number, signers: Map<string, number> }}
+ */
+const snapshotAccountSecurity = (accountRecord) => {
+  if (!accountRecord || typeof accountRecord !== 'object' || !Array.isArray(accountRecord.signers)) {
+    throw codedError(
+      'Horizon account record is missing its signers array; cannot validate thresholds.',
+      MULTISIG_ERROR_CODES.INVALID_ACCOUNT_RECORD,
+    );
+  }
+  const t = accountRecord.thresholds || {};
+  const lowThreshold = Number(t.low_threshold ?? t.lowThreshold ?? 0);
+  const medThreshold = Number(t.med_threshold ?? t.medThreshold ?? 0);
+  const highThreshold = Number(t.high_threshold ?? t.highThreshold ?? 0);
+  const signers = new Map();
+
+  for (const s of accountRecord.signers) {
+    if (!s?.key) continue;
+    const weight = Number(s.weight ?? 0);
+    if (!Number.isFinite(weight) || weight <= 0) continue;
+    signers.set(s.key, weight);
+  }
+
+  const accountId = accountRecord.account_id || accountRecord.accountId || accountRecord.id || null;
+  return { accountId, lowThreshold, medThreshold, highThreshold, signers };
+};
+
+/**
+ * Validate Stellar multisig threshold & signer-weight invariants:
+ *   0 <= low <= med <= high <= totalWeight   and   totalWeight > 0
+ *
+ * Pure and side-effect free: returns a structured report with every violation.
+ *
+ * @param {object} params
+ * @param {object} [params.accountRecord] - Optional Horizon account record.
+ * @param {number} [params.lowThreshold]
+ * @param {number} [params.medThreshold]
+ * @param {number} [params.highThreshold]
+ * @param {Map<string, number>|Array<{key: string, weight: number}>} [params.signers]
+ * @returns {{ valid: boolean, lowThreshold: number, medThreshold: number, highThreshold: number,
+ *             totalWeight: number, activeSignerCount: number, marginAboveHigh: number,
+ *             violations: Array<{ code: string, message: string }> }}
+ */
+const validateThresholdInvariants = (params = {}) => {
+  let low;
+  let med;
+  let high;
+  let rawEntries = [];
+
+  if (params.accountRecord) {
+    const snap = snapshotAccountSecurity(params.accountRecord);
+    low = params.lowThreshold !== undefined ? Number(params.lowThreshold) : snap.lowThreshold;
+    med = params.medThreshold !== undefined ? Number(params.medThreshold) : snap.medThreshold;
+    high = params.highThreshold !== undefined ? Number(params.highThreshold) : snap.highThreshold;
+    rawEntries = params.signers !== undefined ? params.signers : snap.signers;
+  } else {
+    const t = params.thresholds || {};
+    low = Number(params.lowThreshold ?? t.lowThreshold ?? t.low_threshold ?? 0);
+    med = Number(params.medThreshold ?? t.medThreshold ?? t.med_threshold ?? 0);
+    high = Number(params.highThreshold ?? t.highThreshold ?? t.high_threshold ?? 0);
+    rawEntries = params.signers ?? [];
+  }
+
+  const violations = [];
+
+  for (const [label, val] of [
+    ['lowThreshold', low],
+    ['medThreshold', med],
+    ['highThreshold', high],
+  ]) {
+    if (!isUint8Weight(val)) {
+      violations.push({
+        code: MULTISIG_ERROR_CODES.INVALID_THRESHOLD_CONFIG,
+        message: `${label} must be an integer between 0 and ${MAX_STELLAR_WEIGHT}; got ${val}.`,
+      });
+    }
+  }
+
+  let totalWeight = 0;
+  let activeSignerCount = 0;
+  const entries = rawEntries instanceof Map
+    ? [...rawEntries.entries()].map(([key, weight]) => ({ key, weight }))
+    : Array.isArray(rawEntries)
+      ? rawEntries
+      : [];
+
+  for (const entry of entries) {
+    const w = Number(entry?.weight ?? 0);
+    if (!isUint8Weight(w)) {
+      violations.push({
+        code: MULTISIG_ERROR_CODES.INVALID_THRESHOLD_CONFIG,
+        message: `Signer weight must be an integer between 0 and ${MAX_STELLAR_WEIGHT}; got ${entry?.weight}.`,
+      });
+      continue;
+    }
+    if (w > 0) {
+      totalWeight += w;
+      activeSignerCount += 1;
+    }
+  }
+
+  if (isUint8Weight(low) && isUint8Weight(med) && low > med) {
+    violations.push({
+      code: MULTISIG_ERROR_CODES.INVALID_THRESHOLD_CONFIG,
+      message: `Threshold ordering violated: lowThreshold (${low}) exceeds medThreshold (${med}).`,
+    });
+  }
+  if (isUint8Weight(med) && isUint8Weight(high) && med > high) {
+    violations.push({
+      code: MULTISIG_ERROR_CODES.INVALID_THRESHOLD_CONFIG,
+      message: `Threshold ordering violated: medThreshold (${med}) exceeds highThreshold (${high}).`,
+    });
+  }
+  if (totalWeight <= 0) {
+    violations.push({
+      code: MULTISIG_ERROR_CODES.ACCOUNT_LOCKOUT_RISK,
+      message: 'Account would have zero total signer weight, permanently locking all operations.',
+    });
+  }
+  if (isUint8Weight(med) && med > totalWeight) {
+    violations.push({
+      code: MULTISIG_ERROR_CODES.ACCOUNT_LOCKOUT_RISK,
+      message: `medThreshold (${med}) exceeds total signer weight (${totalWeight}); payments would be bricked.`,
+    });
+  }
+  if (isUint8Weight(high) && high > totalWeight) {
+    violations.push({
+      code: MULTISIG_ERROR_CODES.ACCOUNT_LOCKOUT_RISK,
+      message: `highThreshold (${high}) exceeds total signer weight (${totalWeight}); account cannot reach highThreshold.`,
+    });
+  }
+
+  return {
+    valid: violations.length === 0,
+    lowThreshold: low,
+    medThreshold: med,
+    highThreshold: high,
+    totalWeight,
+    activeSignerCount,
+    marginAboveHigh: totalWeight - (Number.isFinite(high) ? high : 0),
+    violations,
+  };
+};
+
+/**
+ * Throwing counterpart to {@link validateThresholdInvariants}.
+ *
+ * @param {object} params
+ * @returns {object} Validated invariant report.
+ * @throws {Error} with code `account_lockout_risk` or `invalid_threshold_config`.
+ */
+const assertThresholdInvariants = (params) => {
+  const report = validateThresholdInvariants(params);
+  if (!report.valid) {
+    const lockout = report.violations.find(
+      (v) => v.code === MULTISIG_ERROR_CODES.ACCOUNT_LOCKOUT_RISK,
+    );
+    const primary = lockout || report.violations[0];
+    throw codedError(primary.message, primary.code, { report });
+  }
+  return report;
+};
+
+/**
+ * Dry-run simulator for Stellar `setOptions` threshold and signer rotations.
+ *
+ * Simulates every `setOptions` operation (either supplied directly via
+ * `operations` or extracted from a `Transaction` / `FeeBumpTransaction`)
+ * against a Horizon `accountRecord` and proves that post-rotation weights
+ * satisfy `low <= med <= high <= totalWeight` (and `totalWeight > 0`).
+ *
+ * When `atomic` is `true` (default, matching a single multi-operation Stellar
+ * transaction), the final state must satisfy all invariants while intermediate
+ * steps are still recorded in `steps` and `intermediateLockoutSteps`.
+ * When `atomic` is `false` (separate sequential transactions), EVERY step must
+ * also maintain `low <= med <= high <= totalWeight` so a remove-before-add
+ * sequence is caught before bricking the account mid-flight.
+ *
+ * @param {object} params
+ * @param {object} params.accountRecord - Current Horizon account record.
+ * @param {Array<object>} [params.operations] - Explicit `setOptions` mutation ops.
+ * @param {object} [params.transaction] - Stellar Transaction or FeeBumpTransaction.
+ * @param {boolean} [params.atomic=true] - Whether operations execute atomically in one tx.
+ * @param {string} [params.sourceAccount] - Master account ID override if absent from accountRecord.
+ * @returns {object} Structured dry-run report.
+ */
+const dryRunSignerRotation = ({
+  accountRecord,
+  operations,
+  transaction,
+  atomic = true,
+  sourceAccount,
+} = {}) => {
+  const initial = snapshotAccountSecurity(accountRecord);
+  const masterKey = sourceAccount || initial.accountId || (transaction ? unwrapForPolicy(transaction).inner.source : null);
+
+  let rawOps = [];
+  if (transaction) {
+    const { inner } = unwrapForPolicy(transaction);
+    const txSource = inner.source;
+    rawOps = (inner.operations || []).filter((op) => {
+      if (!isSetOptionsWeightMutation(op)) return false;
+      const opSource = op.source || txSource;
+      return !masterKey || opSource === masterKey;
+    });
+  } else if (Array.isArray(operations)) {
+    rawOps = operations.filter(isSetOptionsWeightMutation);
+  } else {
+    throw codedError(
+      'dryRunSignerRotation requires either a transaction or an operations array.',
+      MULTISIG_ERROR_CODES.INVALID_ROTATION_PLAN,
+    );
+  }
+
+  const before = validateThresholdInvariants({
+    lowThreshold: initial.lowThreshold,
+    medThreshold: initial.medThreshold,
+    highThreshold: initial.highThreshold,
+    signers: initial.signers,
+  });
+
+  const currentSigners = new Map(initial.signers);
+  let lowThreshold = initial.lowThreshold;
+  let medThreshold = initial.medThreshold;
+  let highThreshold = initial.highThreshold;
+
+  const steps = [];
+  const intermediateLockoutSteps = [];
+  const opViolations = [];
+
+  for (let i = 0; i < rawOps.length; i += 1) {
+    const op = rawOps[i];
+
+    if (op.masterWeight !== undefined) {
+      const mw = Number(op.masterWeight);
+      if (!isUint8Weight(mw)) {
+        opViolations.push({
+          code: MULTISIG_ERROR_CODES.INVALID_THRESHOLD_CONFIG,
+          message: `Step ${i}: masterWeight must be an integer between 0 and ${MAX_STELLAR_WEIGHT}; got ${op.masterWeight}.`,
+        });
+      } else if (!masterKey) {
+        opViolations.push({
+          code: MULTISIG_ERROR_CODES.INVALID_ACCOUNT_RECORD,
+          message: `Step ${i}: masterWeight change requires accountRecord.account_id or sourceAccount.`,
+        });
+      } else if (mw === 0) {
+        currentSigners.delete(masterKey);
+      } else {
+        currentSigners.set(masterKey, mw);
+      }
+    }
+
+    if (op.lowThreshold !== undefined) {
+      const val = Number(op.lowThreshold);
+      if (!isUint8Weight(val)) {
+        opViolations.push({
+          code: MULTISIG_ERROR_CODES.INVALID_THRESHOLD_CONFIG,
+          message: `Step ${i}: lowThreshold must be an integer between 0 and ${MAX_STELLAR_WEIGHT}; got ${op.lowThreshold}.`,
+        });
+      } else {
+        lowThreshold = val;
+      }
+    }
+
+    if (op.medThreshold !== undefined) {
+      const val = Number(op.medThreshold);
+      if (!isUint8Weight(val)) {
+        opViolations.push({
+          code: MULTISIG_ERROR_CODES.INVALID_THRESHOLD_CONFIG,
+          message: `Step ${i}: medThreshold must be an integer between 0 and ${MAX_STELLAR_WEIGHT}; got ${op.medThreshold}.`,
+        });
+      } else {
+        medThreshold = val;
+      }
+    }
+
+    if (op.highThreshold !== undefined) {
+      const val = Number(op.highThreshold);
+      if (!isUint8Weight(val)) {
+        opViolations.push({
+          code: MULTISIG_ERROR_CODES.INVALID_THRESHOLD_CONFIG,
+          message: `Step ${i}: highThreshold must be an integer between 0 and ${MAX_STELLAR_WEIGHT}; got ${op.highThreshold}.`,
+        });
+      } else {
+        highThreshold = val;
+      }
+    }
+
+    if (op.signer !== undefined) {
+      const parsed = parseSetOptionsSigner(op.signer);
+      if (parsed.weight === 0) {
+        currentSigners.delete(parsed.key);
+      } else {
+        currentSigners.set(parsed.key, parsed.weight);
+      }
+    }
+
+    const state = validateThresholdInvariants({
+      lowThreshold,
+      medThreshold,
+      highThreshold,
+      signers: currentSigners,
+    });
+
+    const stepRecord = {
+      step: i,
+      ...state,
+      signers: [...currentSigners.entries()].map(([key, weight]) => ({ key, weight })),
+    };
+    steps.push(stepRecord);
+
+    if (!state.valid && i < rawOps.length - 1) {
+      intermediateLockoutSteps.push(stepRecord);
+    }
+  }
+
+  const after = validateThresholdInvariants({
+    lowThreshold,
+    medThreshold,
+    highThreshold,
+    signers: currentSigners,
+  });
+
+  const violations = [...opViolations, ...after.violations];
+  if (!atomic && intermediateLockoutSteps.length > 0) {
+    for (const badStep of intermediateLockoutSteps) {
+      for (const v of badStep.violations) {
+        violations.push({
+          code: v.code,
+          message: `Non-atomic step ${badStep.step} risks lockout before rotation completes: ${v.message}`,
+        });
+      }
+    }
+  }
+
+  const valid = violations.length === 0;
+  const safeIfNonAtomic = opViolations.length === 0 && after.valid && intermediateLockoutSteps.length === 0;
+
+  return {
+    valid,
+    atomic: Boolean(atomic),
+    safeIfNonAtomic,
+    operationsApplied: rawOps.length,
+    before,
+    after,
+    signersAfter: [...currentSigners.entries()].map(([key, weight]) => ({ key, weight })),
+    steps,
+    intermediateLockoutSteps,
+    violations,
+  };
+};
+
+/**
+ * Pre-submission gate for `setOptions` mutations. Throws before submission if
+ * the simulated post-rotation state violates `low <= med <= high <= totalWeight`
+ * or leaves the account unable to reach `highThreshold`.
+ *
+ * @param {object} params - Same parameters as {@link dryRunSignerRotation}.
+ * @returns {object} Passing dry-run report.
+ * @throws {Error} with code `account_lockout_risk` or `invalid_threshold_config`.
+ */
+const assertSafeSetOptions = (params) => {
+  const dryRun = dryRunSignerRotation(params);
+  if (!dryRun.valid) {
+    const lockout = dryRun.violations.find(
+      (v) => v.code === MULTISIG_ERROR_CODES.ACCOUNT_LOCKOUT_RISK,
+    );
+    const primary = lockout || dryRun.violations[0];
+    throw codedError(primary.message, primary.code, { dryRun });
+  }
+  return dryRun;
+};
+
+/**
+ * Build and dry-run an atomic add-then-remove signer rotation plan.
+ *
+ * Always orders operations safely so new signers are added BEFORE old signers
+ * are removed, and verifies both intermediate step safety (so no step dips
+ * below `highThreshold`) and final `low <= med <= high <= totalWeight`.
+ *
+ * @param {object} params
+ * @param {object} params.accountRecord - Current Horizon account record.
+ * @param {Array<{key: string, weight: number}>} [params.addSigners] - Signers to add or re-weight.
+ * @param {string[]} [params.removeSigners] - Signer public keys to remove (weight 0).
+ * @param {{ lowThreshold?: number, medThreshold?: number, highThreshold?: number }} [params.thresholds]
+ * @param {number} [params.masterWeight] - Optional updated master key weight (0..255).
+ * @returns {{ operations: Array<object>, stellarOperations: Array<object>, dryRun: object }}
+ */
+const buildAtomicRotationPlan = ({
+  accountRecord,
+  addSigners = [],
+  removeSigners = [],
+  thresholds = {},
+  masterWeight,
+} = {}) => {
+  const initial = snapshotAccountSecurity(accountRecord);
+  const addKeys = new Set();
+  const removeKeys = new Set();
+
+  for (const entry of addSigners) {
+    const key = String(entry?.key ?? '');
+    const weight = Number(entry?.weight);
+    if (!StellarSdk.StrKey.isValidEd25519PublicKey(key)) {
+      throw codedError(
+        `Invalid public key in addSigners: ${key}`,
+        MULTISIG_ERROR_CODES.INVALID_ROTATION_PLAN,
+      );
+    }
+    if (!Number.isInteger(weight) || weight <= 0 || weight > MAX_STELLAR_WEIGHT) {
+      throw codedError(
+        `Added signer weight must be an integer between 1 and ${MAX_STELLAR_WEIGHT}; got ${entry?.weight}.`,
+        MULTISIG_ERROR_CODES.INVALID_THRESHOLD_CONFIG,
+      );
+    }
+    if (addKeys.has(key)) {
+      throw codedError(
+        `Duplicate signer key in addSigners: ${key}`,
+        MULTISIG_ERROR_CODES.INVALID_ROTATION_PLAN,
+      );
+    }
+    addKeys.add(key);
+  }
+
+  for (const key of removeSigners) {
+    if (!StellarSdk.StrKey.isValidEd25519PublicKey(key)) {
+      throw codedError(
+        `Invalid public key in removeSigners: ${key}`,
+        MULTISIG_ERROR_CODES.INVALID_ROTATION_PLAN,
+      );
+    }
+    if (addKeys.has(key)) {
+      throw codedError(
+        `Signer ${key} cannot be both added and removed in the same rotation plan.`,
+        MULTISIG_ERROR_CODES.INVALID_ROTATION_PLAN,
+      );
+    }
+    removeKeys.add(key);
+  }
+
+  const operations = [];
+
+  // Phase 1: Add/update replacement signers FIRST so totalWeight increases
+  // before any signer is removed or threshold is raised.
+  for (const entry of addSigners) {
+    operations.push({
+      type: 'setOptions',
+      signer: { ed25519PublicKey: entry.key, weight: Number(entry.weight) },
+    });
+  }
+
+  // Phase 2: If raising masterWeight, do so before removals; if lowering thresholds,
+  // lower them before removing signers so intermediate states stay above thresholds.
+  const currentMasterWeight = initial.accountId ? (initial.signers.get(initial.accountId) ?? 0) : 0;
+  if (masterWeight !== undefined && Number(masterWeight) > currentMasterWeight) {
+    operations.push({ type: 'setOptions', masterWeight: Number(masterWeight) });
+  }
+
+  const lowerThresholdsOp = {};
+  if (thresholds.lowThreshold !== undefined && Number(thresholds.lowThreshold) < initial.lowThreshold) {
+    lowerThresholdsOp.lowThreshold = Number(thresholds.lowThreshold);
+  }
+  if (thresholds.medThreshold !== undefined && Number(thresholds.medThreshold) < initial.medThreshold) {
+    lowerThresholdsOp.medThreshold = Number(thresholds.medThreshold);
+  }
+  if (thresholds.highThreshold !== undefined && Number(thresholds.highThreshold) < initial.highThreshold) {
+    lowerThresholdsOp.highThreshold = Number(thresholds.highThreshold);
+  }
+  if (Object.keys(lowerThresholdsOp).length > 0) {
+    operations.push({ type: 'setOptions', ...lowerThresholdsOp });
+  }
+
+  // Phase 3: Remove outgoing signers (weight 0) and apply any masterWeight decrease.
+  for (const key of removeKeys) {
+    operations.push({
+      type: 'setOptions',
+      signer: { ed25519PublicKey: key, weight: 0 },
+    });
+  }
+  if (masterWeight !== undefined && Number(masterWeight) <= currentMasterWeight) {
+    operations.push({ type: 'setOptions', masterWeight: Number(masterWeight) });
+  }
+
+  // Phase 4: Apply remaining (unchanged or raised) threshold updates last.
+  const finalThresholdsOp = {};
+  if (thresholds.lowThreshold !== undefined && lowerThresholdsOp.lowThreshold === undefined) {
+    finalThresholdsOp.lowThreshold = Number(thresholds.lowThreshold);
+  }
+  if (thresholds.medThreshold !== undefined && lowerThresholdsOp.medThreshold === undefined) {
+    finalThresholdsOp.medThreshold = Number(thresholds.medThreshold);
+  }
+  if (thresholds.highThreshold !== undefined && lowerThresholdsOp.highThreshold === undefined) {
+    finalThresholdsOp.highThreshold = Number(thresholds.highThreshold);
+  }
+  if (Object.keys(finalThresholdsOp).length > 0) {
+    operations.push({ type: 'setOptions', ...finalThresholdsOp });
+  }
+
+  if (operations.length === 0) {
+    throw codedError(
+      'Rotation plan contains no signer or threshold changes.',
+      MULTISIG_ERROR_CODES.INVALID_ROTATION_PLAN,
+    );
+  }
+
+  // Validate with `atomic: false` so every intermediate step in the generated
+  // add-then-remove sequence also maintains reachability of highThreshold.
+  const dryRun = assertSafeSetOptions({
+    accountRecord,
+    operations,
+    atomic: false,
+  });
+
+  const stellarOperations = operations.map((op) => {
+    const params = { ...op };
+    delete params.type;
+    return StellarSdk.Operation.setOptions(params);
+  });
+
+  return {
+    operations,
+    stellarOperations,
+    dryRun,
+  };
+};
+
 /**
  * The threshold a tier must clear, taken from the account's own thresholds
  * where available so the ledger stays authoritative.
@@ -480,6 +1090,10 @@ const authorizeTransaction = ({
   threshold = highValueThreshold(),
 }) => {
   const classification = classifyTransaction({ transaction, threshold });
+  const hasSetOptionsMutation = classification.operations.some(isSetOptionsWeightMutation);
+  const setOptionsDryRun = hasSetOptionsMutation
+    ? assertSafeSetOptions({ accountRecord, transaction, atomic: true })
+    : null;
   const verification = verifySignatures({ transaction, accountRecord, networkPassphrase });
   const requiredWeight = requiredWeightFor({ accountRecord, tier: classification.tier });
 
@@ -522,6 +1136,7 @@ const authorizeTransaction = ({
     totalsByAsset: classification.totalsByAsset,
     feeBumped: classification.feeBumped,
     reasons: classification.reasons,
+    ...(setOptionsDryRun ? { setOptionsDryRun } : {}),
   };
 };
 
@@ -886,6 +1501,16 @@ const authorizeForSubmission = async ({
   resolveCoSigners = configuredCoSigners,
 }) => {
   const classification = classifyTransaction({ transaction, threshold });
+  const hasSetOptionsMutation = classification.operations.some(isSetOptionsWeightMutation);
+
+  if (hasSetOptionsMutation) {
+    try {
+      assertSafeSetOptions({ accountRecord, transaction, atomic: true });
+    } catch (error) {
+      if (error && typeof error === 'object') error.preSubmission = true;
+      throw error;
+    }
+  }
 
   if (!classification.requiresQuorum) {
     // Deliberately NOT run through `authorizeTransaction`: below the threshold
@@ -942,11 +1567,18 @@ module.exports = {
   COSIGNER_ERROR_CODES,
   VALUED_OPERATIONS,
   ZERO_VALUE_OPERATIONS,
+  MAX_STELLAR_WEIGHT,
   highValueThreshold,
   unwrapForPolicy,
   classifyTransaction,
   buildThresholdPlan,
   signerWeights,
+  isSetOptionsWeightMutation,
+  validateThresholdInvariants,
+  assertThresholdInvariants,
+  dryRunSignerRotation,
+  assertSafeSetOptions,
+  buildAtomicRotationPlan,
   requiredWeightFor,
   verifySignatures,
   authorizeTransaction,
