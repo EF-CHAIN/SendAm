@@ -29,7 +29,7 @@ export const normalizeAdminUrl = (value) =>
   value && value.trim() ? value.trim() : ADMIN_FALLBACK_URL;
 
 export const ADMIN_URL = normalizeAdminUrl(import.meta.env.VITE_ADMIN_URL);
-export const GITHUB_URL = 'https://github.com/Gozirimdev/SendAm';
+export const GITHUB_URL = 'https://github.com/EF-CHAIN/SendAm';
 export const STELLAR_URL = 'https://stellar.org';
 export const STELLAR_STATUS_URL = 'https://status.stellar.org';
 
