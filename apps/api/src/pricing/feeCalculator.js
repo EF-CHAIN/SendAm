@@ -209,12 +209,24 @@ const MATCH_BY_SPECIFICITY = [
  * broken by higher `priority`, then the newer rule version, then source order
  * (database rules before built-in defaults).
  */
-const resolveFeeRule = ({ rules = [], sourceCurrency, targetCurrency, asset } = {}) => {
+const expiryTime = (rule) => {
+  const value = rule?.expiresAt ?? rule?.validUntil;
+  if (value === null || value === undefined || value === '') return null;
+  const time = value instanceof Date ? value.getTime() : Date.parse(String(value));
+  return Number.isFinite(time) ? time : null;
+};
+
+const resolveFeeRule = ({ rules = [], sourceCurrency, targetCurrency, asset, now = Date.now() } = {}) => {
   const source = normalizeCurrency(sourceCurrency || asset);
   const target = normalizeCurrency(targetCurrency || source);
+  const currentTime = now instanceof Date ? now.getTime() : Number(now);
 
   const candidates = rules
-    .filter((rule) => rule && rule.active !== false)
+    .filter((rule) => {
+      if (!rule || rule.active === false) return false;
+      const expiresAt = expiryTime(rule);
+      return expiresAt === null || expiresAt > currentTime;
+    })
     .map((rule, index) => {
       const specificity = specificityOf(rule, source, target);
       if (specificity === null) return null;
@@ -359,8 +371,8 @@ const calculateFee = ({ amount, asset, rule } = {}) => {
 };
 
 /** Price `amount` with whichever of `rules` matches the corridor. */
-const priceWithRules = ({ amount, asset, sourceCurrency, targetCurrency, rules = DEFAULT_FEE_RULES } = {}) => {
-  const rule = resolveFeeRule({ rules, sourceCurrency, targetCurrency, asset });
+const priceWithRules = ({ amount, asset, sourceCurrency, targetCurrency, rules = DEFAULT_FEE_RULES, now } = {}) => {
+  const rule = resolveFeeRule({ rules, sourceCurrency, targetCurrency, asset, now });
   if (!rule) {
     throw new FeeRuleError(FEE_RULE_ERROR_CODES.INVALID_RULE, `No fee rule configured for ${corridorKey(sourceCurrency, targetCurrency)}.`);
   }
