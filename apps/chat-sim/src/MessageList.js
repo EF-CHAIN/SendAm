@@ -10,6 +10,16 @@ import {
 } from 'react-native';
 import MessageCopyButton from './MessageCopyButton';
 
+/**
+ * Widget state for assistive tech. React Native reads accessibilityState;
+ * React Native Web 0.21 ignores it and only forwards aria-* props.
+ */
+export function a11yState(state) {
+  const props = { accessibilityState: state };
+  for (const [key, value] of Object.entries(state)) props[`aria-${key}`] = value;
+  return props;
+}
+
 function VectorCheckmark({ color, size = 11 }) {
   return (
     <View
@@ -98,6 +108,8 @@ function VoiceBubble({ item, isUser }) {
       <View className="flex-row items-center gap-2">
         <Pressable
           testID="voice-play-button"
+          accessibilityRole="button"
+          accessibilityLabel={isPlaying ? 'Pause voice note' : 'Play voice note'}
           onPress={togglePlay}
           className={`w-9 h-9 rounded-full items-center justify-center ${isUser ? 'bg-white' : 'bg-green-600'}`}
         >
@@ -114,6 +126,8 @@ function VoiceBubble({ item, isUser }) {
               <Pressable
                 key={idx}
                 testID={`waveform-bar-${idx}`}
+                accessibilityRole="button"
+                accessibilityLabel={`Seek to ${formatTime(barFraction * totalDuration)}`}
                 onPress={() => handleScrub(idx)}
                 className="py-1 px-0.5 justify-center"
               >
@@ -132,6 +146,8 @@ function VoiceBubble({ item, isUser }) {
 
         <Pressable
           testID="voice-speed-pill"
+          accessibilityRole="button"
+          accessibilityLabel={`Playback speed ${speed}x`}
           onPress={cycleSpeed}
           className={`px-2 py-1 rounded-full ${isUser ? 'bg-green-600 border border-white' : 'bg-gray-300'}`}
         >
@@ -344,7 +360,7 @@ export function splitForHighlight(text, query) {
 }
 
 /** Bubble text with search matches highlighted in yellow. */
-function MessageText({ item, isUser, searchQuery, isActiveMatch, darkMode = false }) {
+function MessageText({ item, isUser, searchQuery, isActiveMatch, darkMode = false, label }) {
   const base = isUser ? 'text-white' : 'text-gray-900';
   const baseStyle = {
     flexShrink: 1,
@@ -355,13 +371,13 @@ function MessageText({ item, isUser, searchQuery, isActiveMatch, darkMode = fals
   const segments = splitForHighlight(item.text, searchQuery);
   if (!searchQuery || segments.every((s) => !s.match)) {
     return (
-      <Text style={baseStyle} className={base}>
+      <Text style={baseStyle} className={base} accessibilityLabel={label}>
         {item.text}
       </Text>
     );
   }
   return (
-    <Text style={baseStyle} className={base} testID={`highlighted-text-${item.id}`}>
+    <Text style={baseStyle} className={base} accessibilityLabel={label} testID={`highlighted-text-${item.id}`}>
       {segments.map((segment, idx) =>
         segment.match ? (
           <Text
@@ -522,6 +538,56 @@ export function parseQuickReplies(message) {
   return replies;
 }
 
+const STATUS_LABELS = {
+  pending: 'sending', sent: 'sent', delivered: 'delivered', read: 'read', failed: 'failed to send',
+};
+
+/** Spoken form of a message, e.g. "You, 10:42: balance, delivered". */
+export function messageLabel(message) {
+  const isUser = message.sender === 'user';
+  const time = formatTime(message.timestamp ?? message.createdAt);
+  const list = isUser ? null : parseListMessage(message);
+  const { attachment } = message;
+  const body = [
+    attachment && `${attachment.type === 'photo' ? 'Photo' : 'Document'} ${attachment.name || ''}`.trim(),
+    list ? list.body || 'Choose an option' : message.text,
+  ].filter(Boolean).join(', ');
+  const status = isUser ? STATUS_LABELS[message.status] : null;
+  return `${isUser ? 'You' : 'SendAm'}${time ? `, ${time}` : ''}: ${body}${status ? `, ${status}` : ''}`;
+}
+
+/** The single polite live region that reads out new bot messages. */
+export function MessageAnnouncer({ messages }) {
+  const seen = useRef(messages.length);
+  const [announcement, setAnnouncement] = useState({ text: '', count: 0 });
+
+  useEffect(() => {
+    // Polling can swap a message's id, but the list only ever grows at the
+    // end, so length is what tells new messages apart.
+    const added = messages.slice(seen.current);
+    seen.current = messages.length;
+    // Skip bot messages the user already answered: a restored history should
+    // not be read out in full.
+    const lastUser = added.map((m) => m.sender).lastIndexOf('user');
+    const text = added.slice(lastUser + 1).map(messageLabel).join('\n');
+    if (!text) return;
+    setAnnouncement((prev) => ({ text, count: prev.count + 1 }));
+    // iOS has no live regions.
+    if (Platform.OS === 'ios') AccessibilityInfo.announceForAccessibility(text);
+  }, [messages]);
+
+  return (
+    <Text
+      testID="message-live-region"
+      accessibilityLiveRegion="polite"
+      style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', opacity: 0.01 }}
+    >
+      {/* The trailing space makes a repeated reply a change worth announcing */}
+      {announcement.text + (announcement.count % 2 ? '' : '\u00A0')}
+    </Text>
+  );
+}
+
 function pointFromEvent(event) {
   const touch = event?.nativeEvent?.touches?.[0] ?? event?.nativeEvent ?? {};
   return {
@@ -598,6 +664,7 @@ function SwipeableBubble({
     resetBubble();
   };
 
+  const label = messageLabel(item);
   const hasMeta = Boolean(item.timestamp || (isUser && item.status));
 
   return (
@@ -621,6 +688,8 @@ function SwipeableBubble({
       >
         <View
           testID={`bubble-${item.sender}`}
+          role="group"
+          accessibilityLabel={label}
           onPointerEnter={() => setHovered(true)}
           onPointerLeave={() => setHovered(false)}
           className={
@@ -683,6 +752,8 @@ function SwipeableBubble({
                   darkMode={darkMode}
                   searchQuery={searchQuery}
                   isActiveMatch={isActiveMatch}
+                  // iOS reads the text, not the label of the bubble around it
+                  label={Platform.OS === 'ios' ? label : undefined}
                 />
                 <MessageCopyButton text={item.text} isUser={isUser} visible={!hoverOnly || hovered} />
               </View>
@@ -856,6 +927,8 @@ export default function MessageList({
             {listMessage ? (
               <View
                 testID={`bubble-${item.sender}`}
+                role="group"
+                accessibilityLabel={messageLabel(item)}
                 style={bubbleStyle}
                 className="self-start bg-gray-200 rounded-2xl px-3 py-2 max-w-[80%]"
               >

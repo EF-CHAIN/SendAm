@@ -84,6 +84,9 @@ Equivalent commands from inside `apps/chat-sim`:
 4. **Switch Account** clears the local session so you can start over as another number.
 5. **Attachments & Media Preview**: Use the paperclip (📎) menu to attach a **Photo** or **Document** (e.g. for identity verification or receipt submission). Selecting a file opens an inline media preview bubble with caption support before sending, rendering a photo thumbnail or document card into the chat thread.
 
+The 🎤 button next to **MIC** records a simulated voice note without holding: press once to start and
+again to send. It works from the keyboard; long-pressing **MIC** still does the same.
+
 Voice input (**MIC**) and spoken replies (**Voice TTS**) use the Web Speech API, so they work in
 the browser build only; on native builds `MIC` reports that speech recognition is unavailable.
 
