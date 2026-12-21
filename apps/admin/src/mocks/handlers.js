@@ -268,8 +268,44 @@ export const handlers = [
     });
   }),
 
-  http.post("*/api/compliance/kyc/:id/review", () => {
-    return HttpResponse.json({ success: true });
+  http.post("*/api/compliance/kyc/:id/review", async ({ params, request }) => {
+    if (params.id === "unknown") {
+      return HttpResponse.json({ success: false, message: "KYC profile not found" }, { status: 404 });
+    }
+    const body = await request.json().catch(() => ({}));
+    if (!body?.updatedAt) {
+      return HttpResponse.json({ success: false, message: "updatedAt is required" }, { status: 400 });
+    }
+    if (params.id === "kyc-override" || body?.status === "override") {
+      return HttpResponse.json(
+        {
+          success: true,
+          data: {
+            approvalId: `appr-${params.id}`,
+            status: "pending_approval",
+          },
+        },
+        { status: 202 }
+      );
+    }
+    return HttpResponse.json({
+      success: true,
+      data: {
+        _id: params.id,
+        status: body?.status || "approved",
+        updatedAt: new Date().toISOString(),
+      },
+    });
+  }),
+
+  http.post("*/api/compliance/kyc/:id/approve", ({ params }) => {
+    return HttpResponse.json({
+      success: true,
+      data: {
+        _id: params.id,
+        status: "approved",
+      },
+    });
   }),
 
   // System health
