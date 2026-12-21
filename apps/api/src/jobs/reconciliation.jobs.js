@@ -1,5 +1,59 @@
 const logger = require('../utils/logger');
 const { reconcileStaleTransactions, listLedgerDiscrepancies } = require('../payment/payment.reconciler');
+const { isMessageAllowed } = require('../compliance/consent.service');
+const { sendTextMessage } = require('../services/whatsapp.service');
+const { t } = require('../i18n/messages');
+const { formatAmountByLocale } = require('../i18n/formatters');
+
+// Both types are durable (services/notificationOutbox.service.js), so each send
+// is recorded under its idempotency key before WhatsApp is called.
+const OUTCOME_NOTIFICATION_TYPES = {
+  success: 'transaction_receipt',
+  failed: 'payment_failed',
+  expired: 'payment_failed',
+};
+
+// A payment failed without a hash was never matched on the ledger, which does
+// not prove it never landed, so that message must not say the money is safe.
+const outcomeMessageKey = (transaction, toState) => {
+  if (toState === 'failed' && !transaction.txHash) return 'pending_payment_unconfirmed';
+  return `pending_payment_${toState}`;
+};
+
+// Tells the sender how their pending payment ended (#1276).
+const notifySenderOfOutcome = async ({ prisma, transaction, toState, notify = sendTextMessage }) => {
+  const type = OUTCOME_NOTIFICATION_TYPES[toState];
+  // The reconciler also closes refunds and anchor deposits/withdrawals. Those
+  // are not payments the user sent; anchor ones have their own alerts (sep24Poll.job.js).
+  if (!type || transaction.type !== 'send') return;
+
+  const user = await prisma.user.findUnique({
+    where: { id: transaction.userId },
+    select: { phoneNumber: true, locale: true, messagingConsent: true, anonymizedAt: true },
+  });
+  if (!user?.phoneNumber || user.anonymizedAt) return;
+  if (!isMessageAllowed({ user, isTransactional: true })) return;
+
+  const locale = user.locale || 'en';
+  const body = t(outcomeMessageKey(transaction, toState), {
+    amount: formatAmountByLocale(transaction.amount, transaction.asset, locale),
+    reference: transaction.id.slice(0, 8).toUpperCase(),
+    receiptId: transaction.id,
+  }, locale);
+
+  await notify(user.phoneNumber, body, {
+    prisma,
+    notification: {
+      userId: transaction.userId,
+      type,
+      referenceType: 'transaction',
+      referenceId: transaction.id,
+      // Includes the state: the "Payment pending" receipt already uses the
+      // default key for this transaction, and would suppress this message.
+      idempotencyKey: `whatsapp:transaction:${transaction.id}:${toState}`,
+    },
+  });
+};
 
 // Automated reconciliation job that runs periodically to detect and flag mismatches
 const reconcileTransactionCheckpoints = async ({
@@ -7,6 +61,7 @@ const reconcileTransactionCheckpoints = async ({
   horizonServer,
   staleAgeMs = 5 * 60 * 1000,
   maxTransactions = 100,
+  notify = sendTextMessage,
 } = {}) => {
   try {
     logger.info('Starting transaction reconciliation job');
@@ -17,6 +72,7 @@ const reconcileTransactionCheckpoints = async ({
       staleAgeMs,
       maxTransactions,
       horizonServer,
+      onTransition: (transaction, toState) => notifySenderOfOutcome({ prisma, transaction, toState, notify }),
     });
 
     logger.info(`Transaction reconciliation processed ${txResult.processedCount}, updated ${txResult.updatedCount}`);
