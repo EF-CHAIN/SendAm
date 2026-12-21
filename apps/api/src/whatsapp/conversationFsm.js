@@ -16,6 +16,7 @@ const { canonicalizePhoneNumber } = require('../utils/validators');
 const { getRedisConnection } = require('../config/redis');
 const config = require('../config/env');
 const logger = require('../utils/logger');
+const { t } = require('../i18n/messages');
 
 // ── Constants & States ────────────────────────────────────────────────────────
 
@@ -344,22 +345,21 @@ const transition = async (
 
 // ── Prompts & Inactivity Handling ─────────────────────────────────────────────
 
+const describeRecipient = (ctx, locale) =>
+  ctx.recipient || ctx.alias || t('fsm_recipient_fallback', {}, locale);
+
+const describeAmount = (ctx, locale) =>
+  (ctx.amount ? `${ctx.amount} ${ctx.asset || 'XLM'}` : t('fsm_amount_fallback', {}, locale));
+
 /**
  * Generates an informative prompt offering to resume an expired session.
  */
 const getResumePrompt = (expiredSession, locale = 'en') => {
   const ctx = expiredSession?.context || {};
-  const recipient = ctx.recipient || ctx.alias || 'the recipient';
-  const amount = ctx.amount ? `${ctx.amount} ${ctx.asset || 'XLM'}` : 'your transaction';
-
-  if (locale === 'fr') {
-    return `Votre session précédente pour envoyer ${amount} à ${recipient} a expiré en raison d'inactivité. Répondez OUI pour reprendre où vous vous êtes arrêté, ou NON pour annuler.`;
-  }
-  if (locale === 'es') {
-    return `Su sesión anterior para enviar ${amount} a ${recipient} expiró por inactividad. Responda SÍ para reanudar donde lo dejó, o NO para cancelar.`;
-  }
-
-  return `Your previous session to send ${amount} to ${recipient} timed out due to inactivity. Reply YES to resume where you left off, or CANCEL to start fresh.`;
+  return t('fsm_resume_prompt', {
+    amount: describeAmount(ctx, locale),
+    recipient: describeRecipient(ctx, locale),
+  }, locale);
 };
 
 /**
@@ -420,23 +420,24 @@ const handleFsmMessage = async (
       const resumed = await resumeSession(phoneNumber, { redis });
       if (resumed) {
         const ctx = resumed.context || {};
+        const recipient = describeRecipient(ctx, locale);
+        const amount = describeAmount(ctx, locale);
         if (resumed.state === STATES.AWAITING_AMOUNT) {
-          await notify(phoneNumber, `Resumed. How much would you like to send to ${ctx.recipient || 'the recipient'}?`);
+          await notify(phoneNumber, t('fsm_resumed_amount', { recipient }, locale));
           return { handled: true, state: resumed.state, session: resumed };
         }
         if (resumed.state === STATES.AWAITING_CONFIRMATION) {
-          const amt = ctx.amount ? `${ctx.amount} ${ctx.asset || 'XLM'}` : '';
-          await notify(phoneNumber, `Resumed. Confirm send ${amt} to ${ctx.recipient || ctx.alias}? Reply YES to proceed or NO to cancel.`);
+          await notify(phoneNumber, t('fsm_resumed_confirm', { amount, recipient }, locale));
           return { handled: true, state: resumed.state, session: resumed };
         }
         if (resumed.state === STATES.AWAITING_PIN) {
-          await notify(phoneNumber, `Resumed. Please enter your 4-digit PIN to authorize the payment of ${ctx.amount} ${ctx.asset || 'XLM'} to ${ctx.recipient || ctx.alias}.`);
+          await notify(phoneNumber, t('fsm_resumed_pin', { amount, recipient }, locale));
           return { handled: true, state: resumed.state, session: resumed };
         }
       }
     } else if (['no', 'non', 'cancel', 'annuler', 'n'].includes(lower)) {
       await clearExpiredArchive(phoneNumber, { redis });
-      await notify(phoneNumber, 'Cancelled. How can I help you today?');
+      await notify(phoneNumber, t('fsm_resume_declined', {}, locale));
       return { handled: true, state: STATES.IDLE, session: null };
     } else {
       // Informative resume prompt
@@ -451,7 +452,7 @@ const handleFsmMessage = async (
     if (typeof onCancel === 'function') {
       await onCancel(session);
     }
-    await notify(phoneNumber, 'Transaction cancelled. How else can I help you?');
+    await notify(phoneNumber, t('fsm_cancelled', {}, locale));
     return { handled: true, state: STATES.IDLE, session: null };
   }
 
@@ -460,7 +461,7 @@ const handleFsmMessage = async (
     case STATES.AWAITING_AMOUNT: {
       const amountMatch = trimmed.match(/^([\d.]+)\s*([a-zA-Z]{2,5})?$/);
       if (!amountMatch) {
-        await notify(phoneNumber, 'Please enter a valid amount (e.g., 50 or 50 XLM) or reply cancel.');
+        await notify(phoneNumber, t('fsm_amount_invalid', {}, locale));
         return { handled: true, state: STATES.AWAITING_AMOUNT, session };
       }
 
@@ -485,11 +486,11 @@ const handleFsmMessage = async (
         { redis }
       );
 
-      const recipient = nextSession.context.recipient || nextSession.context.alias || 'recipient';
-      const feeLine = quote?.fee ? `\nFee: ${quote.fee} ${asset}` : '';
+      const recipient = describeRecipient(nextSession.context, locale);
+      const feeLine = quote?.fee ? `\n${t('payment_fee', { amount: `${quote.fee} ${asset}` }, locale)}` : '';
       await notify(
         phoneNumber,
-        `Please confirm: Send ${amount} ${asset} to ${recipient}.${feeLine}\nReply YES to confirm or NO to cancel.`
+        t('fsm_confirm', { amount: `${amount} ${asset}`, recipient, feeLine }, locale)
       );
       return { handled: true, state: STATES.AWAITING_CONFIRMATION, session: nextSession };
     }
@@ -502,10 +503,10 @@ const handleFsmMessage = async (
           { confirmedAt: new Date().toISOString() },
           { redis }
         );
-        await notify(phoneNumber, 'Please enter your 4-digit PIN to authorize this transfer:');
+        await notify(phoneNumber, t('fsm_pin_prompt', {}, locale));
         return { handled: true, state: STATES.AWAITING_PIN, session: nextSession };
       }
-      await notify(phoneNumber, 'Please reply YES to authorize the transfer or NO to cancel.');
+      await notify(phoneNumber, t('fsm_confirm_invalid', {}, locale));
       return { handled: true, state: STATES.AWAITING_CONFIRMATION, session };
     }
 
@@ -525,7 +526,7 @@ const handleFsmMessage = async (
         await clearSession(phoneNumber, { redis });
         return { handled: true, state: STATES.IDLE, session: null, completed: true };
       }
-      await notify(phoneNumber, 'Please enter a valid PIN (4 to 6 digits) or reply cancel.');
+      await notify(phoneNumber, t('fsm_pin_invalid', {}, locale));
       return { handled: true, state: STATES.AWAITING_PIN, session };
     }
 

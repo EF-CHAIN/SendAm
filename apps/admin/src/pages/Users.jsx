@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
+import { Link } from 'react-router-dom';
 import { 
   getAdminUsers, 
   getUserOnboardingStatus, 
@@ -334,9 +335,19 @@ export default function Users() {
   const columns = [
     {
       header: 'Phone Number',
-      render: (row) => (
-        <MaskedPhone phone={row.phoneNumber} onReveal={() => revealAdminFields('user', row.id)} />
-      ),
+      render: (row) => {
+        const uid = row._id || row.id;
+        return (
+          <div className="flex items-center gap-2">
+            <MaskedPhone phone={row.phoneNumber} onReveal={() => revealAdminFields('user', row.id)} />
+            {uid && (
+              <Link to={`/users/${uid}`} className="text-xs font-medium text-primary hover:underline">
+                Details
+              </Link>
+            )}
+          </div>
+        );
+      },
     },
     { header: 'WhatsApp Name', render: (row) => row.whatsappName || <span className="text-gray-400 italic">Unknown</span> },
     { 

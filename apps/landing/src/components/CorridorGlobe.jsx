@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useId } from 'react';
-import { Globe, ArrowRight, Zap, ShieldCheck, Clock, RefreshCw } from 'lucide-react';
+import { Globe, ArrowRight, Zap, ShieldCheck } from 'lucide-react';
 import { CORRIDORS } from '@/lib/corridors.js';
 
 // Sample simplified continent dot grid for clean aesthetic globe rendering
@@ -710,18 +710,17 @@ export default function CorridorGlobe() {
                           <span>{corridor.to.flag} {corridor.to.name}</span>
                         </div>
                         <div className="mt-0.5 text-xs text-slate-400">
-                          {corridor.pair} • {corridor.rail}
+                          {corridor.pair} • {corridor.description}
                         </div>
                       </div>
                     </div>
 
-                    <div className="text-right">
-                      <div className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-400">
-                        <Zap size={12} aria-hidden="true" />
-                        {corridor.avgSpeed}
+                    <div className="text-right shrink-0 ml-2">
+                      <div className="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-xs font-semibold text-slate-200">
+                        {corridor.availability === 'testnet' ? 'Testnet' : 'Planned'}
                       </div>
-                      <div className="text-[11px] text-slate-400">
-                        Fee {corridor.fee}
+                      <div className="mt-1 text-[11px] text-slate-400">
+                        Not live for real money
                       </div>
                     </div>
                   </button>
@@ -733,42 +732,37 @@ export default function CorridorGlobe() {
             <div className="mt-2 rounded-2xl border border-slate-800 bg-gradient-to-br from-slate-900/90 to-slate-950 p-5 shadow-inner">
               <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                 <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
-                  Corridor Telemetry
+                  Corridor Availability
                 </span>
-                <span className="inline-flex items-center gap-1 rounded-full bg-teal-500/10 px-2.5 py-0.5 text-xs font-semibold text-teal-300">
-                  <RefreshCw size={11} className="animate-spin-slow" aria-hidden="true" />
-                  {selectedCorridor.status}
+                <span className="inline-flex items-center gap-1 rounded-full bg-slate-800 px-2.5 py-0.5 text-xs font-semibold text-slate-200">
+                  {selectedCorridor.availability === 'testnet' ? 'Testnet' : 'Planned'}
                 </span>
               </div>
 
-              <div className="mt-4 grid grid-cols-3 gap-3 text-center">
-                <div className="rounded-xl bg-slate-900/80 p-2.5">
-                  <div className="flex items-center justify-center gap-1 text-[11px] text-slate-400">
-                    <Clock size={12} className="text-teal-400" aria-hidden="true" />
-                    Settlement
-                  </div>
-                  <div className="mt-1 text-sm font-bold text-white">
-                    {selectedCorridor.avgSpeed}
-                  </div>
-                </div>
-
-                <div className="rounded-xl bg-slate-900/80 p-2.5">
-                  <div className="flex items-center justify-center gap-1 text-[11px] text-slate-400">
+              <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="rounded-xl bg-slate-900/80 p-3">
+                  <div className="flex items-center gap-1 text-[11px] text-slate-400">
                     <ShieldCheck size={12} className="text-teal-400" aria-hidden="true" />
-                    Protocol Fee
+                    Status
                   </div>
                   <div className="mt-1 text-sm font-bold text-white">
-                    {selectedCorridor.fee}
+                    {selectedCorridor.availability === 'testnet' ? 'Testnet only' : 'Planned'}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-400">
+                    Not live for real money
                   </div>
                 </div>
 
-                <div className="rounded-xl bg-slate-900/80 p-2.5">
-                  <div className="flex items-center justify-center gap-1 text-[11px] text-slate-400">
+                <div className="rounded-xl bg-slate-900/80 p-3">
+                  <div className="flex items-center gap-1 text-[11px] text-slate-400">
                     <Zap size={12} className="text-teal-400" aria-hidden="true" />
                     Currency Pair
                   </div>
-                  <div className="mt-1 text-xs font-bold text-white">
+                  <div className="mt-1 text-sm font-bold text-white">
                     {selectedCorridor.pair}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-400">
+                    {selectedCorridor.description}
                   </div>
                 </div>
               </div>

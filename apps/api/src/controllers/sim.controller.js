@@ -4,6 +4,7 @@ const { sendError } = require('../utils/response');
 const serializeMessage = (message) => ({
   direction: message.direction,
   text: message.text,
+  ...(message.interactive ? { interactive: message.interactive } : {}),
   createdAt: message.createdAt.toISOString(),
 });
 
@@ -19,9 +20,14 @@ const createSimController = ({ processMessage } = {}) => {
   const pipeline = processMessage || require('../whatsapp/assistant.service').processMessage;
   const conversations = new Map();
 
-  const appendMessage = (phoneNumber, direction, text) => {
+  const appendMessage = (phoneNumber, direction, text, interactive) => {
     const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
-    const message = { direction, text, createdAt: new Date() };
+    const message = {
+      direction,
+      text,
+      ...(interactive ? { interactive } : {}),
+      createdAt: new Date(),
+    };
     const history = conversations.get(canonicalPhone) || [];
     history.push(message);
     conversations.set(canonicalPhone, history);
@@ -33,7 +39,7 @@ const createSimController = ({ processMessage } = {}) => {
   // inline, instead of sending them out through Meta.
   const handleMessage = async (req, res, next) => {
     try {
-      const { phoneNumber, name, text } = req.body || {};
+      const { phoneNumber, name, text, interactiveReplyId } = req.body || {};
       if (!isValidPhoneNumber(phoneNumber)) {
         return sendError(res, 'A valid phoneNumber is required');
       }
@@ -42,17 +48,27 @@ const createSimController = ({ processMessage } = {}) => {
       }
 
       const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
+      const pipelineText =
+        typeof interactiveReplyId === 'string' && interactiveReplyId.trim()
+          ? interactiveReplyId.trim()
+          : text;
       appendMessage(canonicalPhone, 'in', text);
 
       const replies = [];
-      await pipeline(canonicalPhone, name, text, {
-        notify: async (_phoneNumber, replyText) => {
+      const messages = [];
+      await pipeline(canonicalPhone, name, pipelineText, {
+        notify: async (_phoneNumber, replyText, options) => {
+          const interactive = options && typeof options === 'object' ? options.interactive : undefined;
           replies.push(replyText);
-          appendMessage(canonicalPhone, 'out', replyText);
+          messages.push({
+            text: replyText,
+            ...(interactive ? { interactive } : {}),
+          });
+          appendMessage(canonicalPhone, 'out', replyText, interactive);
         },
       });
 
-      return res.status(200).json({ replies });
+      return res.status(200).json({ replies, messages });
     } catch (error) {
       next(error);
     }

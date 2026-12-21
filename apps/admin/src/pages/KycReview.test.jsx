@@ -285,4 +285,73 @@ describe('KycReview Component', () => {
       /Passphrases do not match/i
     );
   });
+
+  it('sends updatedAt and reason on approve and handles pending_approval and 409 conflict', async () => {
+    let capturedBody = null;
+    const updatedAt = '2026-12-16T10:00:00.000Z';
+    let listCalls = 0;
+
+    server.use(
+      http.get('*/api/admin/kyc', () => {
+        listCalls += 1;
+        return HttpResponse.json({
+          data: [
+            {
+              _id: 'k1',
+              status: 'pending',
+              provider: 'smileid',
+              tier: 0,
+              riskScore: 10,
+              updatedAt,
+              userId: { phoneNumber: '+2348012345678' },
+            },
+          ],
+          pagination: { limit: 50, nextCursor: null, prevCursor: null, hasMore: false, total: 1 },
+        });
+      }),
+      http.post('*/api/compliance/kyc/k1/review', async ({ request }) => {
+        capturedBody = await request.json();
+        return HttpResponse.json(
+          { success: true, data: { approvalId: 'appr-k1', status: 'pending_approval' } },
+          { status: 202 }
+        );
+      })
+    );
+
+    renderKyc();
+    await waitForTable();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    const approveDialog = await screen.findByRole('dialog');
+    await userEvent.click(approveDialog.querySelector('button[type="submit"]'));
+    await completeStepUp();
+
+    await waitFor(() => {
+      expect(capturedBody).not.toBeNull();
+    });
+    expect(capturedBody.updatedAt).toBe(updatedAt);
+    expect(capturedBody.reason).toBe('approved_by_reviewer');
+    expect(await screen.findByText('Awaiting second approver')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Approve override' })).toBeInTheDocument();
+
+    // Now simulate 409 STALE_PROFILE on a fresh load
+    server.use(
+      http.post('*/api/compliance/kyc/k1/review', () =>
+        HttpResponse.json({ success: false, message: 'STALE_PROFILE: refresh and retry' }, { status: 409 })
+      )
+    );
+    const beforeCalls = listCalls;
+    renderKyc();
+    await waitForTable();
+    const approveBtns = screen.getAllByRole('button', { name: 'Approve' });
+    await userEvent.click(approveBtns[approveBtns.length - 1]);
+    const dialog = await screen.findByRole('dialog');
+    await userEvent.click(dialog.querySelector('button[type="submit"]'));
+    await completeStepUp();
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/STALE_PROFILE/i);
+    await waitFor(() => {
+      expect(listCalls).toBeGreaterThan(beforeCalls + 1);
+    });
+  });
 });

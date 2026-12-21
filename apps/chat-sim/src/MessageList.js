@@ -455,6 +455,23 @@ export function parseListMessage(message) {
 
 export function parseQuickReplies(message) {
   if (!message || message.sender !== 'bot') return [];
+  if (
+    message.interactive &&
+    typeof message.interactive === 'object' &&
+    message.interactive.type === 'button' &&
+    Array.isArray(message.interactive.action?.buttons) &&
+    message.interactive.action.buttons.length > 0
+  ) {
+    return message.interactive.action.buttons
+      .map((btn, i) => {
+        const reply = btn?.reply || btn;
+        const label = reply?.title || reply?.label || reply?.text;
+        const payload = reply?.id || reply?.payload || label;
+        if (!label) return null;
+        return { id: reply?.id || `btn-${i}`, label: String(label), payload: String(payload) };
+      })
+      .filter(Boolean);
+  }
   if (Array.isArray(message.quickReplies) && message.quickReplies.length > 0) {
     return message.quickReplies.map((r, i) => {
       if (typeof r === 'string') return { id: `qr-${i}`, label: r, payload: r };

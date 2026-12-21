@@ -1,0 +1,58 @@
+name: Chat Simulator E2E Tests
+
+on:
+  pull_request:
+    paths:
+      - 'apps/chat-sim/**'
+      - 'packages/shared/**'
+      - '.github/workflows/chat-sim-e2e.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'apps/chat-sim/**'
+      - 'packages/shared/**'
+      - '.github/workflows/chat-sim-e2e.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: chat-sim-e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  chat-sim-e2e:
+    name: Chat Simulator Playwright E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run chat-sim Playwright tests
+        run: npm run test:e2e --workspace=apps/chat-sim
+        env:
+          CI: true
+          EXPO_NO_TELEMETRY: '1'
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chat-sim-playwright-report
+          path: |
+            apps/chat-sim/playwright-report/
+            apps/chat-sim/test-results/
+          if-no-files-found: ignore
+          retention-days: 14

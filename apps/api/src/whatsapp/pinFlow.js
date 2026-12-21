@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const config = require('../config/env');
 const logger = require('../utils/logger');
 const { verifyPinAttempt, verifyPin } = require('../compliance/pin.service');
+const { t } = require('../i18n/messages');
 
 const TOKEN_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
 
@@ -22,9 +23,8 @@ function maskPin(pin) {
 /**
  * Builds user security guidance prompting deletion of plaintext PIN from chat history.
  */
-function buildPinSecurityGuidance(pin = '****') {
-  const masked = maskPin(pin);
-  return `🔒 PIN entered: ${masked}\n\n⚠️ Security Notice: For your account security, please delete your PIN message from this chat history immediately.`;
+function buildPinSecurityGuidance(pin = '****', locale = 'en') {
+  return t('pin_security_notice', { masked: maskPin(pin) }, locale);
 }
 
 /**
@@ -77,8 +77,8 @@ function getWebPinEntryUrl(token) {
 /**
  * Sends masked feedback and deletion guidance to user.
  */
-async function sendMaskedPinFeedback({ notify, phoneNumber, pin }) {
-  const msg = buildPinSecurityGuidance(pin);
+async function sendMaskedPinFeedback({ notify, phoneNumber, pin, locale }) {
+  const msg = buildPinSecurityGuidance(pin, locale);
   await notify(phoneNumber, msg);
 }
 
@@ -93,6 +93,7 @@ async function processPinVerification({
   phoneNumber,
 }) {
   const masked = maskPin(rawPin);
+  const locale = user.locale || 'en';
 
   // Masked audit logging - never log rawPin
   logger.info('pin_verification_initiated', {
@@ -102,7 +103,7 @@ async function processPinVerification({
   });
 
   // Provide immediate masked feedback and deletion guidance
-  await sendMaskedPinFeedback({ notify, phoneNumber, pin: rawPin });
+  await sendMaskedPinFeedback({ notify, phoneNumber, pin: rawPin, locale });
 
   const userWithPin = await prisma.user.findUnique({ where: { id: user.id } });
   let pinOk = false;
@@ -115,7 +116,7 @@ async function processPinVerification({
       return {
         ok: false,
         locked: true,
-        message: `PIN verification failed. Your account is temporarily locked. Please try again in ${retrySeconds} seconds, or reply "no" to cancel.`,
+        message: t('pin_locked', { seconds: retrySeconds }, locale),
       };
     }
   } else {
