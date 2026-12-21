@@ -89,7 +89,7 @@ test('sendTextMessage falls back to approved template message when outside 24h w
 
   assert.equal(result.outcome, 'accepted');
   assert.equal(result.data.id, 'sim_template_1');
-  assert.equal(result.data.text.includes('[Template: sendam_transaction_notice]'), true);
+  assert.equal(result.data.text.includes('[Template: sendam_transaction_notice (en)]'), true);
 });
 
 // ---- #969: Redis-backed last-inbound tracking -------------------------------
@@ -162,7 +162,7 @@ test('outbound notification outside the window (per Redis) is sent as the fallba
   assert.equal(result.outcome, 'accepted');
   assert.equal(result.template, 'sendam_notification');
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].text, '[Template: sendam_notification]');
+  assert.equal(sent[0].text, '[Template: sendam_notification (en)]');
 });
 
 test('outbound notification inside the window (per Redis) is sent free-form even if the caller value is stale', async () => {
@@ -206,4 +206,117 @@ test('fallback template parameter has no newlines or tabs and is length-capped',
   assert.equal(/[\n\t]| {5,}/.test(text), false);
   assert.ok(text.startsWith('line one line two'));
   assert.equal(text.length, 1000);
+});
+
+// ---- #1273: fallback template language --------------------------------------
+
+// Sends outside the window through a fake Meta and returns what it was asked for.
+const sendOutsideWindow = async ({ locale = 'fr', findUnique, ...options } = {}) => {
+  const payloads = [];
+  const reads = [];
+  await sendTextMessage('+2348012345678', 'You received 10 USDC.', {
+    messageTransport: 'meta',
+    prisma: {
+      ...simPrisma([]),
+      user: {
+        findUnique: findUnique || (async (args) => { reads.push(args); return { locale }; }),
+      },
+    },
+    axiosImpl: {
+      post: async (_url, payload) => { payloads.push(payload); return { data: { messages: [{ id: 'wamid.1' }] } }; },
+    },
+    notification: { userId: 'u1', type: 'deposit_received' },
+    fallbackTemplateName: 'sendam_notification',
+    fallbackTemplateLanguage: 'en',
+    fallbackTemplateLocales: ['en', 'fr'],
+    resolveLastInboundAt: async () => null,
+    ...options,
+  });
+  assert.equal(payloads.length, 1);
+  assert.equal(payloads[0].type, 'template');
+  return { code: payloads[0].template.language.code, reads };
+};
+
+test('a fr user gets the fr template when it is approved in fr, after one read', async () => {
+  const { code, reads } = await sendOutsideWindow();
+  assert.equal(code, 'fr');
+  assert.deepEqual(reads, [{ where: { id: 'u1' }, select: { locale: true } }]);
+});
+
+test('a user whose language is not approved, unknown or unset gets the default', async () => {
+  assert.equal((await sendOutsideWindow({ fallbackTemplateLocales: ['en'] })).code, 'en');
+  assert.equal((await sendOutsideWindow({ locale: 'es', fallbackTemplateLanguage: 'en_US' })).code, 'en_US');
+  assert.equal((await sendOutsideWindow({ locale: 'xx', fallbackTemplateLocales: ['xx'] })).code, 'en');
+  assert.equal((await sendOutsideWindow({ findUnique: async () => null })).code, 'en');
+});
+
+test('a send without a userId uses the default and reads nothing', async () => {
+  const { code, reads } = await sendOutsideWindow({ notification: { type: 'deposit_received' } });
+  assert.equal(code, 'en');
+  assert.equal(reads.length, 0);
+});
+
+test('a locale passed by the caller skips the read', async () => {
+  const payloads = [];
+  const result = await sendTextMessage('+2348012345678', 'Hola', {
+    messageTransport: 'meta',
+    prisma: { ...simPrisma([]), user: { findUnique: async () => assert.fail('must not read the user') } },
+    axiosImpl: { post: async (_url, payload) => { payloads.push(payload); return { data: {} }; } },
+    notification: { userId: 'u1', type: 'deposit_received' },
+    fallbackTemplateName: 'sendam_notification',
+    fallbackTemplateLocales: ['es'],
+    locale: 'es',
+    resolveLastInboundAt: async () => null,
+  });
+  assert.equal(result.outcome, 'accepted');
+  assert.equal(payloads[0].template.language.code, 'es');
+});
+
+test('a failed locale read still sends, in the default language', async () => {
+  const { code } = await sendOutsideWindow({ findUnique: async () => { throw new Error('database down'); } });
+  assert.equal(code, 'en');
+});
+
+test('an explicit template keeps the language its caller chose', async () => {
+  const { code, reads } = await sendOutsideWindow({ templateName: 'other', templateLanguage: 'es' });
+  assert.equal(code, 'es');
+  assert.equal(reads.length, 0);
+});
+
+test('sim mode stores the template language', async () => {
+  const sent = [];
+  await sendTextMessage('+2348012345678', 'Bonjour', {
+    messageTransport: 'sim',
+    prisma: { ...simPrisma(sent), user: { findUnique: async () => ({ locale: 'fr' }) } },
+    notification: { userId: 'u1', type: 'deposit_received' },
+    fallbackTemplateName: 'sendam_notification',
+    fallbackTemplateLocales: ['en', 'fr'],
+    resolveLastInboundAt: async () => null,
+  });
+  assert.equal(sent[0].text, '[Template: sendam_notification (fr)]');
+});
+
+test('WHATSAPP_FALLBACK_TEMPLATE_LOCALES is parsed, and defaults to the default language', () => {
+  const file = require.resolve('../src/config/env');
+  const cached = require.cache[file];
+  const names = ['WHATSAPP_FALLBACK_TEMPLATE_LOCALES', 'WHATSAPP_FALLBACK_TEMPLATE_LANGUAGE'];
+  const saved = names.map((name) => process.env[name]);
+  const parse = (locales, language) => {
+    // Set to empty rather than deleted, so a local .env cannot fill them in.
+    process.env.WHATSAPP_FALLBACK_TEMPLATE_LOCALES = locales;
+    process.env.WHATSAPP_FALLBACK_TEMPLATE_LANGUAGE = language;
+    delete require.cache[file];
+    return require(file).whatsapp.fallbackTemplateLocales;
+  };
+  try {
+    assert.deepEqual(parse('', ''), ['en']);
+    assert.deepEqual(parse(' en, FR ,,es', 'en'), ['en', 'fr', 'es']);
+    assert.deepEqual(parse('', 'en_US'), ['en_us']);
+  } finally {
+    require.cache[file] = cached;
+    names.forEach((name, i) => {
+      if (saved[i] === undefined) delete process.env[name];
+      else process.env[name] = saved[i];
+    });
+  }
 });

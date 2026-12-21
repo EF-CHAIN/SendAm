@@ -91,6 +91,14 @@ module.exports = {
     // automatic fallback (free-form send, as before).
     fallbackTemplateName: process.env.WHATSAPP_FALLBACK_TEMPLATE_NAME || null,
     fallbackTemplateLanguage: process.env.WHATSAPP_FALLBACK_TEMPLATE_LANGUAGE || 'en',
+    // SendAm locales (en, fr, es) the fallback template is approved in. A
+    // customer whose locale is not listed gets fallbackTemplateLanguage. Unset
+    // lists only that language, so nothing unapproved is ever requested.
+    fallbackTemplateLocales: (process.env.WHATSAPP_FALLBACK_TEMPLATE_LOCALES
+      || process.env.WHATSAPP_FALLBACK_TEMPLATE_LANGUAGE || 'en')
+      .split(',')
+      .map((locale) => locale.trim().toLowerCase())
+      .filter(Boolean),
   },
   limits: {
     maxSendAmount: Number(process.env.MAX_SEND_AMOUNT || 1000),
