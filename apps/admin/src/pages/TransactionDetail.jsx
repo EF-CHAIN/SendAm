@@ -3,6 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { ChevronDown, ChevronUp, Copy, Check, Code } from 'lucide-react';
 import { getAdminTransaction, getTransactionEvents } from '@/lib/adminApi';
 import { formatDate } from '@shared/formatDate';
+import { formatAmountSafe } from '@shared/formatCurrency.js';
 import StatusBadge from '@/components/StatusBadge';
 import PayoutStatusBadge from '@/components/PayoutStatusBadge';
 import PaymentPathVisualizer from '@/components/PaymentPathVisualizer';
@@ -354,11 +355,11 @@ export default function TransactionDetail() {
             <span className="capitalize font-medium text-slate-900 dark:text-slate-100">{tx.type}</span>
           </Field>
           <Field label="Amount">
-            <span className="font-bold text-slate-900 dark:text-slate-100">{tx.amount} {tx.asset}</span>
+            <span className="font-bold text-slate-900 dark:text-slate-100">{formatAmountSafe(tx.amount, tx.asset)}</span>
           </Field>
           <Field label="Fiat Amount">
             {tx.fiatAmount
-              ? <span className="text-slate-900 dark:text-slate-100">{tx.fiatAmount} {tx.fiatCurrency}</span>
+              ? <span className="text-slate-900 dark:text-slate-100">{formatAmountSafe(tx.fiatAmount, tx.fiatCurrency)}</span>
               : <span className="text-gray-400">—</span>}
           </Field>
           <Field label="Quote ID" value={tx.quoteId} mono />

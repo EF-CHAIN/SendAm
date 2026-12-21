@@ -20,7 +20,7 @@ Part of the [SendAm](../../README.md) monorepo.
 | `src/StellarAddress.jsx` | `default` | Truncated Stellar public key with tooltip and copy button |
 | `src/normalizeError.js` | `normalizeError` | Turns any thrown value (HTTP, network, Stellar) into `{ title, message, code }` plus safe metadata |
 | `src/logger.js` | `logger`, `redact`, `LOG_BUFFER_SIZE` | Structured console logging with secret redaction and a 100-entry in-memory buffer |
-| `src/formatCurrency.js` | `formatCurrency` | Fiat and Stellar asset display amounts |
+| `src/formatCurrency.js` | `formatCurrency`, `formatAmountSafe` | Fiat and Stellar asset display amounts (with safe fallback) |
 | `src/api.js` | `default` | Pre-configured Axios instance |
 
 This package has no build step. Workspaces consume the source files directly
