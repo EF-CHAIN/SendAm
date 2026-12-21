@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
+import { Link } from 'react-router-dom';
 import { getAdminWallets } from '@/lib/adminApi';
 import { useListQuery } from '@/lib/useListQuery';
 import { formatDate } from '@shared/formatDate';
@@ -220,11 +221,17 @@ export default function Wallets() {
     { header: 'User Phone', render: (row) => row.userId?.phoneNumber || 'Unknown' },
     {
       header: 'Public Key',
-      render: (row) => (
-        <span className="font-mono text-xs bg-gray-100 px-2 py-1 rounded text-gray-600">
-          {row.publicKey ? `${row.publicKey.substring(0, 12)}...${row.publicKey.substring(row.publicKey.length - 4)}` : '—'}
-        </span>
-      ),
+      render: (row) => {
+        const wid = row._id || row.id;
+        const label = row.publicKey ? `${row.publicKey.substring(0, 12)}...${row.publicKey.substring(row.publicKey.length - 4)}` : '—';
+        return wid && row.publicKey ? (
+          <Link to={`/wallets/${wid}`} className="font-mono text-xs bg-gray-100 px-2 py-1 rounded text-primary hover:underline">
+            {label}
+          </Link>
+        ) : (
+          <span className="font-mono text-xs bg-gray-100 px-2 py-1 rounded text-gray-600">{label}</span>
+        );
+      },
     },
     { header: 'Network', render: (row) => <span className="capitalize">{row.network}</span> },
     {
