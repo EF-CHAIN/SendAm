@@ -460,6 +460,8 @@ Playwright suites: `npm run test:e2e:landing`, `test:e2e:admin`, `test:e2e:chat-
 
 CI also fails a PR that touches `apps/api/src/**` without touching `apps/api/test/**` (see the `api-test-coverage` job in `.github/workflows/ci.yml`). It's a crude heuristic — maintainers can override — meant to catch untested backend changes before merge.
 
+CI also runs `node scripts/check-unused-modules.js`. It follows `require()` calls from the API and worker entry points and fails when a module under `apps/api/src` is never reached and is not listed, with a reason, in `apps/api/dormant-modules.json`, or when a listed module has become reachable. When you wire up or delete a dormant module, remove its entry; when you add code that is deliberately not wired yet, list it.
+
 ## Deployment
 
 The three apps deploy differently because of how they run:
