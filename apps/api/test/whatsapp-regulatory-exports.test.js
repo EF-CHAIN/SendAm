@@ -61,10 +61,10 @@ test('confirmed Stellar payments synthesize Opus and dispatch a WhatsApp voice n
   const deps = {
     phoneNumber: '+2348000000001',
     transaction: { status: 'success', amount: '10', asset: 'XLM', fiatAmount: '5000', fiatCurrency: 'NGN' },
-    label: 'Musa',
+    voiceReceiptsEnabled: true,
     fetchImpl: async (url, { body, signal }) => {
       assert.match(url, /encoding=opus&container=ogg/);
-      assert.match(JSON.parse(body).text, /10 XLM to Musa/);
+      assert.match(JSON.parse(body).text, /payment of 10 XLM was successful/);
       assert.equal(signal.aborted, false);
       steps.push('synthesize');
       return new Response('OggS');

@@ -22,7 +22,7 @@
 
 const catalog = {
   en: {
-    welcome_help: 'SendAm can help with send money, receive money, balance, contacts, transaction history, and receipts.',
+    welcome_help: 'SendAm can help with send money, receive money, balance, contacts, transaction history, and receipts. To hear your receipts, send "voice receipts on".',
     balances_header: 'Your SendAm balances:\n{lines}',
     balance_spendable: '{amount} available to send',
     receive_header: 'Share one of these to receive money on SendAm:\n{lines}',
@@ -157,9 +157,12 @@ const catalog = {
     voice_failed_other: 'Voice verification failed. Please try again or use text to authorize payments.',
     voice_verified: 'Voice verified. Processing payment...',
     voice_unreadable: 'I could not read that voice note. Please try again or type the payment.',
+    voice_receipt_summary: 'Your SendAm payment of {amount} was successful. Your written receipt is in this chat.',
+    voice_receipts_on: 'Voice receipts are on. After each payment, we will also try to send your receipt as a voice note. Send "voice receipts off" to stop.',
+    voice_receipts_off: 'Voice receipts are off. You will still get written receipts. Send "voice receipts on" to turn them back on.',
   },
   fr: {
-    welcome_help: 'SendAm peut vous aider à envoyer de l\'argent, recevoir de l\'argent, consulter votre solde, vos contacts, l\'historique des transactions et vos reçus.',
+    welcome_help: 'SendAm peut vous aider à envoyer de l\'argent, recevoir de l\'argent, consulter votre solde, vos contacts, l\'historique des transactions et vos reçus. Pour écouter vos reçus, envoyez "voice receipts on".',
     balances_header: 'Vos soldes SendAm :\n{lines}',
     balance_spendable: '{amount} disponible pour envoi',
     receive_header: 'Partagez l\'une de ces adresses pour recevoir de l\'argent sur SendAm :\n{lines}',
@@ -294,9 +297,12 @@ const catalog = {
     voice_failed_other: 'Échec de la vérification vocale. Réessayez ou autorisez vos paiements par écrit.',
     voice_verified: 'Voix vérifiée. Traitement du paiement en cours...',
     voice_unreadable: 'Je n\'ai pas pu comprendre ce message vocal. Réessayez ou écrivez votre demande de paiement.',
+    voice_receipt_summary: 'Votre paiement SendAm de {amount} a réussi. Votre reçu écrit se trouve dans cette discussion.',
+    voice_receipts_on: 'Les reçus vocaux sont activés. Après chaque paiement, nous essaierons aussi de vous envoyer votre reçu en message vocal. Envoyez "voice receipts off" pour les désactiver.',
+    voice_receipts_off: 'Les reçus vocaux sont désactivés. Vous recevrez toujours vos reçus écrits. Envoyez "voice receipts on" pour les réactiver.',
   },
   es: {
-    welcome_help: 'SendAm puede ayudarle a enviar dinero, recibir dinero, consultar saldo, contactos, historial de transacciones y recibos.',
+    welcome_help: 'SendAm puede ayudarle a enviar dinero, recibir dinero, consultar saldo, contactos, historial de transacciones y recibos. Para escuchar sus recibos, envíe "voice receipts on".',
     balances_header: 'Sus saldos de SendAm:\n{lines}',
     balance_spendable: '{amount} disponible para enviar',
     receive_header: 'Comparta una de estas direcciones para recibir dinero en SendAm:\n{lines}',
@@ -431,6 +437,9 @@ const catalog = {
     voice_failed_other: 'La verificación de voz ha fallado. Inténtelo de nuevo o autorice sus pagos por escrito.',
     voice_verified: 'Voz verificada. Procesando el pago...',
     voice_unreadable: 'No he podido entender esa nota de voz. Inténtelo de nuevo o escriba su solicitud de pago.',
+    voice_receipt_summary: 'Su pago de SendAm de {amount} se ha realizado correctamente. Su recibo escrito está en este chat.',
+    voice_receipts_on: 'Los recibos de voz están activados. Después de cada pago, también intentaremos enviarle el recibo como nota de voz. Envíe "voice receipts off" para desactivarlos.',
+    voice_receipts_off: 'Los recibos de voz están desactivados. Seguirá recibiendo los recibos escritos. Envíe "voice receipts on" para volver a activarlos.',
   },
 };
 

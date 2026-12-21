@@ -23,7 +23,7 @@ const {
 
 const { matchContacts } = require('../services/contactMatcher');
 const { sendMetaMessage } = require('../services/whatsappMedia');
-const { sendVoiceReceipt } = require('../voice/voiceReceipt');
+const { parseVoiceReceiptCommand, sendVoiceReceipt } = require('../voice/voiceReceipt');
 const { parseRegionalIntent } = require('../voice/intentParser');
 const {
   processPinVerification,
@@ -705,9 +705,11 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
 
   const voiceReceipt = notify === sendTextMessage
     ? sendVoiceReceipt({
-        phoneNumber, transaction: result.transaction, label: pending.alias, ledgerConfirmed: result.ledgerConfirmed,
-      }).catch(() => {
-        logger.warn('whatsapp_voice_receipt_failed', { transactionId: result.transaction.id });
+        phoneNumber,
+        transaction: result.transaction,
+        voiceReceiptsEnabled: user.voiceReceiptsEnabled,
+        locale,
+        ledgerConfirmed: result.ledgerConfirmed,
       })
     : Promise.resolve();
   await notify(phoneNumber, receiptMsg, {
@@ -771,6 +773,15 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
       const supportedList = SUPPORTED_LOCALES.map(l => localeNames[l]).join(', ');
       await notify(phoneNumber, t('lang_unsupported', { languages: supportedList }, user.locale));
     }
+    return;
+  }
+
+  // Spoken receipt preference (#1124)
+  const voiceReceiptsEnabled = parseVoiceReceiptCommand(text);
+  if (voiceReceiptsEnabled !== null) {
+    await resetUnrecognizedCount({ prisma: db, user });
+    await db.user.update({ where: { id: user.id }, data: { voiceReceiptsEnabled } });
+    await notify(phoneNumber, t(voiceReceiptsEnabled ? 'voice_receipts_on' : 'voice_receipts_off', {}, locale));
     return;
   }
 
