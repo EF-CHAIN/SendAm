@@ -447,7 +447,46 @@ export const handlers = [
   }),
 
   // Workflow events & ledger integrity
-  http.get("*/api/admin/events", () => {
+  http.get("*/api/admin/events", ({ request }) => {
+    const url = new URL(request.url);
+    const aggregateType = url.searchParams.get("aggregateType");
+    const aggregateId = url.searchParams.get("aggregateId");
+    if (aggregateType === "Transaction" && aggregateId) {
+      return HttpResponse.json({
+        data: {
+          items: [
+            {
+              id: "evt-3",
+              eventType: "payment.settled",
+              aggregateType: "Transaction",
+              aggregateId,
+              actorType: "system",
+              createdAt: "2026-12-16T10:00:12.000Z",
+              payload: { txHash: "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890" },
+            },
+            {
+              id: "evt-1",
+              eventType: "payment.initiated",
+              aggregateType: "Transaction",
+              aggregateId,
+              actorType: "user",
+              createdAt: "2026-12-16T10:00:00.000Z",
+              payload: {},
+            },
+            {
+              id: "evt-2",
+              eventType: "payment.submitted",
+              aggregateType: "Transaction",
+              aggregateId,
+              actorType: "system",
+              createdAt: "2026-12-16T10:00:05.000Z",
+              payload: {},
+            },
+          ],
+          nextCursor: null,
+        },
+      });
+    }
     return HttpResponse.json({
       data: [
         {

@@ -944,11 +944,19 @@ const verifyAuditLogs = async (req, res, next) => {
 const getWorkflowEvents = async (req, res, next) => {
   try {
     const limit = parseLimit(req.query.limit);
+    let aggregateId;
+    if (req.query.aggregateId !== undefined) {
+      if (typeof req.query.aggregateId !== 'string' || req.query.aggregateId.trim().length === 0 || req.query.aggregateId.length > 128) {
+        return sendError(res, 'Invalid aggregateId query parameter', 400);
+      }
+      aggregateId = req.query.aggregateId.trim();
+    }
     const result = await queryEvents({
       eventType: req.query.eventType,
       actorType: req.query.actorType,
       actorId: req.query.actorId,
       aggregateType: req.query.aggregateType,
+      aggregateId,
       from: req.query.from,
       to: req.query.to,
       limit,

@@ -121,6 +121,14 @@ export const getAdminTransaction = async (id) => {
   return data;
 };
 
+// Per-transfer workflow events for the TransactionDetail timeline (#1283).
+export const getTransactionEvents = async (id) => {
+  const { data } = await api.get('/admin/events', {
+    params: { aggregateType: 'Transaction', aggregateId: id },
+  });
+  return data;
+};
+
 export const getAdminKyc = async (params = {}) => {
   const { data } = await api.get('/admin/kyc', { params });
   return data;
