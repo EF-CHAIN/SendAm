@@ -6,10 +6,11 @@ import App from './App.jsx';
 import { registerSW } from 'virtual:pwa-register';
 import { swUpdate } from '@/lib/swUpdate.js';
 import { startDevContrastCheck } from '@shared/contrast.js';
+import { isMockMode } from '@shared/mockMode.js';
 import { initTheme } from './lib/theme.js';
 
 async function enableMocking() {
-  if (!import.meta.env.DEV || import.meta.env.VITE_USE_MSW !== 'true') {
+  if (!isMockMode()) {
     return;
   }
   const { startMockWorker } = await import('./mocks/browser.js');

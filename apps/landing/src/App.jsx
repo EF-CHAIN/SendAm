@@ -2,6 +2,7 @@ import { lazy, Suspense } from 'react';
 import { Routes, Route } from 'react-router-dom';
 import ErrorBoundary from '@shared/ErrorBoundary.jsx';
 import NetworkStatusBanner from '@shared/NetworkStatusBanner.jsx';
+import DemoDataBanner from '@shared/DemoDataBanner.jsx';
 import I18nProvider from '@/lib/I18nProvider.jsx';
 import Navbar from './components/Navbar.jsx';
 import Footer from './components/Footer.jsx';
@@ -23,6 +24,7 @@ export default function App() {
     <ErrorBoundary variant="landing">
       <I18nProvider>
       <div className="flex flex-col min-h-screen bg-gray-50 text-dark font-sans">
+        <DemoDataBanner />
         <NetworkStatusBanner />
         <Navbar theme={theme} onToggleTheme={toggleTheme} />
         <main className="flex-grow w-full min-w-0">
