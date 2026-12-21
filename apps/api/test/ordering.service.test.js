@@ -328,3 +328,141 @@ test('createDistributedOrderingStore creates in-memory fallback when REDIS_URL i
   assert.equal(typeof store.tryAcquire, 'function');
 });
 
+// ---- High-contention per-account FIFO & concurrency stress tests -----------
+
+test('withOrdering preserves strict FIFO ordering under high single-userId contention', async () => {
+  const store = createInMemoryOrderingStore();
+  const observed = [];
+  let activeForUser = 0;
+  let maxConcurrentForUser = 0;
+
+  const processor = async (job) => {
+    activeForUser += 1;
+    maxConcurrentForUser = Math.max(maxConcurrentForUser, activeForUser);
+    // Vary latency inversely with sequence so out-of-order execution would surface immediately
+    const delayMs = Math.max(1, 15 - (job.data.seq % 10));
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    observed.push(job.data.seq);
+    activeForUser -= 1;
+    return job.data.seq;
+  };
+
+  const ordered = withOrdering(processor, { store, requeueDelayMs: 2 });
+
+  const jobs = Array.from({ length: 15 }, (_, idx) => ({
+    id: `u1-msg-${idx}`,
+    data: {
+      userId: 'user-fifo-1',
+      seq: idx,
+      providerTimestamp: 10000 + idx * 10,
+      whatsappMessageId: `u1-msg-${idx}`,
+    },
+    timestamp: 10000 + idx * 10,
+  }));
+
+  const results = await Promise.all(jobs.map((job) => ordered(job)));
+
+  assert.equal(maxConcurrentForUser, 1, 'same userId must never run concurrently');
+  assert.deepEqual(observed, Array.from({ length: 15 }, (_, idx) => idx));
+  assert.deepEqual(results, Array.from({ length: 15 }, (_, idx) => idx));
+});
+
+test('withOrdering releases locks cleanly after intermittent failures without wedging queued jobs', async () => {
+  const store = createInMemoryOrderingStore();
+  const completed = [];
+
+  const processor = async (job) => {
+    await new Promise((resolve) => setTimeout(resolve, 3));
+    if (job.data.shouldFail) {
+      throw new Error(`boom-${job.data.seq}`);
+    }
+    completed.push(job.data.seq);
+    return `ok-${job.data.seq}`;
+  };
+
+  const ordered = withOrdering(processor, { store, requeueDelayMs: 2 });
+
+  const jobs = Array.from({ length: 8 }, (_, idx) => ({
+    id: `err-msg-${idx}`,
+    data: {
+      userId: 'user-error-recovery',
+      seq: idx,
+      shouldFail: idx === 1 || idx === 4,
+      providerTimestamp: 20000 + idx * 10,
+      whatsappMessageId: `err-msg-${idx}`,
+    },
+    timestamp: 20000 + idx * 10,
+  }));
+
+  const settled = await Promise.allSettled(jobs.map((job) => ordered(job)));
+
+  assert.equal(settled[1].status, 'rejected');
+  assert.match(settled[1].reason.message, /boom-1/);
+  assert.equal(settled[4].status, 'rejected');
+  assert.match(settled[4].reason.message, /boom-4/);
+  assert.deepEqual(completed, [0, 2, 3, 5, 6, 7]);
+  // Verify lock is fully released after all jobs finish
+  assert.equal(store.tryAcquire('user-error-recovery', 'probe-owner'), true);
+});
+
+test('withOrdering handles 20 concurrent simulated users with zero deadlocks and strict per-user FIFO', async () => {
+  const store = createInMemoryOrderingStore();
+  const userCount = 20;
+  const msgsPerUser = 5;
+
+  const perUserOrder = new Map();
+  const perUserActive = new Map();
+  let globalActive = 0;
+  let maxGlobalActive = 0;
+
+  const processor = async (job) => {
+    const uid = job.data.userId;
+    const currentForUser = (perUserActive.get(uid) || 0) + 1;
+    perUserActive.set(uid, currentForUser);
+    assert.equal(currentForUser, 1, `concurrent execution detected for ${uid}`);
+
+    globalActive += 1;
+    maxGlobalActive = Math.max(maxGlobalActive, globalActive);
+
+    await new Promise((resolve) => setTimeout(resolve, 4 + ((job.data.userIndex + job.data.seq) % 5)));
+
+    if (!perUserOrder.has(uid)) perUserOrder.set(uid, []);
+    perUserOrder.get(uid).push(job.data.seq);
+
+    globalActive -= 1;
+    perUserActive.set(uid, currentForUser - 1);
+    return `${uid}:${job.data.seq}`;
+  };
+
+  const ordered = withOrdering(processor, { store, requeueDelayMs: 2 });
+
+  const allPromises = [];
+  for (let seq = 0; seq < msgsPerUser; seq += 1) {
+    for (let u = 0; u < userCount; u += 1) {
+      const uid = `sim-user-${u}`;
+      const job = {
+        id: `${uid}-msg-${seq}`,
+        data: {
+          userId: uid,
+          userIndex: u,
+          seq,
+          providerTimestamp: 30000 + seq * 100,
+          whatsappMessageId: `${uid}-msg-${seq}`,
+        },
+        timestamp: 30000 + seq * 100,
+      };
+      allPromises.push(ordered(job));
+    }
+  }
+
+  const results = await Promise.all(allPromises);
+  assert.equal(results.length, userCount * msgsPerUser);
+  assert.ok(maxGlobalActive > 1, `expected distinct users to execute concurrently (maxGlobalActive=${maxGlobalActive})`);
+
+  for (let u = 0; u < userCount; u += 1) {
+    const uid = `sim-user-${u}`;
+    assert.deepEqual(perUserOrder.get(uid), [0, 1, 2, 3, 4], `FIFO violation for ${uid}`);
+    assert.equal(store.tryAcquire(uid, 'final-probe'), true, `lock leaked for ${uid}`);
+  }
+});
+
