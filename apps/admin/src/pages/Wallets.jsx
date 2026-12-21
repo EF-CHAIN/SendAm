@@ -5,6 +5,7 @@ import { useListQuery } from '@/lib/useListQuery';
 import { formatDate } from '@shared/formatDate';
 import DataTable from '@/components/DataTable';
 import Loader from '@shared/Loader';
+import ExplorerLink from '@shared/ExplorerLink';
 import Pagination from '@/components/Pagination';
 import FilterBar from '@/components/FilterBar';
 import { normalizeError } from '@shared/normalizeError.js';
@@ -223,13 +224,32 @@ export default function Wallets() {
       header: 'Public Key',
       render: (row) => {
         const wid = row._id || row.id;
-        const label = row.publicKey ? `${row.publicKey.substring(0, 12)}...${row.publicKey.substring(row.publicKey.length - 4)}` : '—';
-        return wid && row.publicKey ? (
-          <Link to={`/wallets/${wid}`} className="font-mono text-xs bg-gray-100 px-2 py-1 rounded text-primary hover:underline">
-            {label}
-          </Link>
-        ) : (
-          <span className="font-mono text-xs bg-gray-100 px-2 py-1 rounded text-gray-600">{label}</span>
+        const label = row.publicKey
+          ? `${row.publicKey.substring(0, 12)}...${row.publicKey.substring(row.publicKey.length - 4)}`
+          : '—';
+        if (!row.publicKey) {
+          return <span className="font-mono text-xs bg-gray-100 px-2 py-1 rounded text-gray-600">{label}</span>;
+        }
+        return (
+          <div className="inline-flex items-center gap-2 flex-wrap">
+            {wid ? (
+              <Link to={`/wallets/${wid}`} className="font-mono text-xs bg-gray-100 px-2 py-1 rounded text-primary hover:underline">
+                {label}
+              </Link>
+            ) : (
+              <span className="font-mono text-xs bg-gray-100 px-2 py-1 rounded text-gray-600">
+                {label}
+              </span>
+            )}
+            <ExplorerLink
+              kind="account"
+              id={row.publicKey}
+              network={row.network || import.meta.env?.VITE_STELLAR_NETWORK}
+              className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+            >
+              <span>Explorer</span>
+            </ExplorerLink>
+          </div>
         );
       },
     },

@@ -264,11 +264,18 @@ All data routes (`/stats`, `/users`, `/wallets`, `/transactions`) require a vali
 
 ## Environment Variables
 
-Create `apps/admin/.env`:
+Create `apps/admin/.env` (copy from `apps/admin/.env.example`):
 
 ```env
 VITE_API_BASE_URL=http://localhost:3002/api
+VITE_USE_MSW=false
+VITE_STELLAR_NETWORK=testnet
 ```
+
+- `VITE_STELLAR_NETWORK`: Controls which Stellar network (`testnet` or `public`) is targeted by
+  Stellar.Expert and Horizon deep-links in transaction details, PDF receipts, and wallets when a
+  record does not carry an explicit network. Defaults safely to `testnet`; only `public` or
+  `mainnet` select Stellar mainnet.
 
 ### API vs Mock Mode
 

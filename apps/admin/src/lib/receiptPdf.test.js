@@ -40,6 +40,37 @@ describe('receiptPdf generator', () => {
     expect(html).toContain('PENDING');
   });
 
+  it('defaults to a testnet explorer URL when no network or explorerUrl is given', () => {
+    const txWithoutNetwork = {
+      _id: 'tx_testnet_default',
+      txHash: 'hash_testnet_123',
+      amount: '25.00',
+      asset: 'XLM',
+      status: 'success',
+    };
+    const html = generateReceiptHtml(txWithoutNetwork);
+    const expectedEncoded = encodeURIComponent(
+      'https://stellar.expert/explorer/testnet/tx/hash_testnet_123'
+    );
+    expect(html).toContain(expectedEncoded);
+    expect(html).not.toContain(encodeURIComponent('https://stellar.expert/explorer/public/'));
+  });
+
+  it('uses a public explorer URL when network is explicitly public', () => {
+    const publicTx = {
+      _id: 'tx_public_explicit',
+      txHash: 'hash_public_456',
+      network: 'public',
+      amount: '50.00',
+      asset: 'USDC',
+      status: 'success',
+    };
+    const html = generateReceiptHtml(publicTx);
+    expect(html).toContain(
+      encodeURIComponent('https://stellar.expert/explorer/public/tx/hash_public_456')
+    );
+  });
+
   it('exports receipt PDF via new window print dialog', () => {
     const mockDocument = {
       open: vi.fn(),

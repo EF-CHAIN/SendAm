@@ -224,3 +224,35 @@ describe('wallet reserve helpers', () => {
     expect(LOW_RESERVE_THRESHOLD_XLM).toBe(20);
   });
 });
+
+describe('Wallets explorer links', () => {
+  it('renders network-aware account explorer links in the public key column', async () => {
+    server.use(
+      http.get('*/api/admin/wallets', () => walletsResponse([
+        { _id: 'w1', publicKey: KEY_OK, network: 'stellar', userId: { phoneNumber: '+1' }, createdAt: '2026-01-01T00:00:00Z' },
+        { _id: 'w2', publicKey: KEY_LOW, network: 'public', userId: { phoneNumber: '+2' }, createdAt: '2026-01-01T00:00:00Z' },
+      ]))
+    );
+    renderPage();
+
+    await screen.findByRole('table');
+
+    const testnetLink = screen.getByRole('link', {
+      name: /view account on stellar\.expert \(testnet\)/i,
+    });
+    expect(testnetLink).toHaveAttribute(
+      'href',
+      `https://stellar.expert/explorer/testnet/account/${KEY_OK}`
+    );
+    expect(testnetLink).toHaveAttribute('target', '_blank');
+    expect(testnetLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+    const publicLink = screen.getByRole('link', {
+      name: /view account on stellar\.expert \(public\)/i,
+    });
+    expect(publicLink).toHaveAttribute(
+      'href',
+      `https://stellar.expert/explorer/public/account/${KEY_LOW}`
+    );
+  });
+});

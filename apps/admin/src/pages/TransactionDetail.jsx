@@ -8,8 +8,10 @@ import StatusBadge from '@/components/StatusBadge';
 import PayoutStatusBadge from '@/components/PayoutStatusBadge';
 import PaymentPathVisualizer from '@/components/PaymentPathVisualizer';
 import Loader from '@shared/Loader';
+import ExplorerLink from '@shared/ExplorerLink';
+import { explorerUrl, horizonUrl, normalizeNetwork } from '@shared/stellarExplorer';
 import { exportReceiptPdf } from '@/lib/receiptPdf';
-import { Download, FileCode, ExternalLink } from 'lucide-react';
+import { Download, FileCode } from 'lucide-react';
 
 // @stellar/stellar-sdk (~900 KB) is only needed once an operator opens the decoder,
 // so keep it out of the TransactionDetail route chunk.
@@ -211,21 +213,26 @@ export default function TransactionDetail() {
     tx.txEnvelope ||
     '';
 
-  const isTestnet =
-    tx.network === 'testnet' ||
-    tx.metadata?.network === 'testnet' ||
-    (typeof tx.explorerUrl === 'string' && tx.explorerUrl.includes('testnet')) ||
-    import.meta.env?.VITE_STELLAR_NETWORK === 'testnet';
+  const inferNetworkFromExplorerUrl = (url) => {
+    if (typeof url !== 'string') return undefined;
+    if (url.includes('/explorer/public/')) return 'public';
+    if (url.includes('/explorer/testnet/')) return 'testnet';
+    return undefined;
+  };
 
-  const networkPath = isTestnet ? 'testnet' : 'public';
-  const horizonHost = isTestnet ? 'horizon-testnet.stellar.org' : 'horizon.stellar.org';
+  const resolvedNetwork = normalizeNetwork(
+    tx.network ||
+    tx.metadata?.network ||
+    inferNetworkFromExplorerUrl(tx.explorerUrl) ||
+    import.meta.env?.VITE_STELLAR_NETWORK
+  );
 
   const stellarExpertUrl = tx.txHash
-    ? `https://stellar.expert/explorer/${networkPath}/tx/${tx.txHash}`
+    ? explorerUrl({ network: resolvedNetwork, kind: 'tx', id: tx.txHash })
     : tx.explorerUrl || null;
 
-  const horizonUrl = tx.txHash
-    ? `https://${horizonHost}/transactions/${tx.txHash}`
+  const horizonTxUrl = tx.txHash
+    ? horizonUrl({ network: resolvedNetwork, kind: 'tx', id: tx.txHash })
     : null;
 
   return (
@@ -249,28 +256,27 @@ export default function TransactionDetail() {
 
         <div className="flex flex-wrap items-center gap-3">
           {stellarExpertUrl && (
-            <a
+            <ExplorerLink
+              network={resolvedNetwork}
+              kind="tx"
+              id={tx.txHash}
               href={stellarExpertUrl}
-              target="_blank"
-              rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs sm:text-sm font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg shadow-sm hover:bg-slate-50 transition"
-              aria-label="View on Stellar.Expert"
             >
-              <ExternalLink className="w-4 h-4 text-slate-500" />
               <span>View on Stellar.Expert</span>
-            </a>
+            </ExplorerLink>
           )}
-          {horizonUrl && (
-            <a
-              href={horizonUrl}
-              target="_blank"
-              rel="noopener noreferrer"
+          {horizonTxUrl && (
+            <ExplorerLink
+              network={resolvedNetwork}
+              provider="horizon"
+              kind="tx"
+              id={tx.txHash}
+              href={horizonTxUrl}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs sm:text-sm font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg shadow-sm hover:bg-slate-50 transition"
-              aria-label="View Horizon JSON"
             >
-              <ExternalLink className="w-4 h-4 text-slate-500" />
               <span>View Horizon JSON</span>
-            </a>
+            </ExplorerLink>
           )}
           <button
             type="button"
@@ -317,31 +323,24 @@ export default function TransactionDetail() {
           <Field label="Explorer">
             <div className="flex flex-wrap items-center gap-2">
               {stellarExpertUrl ? (
-                <a
+                <ExplorerLink
+                  network={resolvedNetwork}
+                  kind="tx"
+                  id={tx.txHash}
                   href={stellarExpertUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-primary hover:underline break-all"
-                  aria-label="View on Stellar.Expert"
-                >
-                  <span>Stellar.Expert ({networkPath})</span>
-                  <ExternalLink className="w-3.5 h-3.5 flex-shrink-0" />
-                </a>
+                />
               ) : null}
-              {stellarExpertUrl && horizonUrl ? <span className="text-gray-300 dark:text-slate-600">·</span> : null}
-              {horizonUrl ? (
-                <a
-                  href={horizonUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-primary hover:underline break-all"
-                  aria-label="View Horizon JSON"
-                >
-                  <span>Horizon API</span>
-                  <ExternalLink className="w-3.5 h-3.5 flex-shrink-0" />
-                </a>
+              {stellarExpertUrl && horizonTxUrl ? <span className="text-gray-300 dark:text-slate-600">·</span> : null}
+              {horizonTxUrl ? (
+                <ExplorerLink
+                  network={resolvedNetwork}
+                  provider="horizon"
+                  kind="tx"
+                  id={tx.txHash}
+                  href={horizonTxUrl}
+                />
               ) : null}
-              {!stellarExpertUrl && !horizonUrl && <span className="text-gray-400">—</span>}
+              {!stellarExpertUrl && !horizonTxUrl && <span className="text-gray-400">—</span>}
             </div>
           </Field>
         </dl>
@@ -458,9 +457,6 @@ export default function TransactionDetail() {
             <ol className="space-y-3 border-l-2 border-gray-200 dark:border-slate-700 pl-4" aria-label="Transfer event timeline">
               {timelineEvents.map((event) => {
                 const eventTxHash = event.payload?.txHash;
-                const eventExplorerUrl = eventTxHash
-                  ? `https://stellar.expert/explorer/${networkPath}/tx/${eventTxHash}`
-                  : null;
                 return (
                   <li key={event.id || `${event.eventType}-${event.createdAt}`} className="text-sm">
                     <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -473,16 +469,15 @@ export default function TransactionDetail() {
                     </div>
                     <div className="mt-0.5 flex flex-wrap items-center gap-3 text-xs text-gray-600 dark:text-gray-400">
                       {event.actorType && <span>Actor: {event.actorType}</span>}
-                      {eventExplorerUrl && (
-                        <a
-                          href={eventExplorerUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                      {eventTxHash && (
+                        <ExplorerLink
+                          kind="tx"
+                          id={eventTxHash}
+                          network={resolvedNetwork}
                           className="inline-flex items-center gap-1 text-primary hover:underline font-medium"
                         >
                           <span>View on Stellar.Expert</span>
-                          <ExternalLink className="w-3 h-3" aria-hidden="true" />
-                        </a>
+                        </ExplorerLink>
                       )}
                     </div>
                   </li>

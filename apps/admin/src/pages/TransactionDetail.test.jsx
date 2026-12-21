@@ -99,6 +99,63 @@ describe('TransactionDetail Component - Explorer Deep Links', () => {
       'https://horizon.stellar.org/transactions/9876543210fedcba9876543210fedcba9876543210fedcba9876543210fedcba'
     );
   });
+
+  it('defaults to testnet explorer and Horizon links when network and VITE_STELLAR_NETWORK are unset', async () => {
+    vi.stubEnv('VITE_STELLAR_NETWORK', '');
+    try {
+      vi.spyOn(adminApi, 'getAdminTransaction').mockResolvedValueOnce({
+        data: {
+          _id: 'tx_no_net_1',
+          txHash: '1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff',
+          status: 'completed',
+          amount: '15.00',
+          asset: 'XLM',
+          type: 'transfer',
+          createdAt: '2026-10-20T10:00:00Z',
+        },
+      });
+
+      render(
+        <MemoryRouter initialEntries={['/transactions/tx_no_net_1']}>
+          <Routes>
+            <Route path="/transactions/:id" element={<TransactionDetail />} />
+          </Routes>
+        </MemoryRouter>
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('Transaction Detail')).toBeInTheDocument();
+      });
+
+      const stellarExpertLinks = screen.getAllByRole('link', {
+        name: /view on stellar\.expert \(testnet\)/i,
+      });
+      expect(stellarExpertLinks.length).toBeGreaterThan(0);
+      expect(
+        stellarExpertLinks.some(
+          (link) =>
+            link.getAttribute('href') ===
+            'https://stellar.expert/explorer/testnet/tx/1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff'
+        )
+      ).toBe(true);
+      for (const link of stellarExpertLinks) {
+        expect(link.getAttribute('href')).toMatch(/^https:\/\/stellar\.expert\/explorer\/testnet\/tx\//);
+      }
+
+      const horizonLinks = screen.getAllByRole('link', {
+        name: /view horizon json \(testnet\)/i,
+      });
+      expect(horizonLinks.length).toBeGreaterThan(0);
+      for (const link of horizonLinks) {
+        expect(link).toHaveAttribute(
+          'href',
+          'https://horizon-testnet.stellar.org/transactions/1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff'
+        );
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });
 
 describe('TransactionDetail Event Timeline', () => {

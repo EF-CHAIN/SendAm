@@ -3,6 +3,8 @@
  * Provides branded, downloadable PDF transaction receipts for operators and customers.
  */
 
+import { explorerUrl as buildExplorerUrl } from '@shared/stellarExplorer';
+
 /**
  * Escape HTML special characters for safe inclusion in generated HTML.
  */
@@ -34,7 +36,11 @@ export function generateReceiptHtml(tx) {
   const recipientPhone = tx.recipientPhoneNumber || tx.destination || 'N/A';
   const rail = (tx.rail || 'Stellar Network').toUpperCase();
   const type = (tx.type || 'Transfer').toUpperCase();
-  const explorerUrl = tx.explorerUrl || (tx.txHash ? `https://stellar.expert/explorer/public/tx/${tx.txHash}` : '');
+  const resolvedNetwork = tx.network || tx.metadata?.network || import.meta.env?.VITE_STELLAR_NETWORK;
+  const explorerUrl =
+    tx.explorerUrl ||
+    (tx.txHash ? buildExplorerUrl({ network: resolvedNetwork, kind: 'tx', id: tx.txHash }) : '') ||
+    '';
   const verificationUrl = explorerUrl || `https://sendam.app/verify/${id}`;
   const qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=120x120&data=${encodeURIComponent(verificationUrl)}`;
 
