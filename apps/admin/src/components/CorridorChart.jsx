@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
+import { useState, useRef, useEffect, useMemo, useCallback, useId } from 'react';
 import { BarChart3 } from 'lucide-react';
 
 import './CorridorChart.css';
@@ -109,7 +109,10 @@ export default function CorridorChart({ data: propData, loading = false, title =
   const [selectedCorridor, setSelectedCorridor] = useState('ALL'); // 'ALL' | 'NGN' | 'KES' | 'GHS'
   const [hoveredPoint, setHoveredPoint] = useState(null);
   const [mousePos, setMousePos] = useState({ x: 0, y: 0, active: false });
+  const [showTable, setShowTable] = useState(false);
 
+  const summaryId = useId();
+  const tableId = useId();
   const canvasRef = useRef(null);
   const containerRef = useRef(null);
   const animationFrameRef = useRef(null);
@@ -163,6 +166,20 @@ export default function CorridorChart({ data: propData, loading = false, title =
     const avgTxSize = totalTxs > 0 ? Math.round(totalVolume / totalTxs) : 0;
     return { totalVolume, totalTxs, totalFees, avgTxSize };
   }, [chartData]);
+
+  // Accessible one-sentence summary for screen readers
+  const summaryText = useMemo(() => {
+    const corridorLabel = selectedCorridor === 'ALL' ? 'all corridors' : `${selectedCorridor} corridor`;
+    if (chartData.length === 0) {
+      return `No payment data available for ${corridorLabel} over the ${range} range.`;
+    }
+    const busiest = chartData.reduce(
+      (best, point) => (point.volume > best.volume ? point : best),
+      chartData[0]
+    );
+    const busiestLabel = busiest.fullLabel || busiest.label;
+    return `${range} range for ${corridorLabel}: $${totals.totalVolume.toLocaleString()} total volume across ${totals.totalTxs.toLocaleString()} transactions; busiest bucket was ${busiestLabel} ($${busiest.volume.toLocaleString()}).`;
+  }, [chartData, range, selectedCorridor, totals.totalVolume, totals.totalTxs]);
 
   // Canvas drawing routine
   const drawChart = useCallback(() => {
@@ -441,6 +458,16 @@ export default function CorridorChart({ data: propData, loading = false, title =
               </button>
             ))}
           </div>
+
+          <button
+            type="button"
+            onClick={() => setShowTable((prev) => !prev)}
+            aria-expanded={showTable}
+            aria-controls={tableId}
+            className="px-3 py-1.5 rounded-xl border border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50 transition-colors"
+          >
+            {showTable ? 'Hide data table' : 'Show data table'}
+          </button>
         </div>
       </div>
 
@@ -474,8 +501,13 @@ export default function CorridorChart({ data: propData, loading = false, title =
 
       {/* Canvas Area Container */}
       <div className="relative w-full h-[320px] select-none" aria-busy={isLoading} aria-label="Corridor chart">
+        <p id={summaryId} className="sr-only">
+          {summaryText}
+        </p>
         <canvas
           ref={canvasRef}
+          role="img"
+          aria-describedby={summaryId}
           onMouseMove={handleMouseMove}
           onMouseLeave={handleMouseLeave}
           onTouchMove={handleMouseMove}
@@ -546,6 +578,47 @@ export default function CorridorChart({ data: propData, loading = false, title =
           </div>
         )}
       </div>
+
+      {/* Accessible Data Table */}
+      {showTable && (
+        <div id={tableId} className="overflow-x-auto border-t border-gray-100 pt-4">
+          <table className="w-full text-xs text-left text-gray-700">
+            <caption className="sr-only">
+              {title} data for {selectedCorridor === 'ALL' ? 'all corridors' : `${selectedCorridor} corridor`} ({range})
+            </caption>
+            <thead>
+              <tr className="border-b border-gray-200 text-gray-600">
+                <th scope="col" className="py-2 pr-4 font-semibold">Bucket</th>
+                <th scope="col" className="py-2 pr-4 font-semibold">Volume (USD)</th>
+                <th scope="col" className="py-2 pr-4 font-semibold">Transactions</th>
+                <th scope="col" className="py-2 pr-4 font-semibold">Fees (USD)</th>
+                <th scope="col" className="py-2 font-semibold">Avg Latency</th>
+              </tr>
+            </thead>
+            <tbody>
+              {chartData.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="py-3 text-gray-500">
+                    No payment data available for this selection.
+                  </td>
+                </tr>
+              ) : (
+                chartData.map((point) => (
+                  <tr key={point.timestamp.toISOString()} className="border-b border-gray-100 last:border-0">
+                    <th scope="row" className="py-2 pr-4 font-medium text-gray-900 whitespace-nowrap">
+                      {point.fullLabel || point.label}
+                    </th>
+                    <td className="py-2 pr-4 font-mono">${point.volume.toLocaleString()}</td>
+                    <td className="py-2 pr-4 font-mono">{point.txCount.toLocaleString()}</td>
+                    <td className="py-2 pr-4 font-mono">${point.fees.toLocaleString()}</td>
+                    <td className="py-2 font-mono">{formatLatency(point.avgLatencyMs)}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       {/* Chart Legend */}
       <div className="flex items-center justify-center gap-6 pt-2 border-t border-gray-100 text-xs font-medium text-gray-600">

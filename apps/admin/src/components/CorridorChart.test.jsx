@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, act } from '@testing-library/react';
+import { render, screen, fireEvent, act, within } from '@testing-library/react';
+import { axe } from 'jest-axe';
 import CorridorChart, { generateSampleCorridorData, prepareCorridorData, formatLatency } from './CorridorChart';
 
 const now = new Date(2026, 9, 18, 12, 30);
@@ -138,5 +139,55 @@ describe('CorridorChart tooltip', () => {
     fireEvent.mouseLeave(canvas);
     expect(screen.queryByTestId('corridor-chart-tooltip')).not.toBeInTheDocument();
     widthSpy.mockRestore();
+  });
+});
+
+describe('CorridorChart accessibility', () => {
+  it('exposes role="img" and a one-sentence aria-describedby summary for a known dataset', () => {
+    render(<CorridorChart data={history} />);
+    const canvas = screen.getByRole('img', { name: 'Interactive Canvas Financial Chart' });
+    const summaryId = canvas.getAttribute('aria-describedby');
+    expect(summaryId).toBeTruthy();
+    const summary = document.getElementById(summaryId);
+    expect(summary).toHaveTextContent('7D range for all corridors');
+    expect(summary).toHaveTextContent('$200 total volume across 4 transactions');
+    expect(summary).toHaveTextContent('busiest bucket was');
+  });
+
+  it('describes empty data accurately instead of reporting zeros as data', () => {
+    render(<CorridorChart data={[]} />);
+    const canvas = screen.getByRole('img', { name: 'Interactive Canvas Financial Chart' });
+    const summary = document.getElementById(canvas.getAttribute('aria-describedby'));
+    expect(summary).toHaveTextContent('No payment data available for all corridors over the 7D range.');
+  });
+
+  it('toggles an accessible data table with caption and scope headers that updates with range', async () => {
+    const { container } = render(<CorridorChart data={history} />);
+    const toggle = screen.getByRole('button', { name: 'Show data table' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    const table = screen.getByRole('table');
+    expect(table.querySelector('caption')).toHaveTextContent('Corridor Volume & Fee Analytics data for all corridors (7D)');
+
+    const colHeaders = within(table).getAllByRole('columnheader');
+    expect(colHeaders.map((h) => h.textContent)).toEqual(['Bucket', 'Volume (USD)', 'Transactions', 'Fees (USD)', 'Avg Latency']);
+    colHeaders.forEach((h) => expect(h).toHaveAttribute('scope', 'col'));
+
+    const rowHeaders7D = within(table).getAllByRole('rowheader');
+    expect(rowHeaders7D).toHaveLength(7);
+    rowHeaders7D.forEach((h) => expect(h).toHaveAttribute('scope', 'row'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show 24H time range' }));
+    settle();
+    const rowHeaders24H = within(screen.getByRole('table')).getAllByRole('rowheader');
+    expect(rowHeaders24H).toHaveLength(24);
+    expect(screen.getByRole('table').querySelector('caption')).toHaveTextContent('(24H)');
+
+    vi.useRealTimers();
+    const results = await axe(container);
+    expect(results).toHaveNoViolations();
   });
 });
