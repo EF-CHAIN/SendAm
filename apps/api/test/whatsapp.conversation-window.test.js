@@ -199,6 +199,130 @@ test('without a configured fallback template, notifications keep the previous fr
   assert.equal(sent[0].text, 'Hello');
 });
 
+// ---- #1115: selectDeliveryMode ----------------------------------------------
+
+const PHONE = '+2348012345678';
+const NOW = Date.UTC(2026, 11, 21, 12, 0, 0);
+const SECOND = 1000;
+const DAY = 24 * 60 * 60 * SECOND;
+const noRedis = (phoneNumber, fallback) => tracker.resolveLastInboundAt(phoneNumber, fallback, { redis: null });
+const userPrisma = (user) => ({ user: { findUnique: async ({ where }) => (where.id === user?.id ? user : null) } });
+const modeFor = (elapsedMs, now = NOW) => tracker.selectDeliveryMode('u1', now, {
+  prisma: userPrisma({ id: 'u1', phoneNumber: PHONE, lastCustomerInteractionAt: new Date(NOW - elapsedMs) }),
+  resolveLastInboundAt: noRedis,
+});
+
+test('selectDeliveryMode switches to a template at exactly 24h00m00s', async () => {
+  const cases = [
+    ['just now', 0, 'freeform', 86400],
+    ['23h59m59s', DAY - SECOND, 'freeform', 1],
+    ['23h59m59.999s', DAY - 1, 'freeform', 1],
+    ['24h00m00s', DAY, 'template_required', 0],
+    ['24h00m01s', DAY + SECOND, 'template_required', 0],
+    ['5s in the future (clock skew)', -5 * SECOND, 'freeform', 86400],
+  ];
+  for (const [name, elapsedMs, mode, remainingSeconds] of cases) {
+    const result = await modeFor(elapsedMs);
+    assert.deepEqual(
+      { mode: result.mode, remainingSeconds: result.remainingSeconds },
+      { mode, remainingSeconds },
+      name
+    );
+    assert.equal(isWithinConversationWindow(NOW - elapsedMs, NOW), mode === 'freeform', name);
+  }
+  assert.equal((await modeFor(DAY - SECOND, new Date(NOW))).mode, 'freeform', 'now may be a Date');
+});
+
+test('selectDeliveryMode uses the most recent of Redis and the user row', async () => {
+  const redis = fakeRedis();
+  const resolveLastInboundAt = (phoneNumber, fallback) => tracker.resolveLastInboundAt(phoneNumber, fallback, { redis });
+  const select = (storedElapsed) => tracker.selectDeliveryMode('u1', NOW, {
+    prisma: userPrisma({ id: 'u1', phoneNumber: PHONE, lastCustomerInteractionAt: new Date(NOW - storedElapsed) }),
+    resolveLastInboundAt,
+  });
+
+  await tracker.setLastInboundAt(PHONE, { redis, now: NOW - 60 * SECOND });
+  assert.equal((await select(2 * DAY)).remainingSeconds, 86340);
+  await tracker.setLastInboundAt(PHONE, { redis, now: NOW - 2 * DAY });
+  assert.equal((await select(30 * SECOND)).remainingSeconds, 86370);
+});
+
+test('selectDeliveryMode requires a template when the last inbound is unknown', async () => {
+  const unknown = { mode: 'template_required', remainingSeconds: 0, lastInboundAt: null };
+  const failing = { user: { findUnique: async () => { throw new Error('database offline'); } } };
+  for (const [userId, prisma] of [
+    ['missing', userPrisma(null)],
+    ['u1', userPrisma({ id: 'u1', phoneNumber: PHONE, lastCustomerInteractionAt: null })],
+    ['u1', failing],
+    [null, failing],
+  ]) {
+    assert.deepEqual(await tracker.selectDeliveryMode(userId, NOW, { prisma, resolveLastInboundAt: noRedis }), unknown);
+  }
+});
+
+test('selectDeliveryMode ignores a user row that belongs to a different number', async () => {
+  const result = await tracker.selectDeliveryMode('u1', NOW, {
+    phoneNumber: '+254700000000',
+    prisma: userPrisma({ id: 'u1', phoneNumber: PHONE, lastCustomerInteractionAt: new Date(NOW) }),
+    resolveLastInboundAt: noRedis,
+  });
+  assert.equal(result.mode, 'template_required');
+});
+
+// Durable notification types go through the outbox when sent free-form.
+const dispatch = async (t, elapsedMs) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  const posts = [];
+  const rows = [];
+  const result = await sendTextMessage(PHONE, 'You received 10 USDC.\nRef: abc', {
+    messageTransport: 'meta',
+    prisma: {
+      ...userPrisma({ id: 'u1', phoneNumber: PHONE, lastCustomerInteractionAt: new Date(NOW - elapsedMs) }),
+      notification: {
+        create: async ({ data }) => { rows.push({ id: 'n1', ...data }); return rows.at(-1); },
+        update: async ({ data }) => Object.assign(rows[0], data),
+        updateMany: async ({ data }) => { rows[0].status = data.status; return { count: 1 }; },
+      },
+    },
+    axiosImpl: {
+      post: async (_url, payload) => { posts.push(payload); return { status: 200, data: { messages: [{ id: 'wamid.1' }] } }; },
+    },
+    notification: { userId: 'u1', type: 'deposit_received', referenceType: 'transaction', referenceId: 'tx1' },
+    fallbackTemplateName: 'sendam_notification',
+    fallbackTemplateLanguage: 'en',
+    resolveLastInboundAt: noRedis,
+  });
+  return { posts, rows, result };
+};
+
+test('outbox dispatch at 23h59m59s is free-form, even with Redis down', async (t) => {
+  const { posts, rows, result } = await dispatch(t, DAY - SECOND);
+  assert.equal(result.outcome, 'accepted');
+  assert.equal(result.template, undefined);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].type, 'text');
+  assert.equal(posts[0].text.body, 'You received 10 USDC.\nRef: abc');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, 'sent');
+});
+
+test('outbox dispatch at 24h00m00s sends only the approved template', async (t) => {
+  const { posts, rows, result } = await dispatch(t, DAY);
+  assert.equal(result.outcome, 'accepted');
+  assert.equal(result.template, 'sendam_notification');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].type, 'template');
+  assert.equal(posts[0].text, undefined);
+  assert.deepEqual(posts[0].template, {
+    name: 'sendam_notification',
+    language: { code: 'en' },
+    components: [{ type: 'body', parameters: [{ type: 'text', text: 'You received 10 USDC. Ref: abc' }] }],
+  });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, 'sent');
+  assert.equal(rows[0].providerMessageId, 'wamid.1');
+});
+
 test('fallback template parameter has no newlines or tabs and is length-capped', () => {
   const { buildFallbackTemplateComponents } = require('../src/services/whatsapp.service');
   const [component] = buildFallbackTemplateComponents(`line one\n\tline     two ${'x'.repeat(2000)}`);

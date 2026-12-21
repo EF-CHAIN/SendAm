@@ -43,6 +43,7 @@ stubModule(srcPath('queues/queue.service'), {
   },
 });
 stubModule(srcPath('services/whatsappWindowTracker'), {
+  ...require('../src/services/whatsappWindowTracker'),
   CONVERSATION_WINDOW_MS: 24 * 60 * 60 * 1000,
   isWithinConversationWindow: (at) => Boolean(at) && Date.now() - new Date(at).getTime() < 24 * 60 * 60 * 1000,
   resolveLastInboundAt: async () => stubState.lastInboundAt,
