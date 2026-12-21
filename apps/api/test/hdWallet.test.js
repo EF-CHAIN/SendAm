@@ -181,5 +181,134 @@ describe('Deterministic Key Derivation (BIP-44 / SLIP-0010 / SEP-0005) (#966)', 
       assert.throws(() => hd.mnemonicToSeed(''), /TypeError/);
       assert.throws(() => hd.mnemonicToSeed(null), /TypeError/);
     });
+
+    test('derives canonical SEP-0005 boundary keypairs for indices 0, 1, and 2^31 - 1', () => {
+      const mnemonic = 'illness spike retreat truth genius clock brain pass fit cave bargain toe';
+      const seedHex =
+        'e4a5a632e70943ae7f07659df1332160937fad82587216a4c64315a0fb39497ee4a01f76ddab4cba68147977f3a147b6ad584c41808e8238a07f6cc4b582f186';
+      const maxIndex = 2 ** 31 - 1; // 2147483647 (0x7fffffff)
+
+      assert.equal(hd.MAX_ACCOUNT_INDEX, maxIndex);
+
+      const expectedBoundaries = [
+        {
+          index: 0,
+          publicKey: 'GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6',
+          secret: 'SBGWSG6BTNCKCOB3DIFBGCVMUPQFYPA2G4O34RMTB343OYPXU5DJDVMN',
+        },
+        {
+          index: 1,
+          publicKey: 'GBAW5XGWORWVFE2XTJYDTLDHXTY2Q2MO73HYCGB3XMFMQ562Q2W2GJQX',
+          secret: 'SCEPFFWGAG5P2VX5DHIYK3XEMZYLTYWIPWYEKXFHSK25RVMIUNJ7CTIS',
+        },
+        {
+          index: maxIndex,
+          publicKey: 'GDFBFRFJ32FAS747QDP3IQBL4JQHJNSVPUYDD2VL74GY7XIPFPX4CNS4',
+          secret: 'SASBZQXVQJCOIVGW5NHMFJZ7ZDASQAIG6EYNMJWOEKAUSVKEI4LKUDDW',
+        },
+      ];
+
+      for (const expected of expectedBoundaries) {
+        const fromSeed = hd.deriveStellarKeypair(seedHex, expected.index);
+        const fromMnemonic = hd.deriveFromMnemonic(mnemonic, '', expected.index);
+
+        assert.equal(fromSeed.publicKey(), expected.publicKey);
+        assert.equal(fromSeed.secret(), expected.secret);
+        assert.equal(fromMnemonic.publicKey(), expected.publicKey);
+        assert.equal(fromMnemonic.secret(), expected.secret);
+        assert.equal(
+          Buffer.compare(fromSeed.rawPublicKey(), fromMnemonic.rawPublicKey()),
+          0,
+          `Raw public key bytes must match for index ${expected.index}`
+        );
+      }
+
+      // Hardened suffixes (', h, H) must yield identical nodes for boundary index 2^31 - 1
+      const nodeQuote = hd.derivePath(seedHex, `m/44'/148'/${maxIndex}'`);
+      const nodeLowerH = hd.derivePath(seedHex, `m/44h/148h/${maxIndex}h`);
+      const nodeUpperH = hd.derivePath(seedHex, `m/44H/148H/${maxIndex}H`);
+      assert.equal(Buffer.compare(nodeQuote.key, nodeLowerH.key), 0);
+      assert.equal(Buffer.compare(nodeQuote.key, nodeUpperH.key), 0);
+    });
+
+    test('rejects out-of-range (>= 2^31), NaN, Infinity, negative, and malformed indices/paths', () => {
+      const seed = Buffer.alloc(64, 0xcc);
+      const overflowIndex = 2 ** 31; // 2147483648 (0x80000000)
+
+      // Out-of-range account indices must fail closed instead of colliding with index 0
+      assert.throws(() => hd.deriveStellarKeypair(seed, overflowIndex), RangeError);
+      assert.throws(() => hd.deriveStellarKeypair(seed, 0xffffffff), RangeError);
+      assert.throws(() => hd.deriveStellarKeypair(seed, Number.MAX_SAFE_INTEGER), RangeError);
+
+      // Non-integer / non-finite / negative account indices
+      for (const invalidIndex of [-1, -2147483648, 0.5, NaN, Infinity, -Infinity, null, '1', {}]) {
+        assert.throws(() => hd.deriveStellarKeypair(seed, invalidIndex), TypeError);
+      }
+
+      // Out-of-range and malformed derivation paths
+      assert.throws(() => hd.derivePath(seed, `m/44'/148'/${overflowIndex}'`), RangeError);
+      assert.throws(() => hd.derivePath(seed, "m/44'/148'/-1'"), /Invalid path segment/);
+      assert.throws(() => hd.derivePath(seed, "m/44'/148'/0abc'"), /Invalid path segment/);
+      assert.throws(() => hd.derivePath(seed, "m/44'/148'/1.5'"), /Invalid path segment/);
+      assert.throws(() => hd.derivePath(seed, "m/44'/148'/'"), /Invalid path segment/);
+      assert.throws(() => hd.derivePath(seed, "m//44'/148'/0'"), /Invalid derivation path/);
+      assert.throws(() => hd.derivePath(seed, "m/44'/148'/0'/"), /Invalid derivation path/);
+
+      // Child index overflow above uint32 max
+      const master = hd.deriveMasterKey(seed);
+      assert.throws(() => hd.deriveChildKey(master, 0x100000000), RangeError);
+      assert.throws(() => hd.deriveChildKey(master, -1), TypeError);
+      assert.throws(() => hd.deriveChildKey(master, 1.25), TypeError);
+    });
+
+    test('never writes mnemonic phrases, raw seeds, or secrets to console or error messages', () => {
+      const mnemonic = 'illness spike retreat truth genius clock brain pass fit cave bargain toe';
+      const seedHex =
+        'e4a5a632e70943ae7f07659df1332160937fad82587216a4c64315a0fb39497ee4a01f76ddab4cba68147977f3a147b6ad584c41808e8238a07f6cc4b582f186';
+      const logged = [];
+      const methods = ['log', 'info', 'warn', 'error', 'debug'];
+      const originals = Object.fromEntries(methods.map((m) => [m, console[m]]));
+
+      for (const method of methods) {
+        console[method] = (...args) => {
+          logged.push(args.map((arg) => String(arg)).join(' '));
+        };
+      }
+
+      try {
+        const kp0 = hd.deriveFromMnemonic(mnemonic, 'secret-passphrase', 0);
+        const kpMax = hd.deriveStellarKeypair(seedHex, hd.MAX_ACCOUNT_INDEX);
+        assert.ok(kp0.publicKey().startsWith('G'));
+        assert.ok(kpMax.publicKey().startsWith('G'));
+
+        // Trigger validation error paths and verify sensitive material is never echoed
+        const errorMessages = [];
+        for (const fn of [
+          () => hd.deriveStellarKeypair(seedHex, -1),
+          () => hd.deriveStellarKeypair(seedHex, 2 ** 31),
+          () => hd.derivePath(seedHex, "m/44'/148'/0"),
+          () => hd.normalizeSeed('deadbeef'),
+        ]) {
+          try {
+            fn();
+          } catch (err) {
+            errorMessages.push(err.message);
+          }
+        }
+
+        const combined = [...logged, ...errorMessages].join('\n');
+        assert.equal(logged.length, 0, 'hdWallet operations must not emit console output');
+        assert.ok(!combined.includes(mnemonic), 'Mnemonic must never appear in logs or errors');
+        assert.ok(!combined.includes('illness spike'), 'Mnemonic words must never appear in logs or errors');
+        assert.ok(!combined.includes(seedHex), 'Raw hex seed must never appear in logs or errors');
+        assert.ok(!combined.includes('deadbeef'), 'Invalid seed material must never appear in errors');
+        assert.ok(!combined.includes(kp0.secret()), 'Derived secret key must never appear in logs or errors');
+        assert.ok(!combined.includes(kpMax.secret()), 'Derived secret key must never appear in logs or errors');
+      } finally {
+        for (const method of methods) {
+          console[method] = originals[method];
+        }
+      }
+    });
   });
 });
