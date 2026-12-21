@@ -102,6 +102,35 @@ const verifyWalletDecryptability = async (client, decrypt) => {
   return { checked, sampleSize: result.rows.length };
 };
 
+const verifyLedgerBalance = async (client) => {
+  const tableCheck = await client.query(
+    "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'LedgerEntry') AS exists"
+  );
+  if (!tableCheck.rows[0]?.exists) {
+    return { checked: false, balanced: true, totalEntries: 0, imbalance: 0, reason: 'LedgerEntry table not present' };
+  }
+  const result = await client.query(
+    'SELECT count(*)::int AS "totalEntries", COALESCE(SUM(CASE WHEN direction = \'debit\' THEN amount::numeric WHEN direction = \'credit\' THEN -amount::numeric ELSE amount::numeric END), 0)::double precision AS "imbalance" FROM "LedgerEntry"'
+  );
+  const totalEntries = Number(result.rows[0]?.totalEntries || 0);
+  const imbalance = Number(result.rows[0]?.imbalance || 0);
+  const balanced = Math.abs(imbalance) < 1e-6;
+  return { checked: true, balanced, totalEntries, imbalance };
+};
+
+const buildDrillReport = ({
+  durationMs,
+  tableCounts,
+  ledgerBalanced,
+  extra = {},
+}) => ({
+  ...extra,
+  durationMs: Math.max(0, Number(durationMs) || 0),
+  tableCounts: { ...tableCounts },
+  ledgerBalanced: Boolean(ledgerBalanced),
+  passed: Boolean(ledgerBalanced),
+});
+
 const runRestoreDrill = async ({
   env = process.env,
   now,
@@ -127,24 +156,46 @@ const runRestoreDrill = async ({
   try {
     await client.connect();
     const counts = await queryRepresentativeCounts(client);
+    const ledger = await verifyLedgerBalance(client);
     const walletDecrypt = await verifyWalletDecryptability(client, decrypt || require('../src/services/crypto.service').decrypt);
     const queue = await validateRedisQueue({ redisUrl: env.REDIS_URL || env.UPSTASH_REDIS_URL, maxAgeMinutes: queueMaxAgeMinutes, redisFactory });
     const finishedAt = now || new Date();
+    const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime());
     const rtoMinutes = Math.max(1, minutesBetween(finishedAt, startedAt));
     if (rtoMinutes > rtoObjectiveMinutes) throw new Error(`Restore drill RTO ${rtoMinutes} minutes exceeds ${rtoObjectiveMinutes} minute objective`);
-    return {
-      event: 'restore_drill_passed',
-      backupId: metadata.backupId,
-      backupCompletedAt: freshness.backupCompletedAt,
-      rpoMinutes: freshness.rpoMinutes,
-      rtoMinutes,
-      rtoObjectiveMinutes,
-      schema,
-      representativeCounts: counts,
-      walletDecrypt,
-      queue,
-      evidenceRedacted: true,
-    };
+    if (!ledger.balanced) {
+      const error = new Error(`Double-entry ledger verification failed: imbalance=${ledger.imbalance}`);
+      error.report = buildDrillReport({
+        durationMs,
+        tableCounts: counts,
+        ledgerBalanced: false,
+        extra: {
+          event: 'restore_drill_failed',
+          backupId: metadata.backupId,
+          ledger,
+        },
+      });
+      throw error;
+    }
+    return buildDrillReport({
+      durationMs,
+      tableCounts: counts,
+      ledgerBalanced: ledger.balanced,
+      extra: {
+        event: 'restore_drill_passed',
+        backupId: metadata.backupId,
+        backupCompletedAt: freshness.backupCompletedAt,
+        rpoMinutes: freshness.rpoMinutes,
+        rtoMinutes,
+        rtoObjectiveMinutes,
+        schema,
+        representativeCounts: counts,
+        ledger,
+        walletDecrypt,
+        queue,
+        evidenceRedacted: true,
+      },
+    });
   } finally {
     await client.end().catch(() => {});
   }
@@ -155,7 +206,10 @@ const run = async () => {
     const result = await runRestoreDrill();
     console.log(JSON.stringify(result));
   } catch (error) {
-    console.error(JSON.stringify({ event: 'restore_drill_failed', error: error.message }));
+    const payload = error.report
+      ? { ...error.report, error: error.message }
+      : { event: 'restore_drill_failed', passed: false, error: error.message };
+    console.error(JSON.stringify(payload));
     process.exitCode = 1;
   }
 };
@@ -167,5 +221,7 @@ module.exports = {
   validateBackupFreshness,
   readBackupMetadata,
   validateRedisQueue,
+  verifyLedgerBalance,
+  buildDrillReport,
   DEFAULT_MAX_BACKUP_AGE_MINUTES,
 };

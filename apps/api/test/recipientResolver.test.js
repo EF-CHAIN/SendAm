@@ -85,3 +85,57 @@ test('equivalent non-canonical phone format (08012345678) resolves to canonical 
   assert.deepEqual(result, { destination: WALLET_ACCOUNT, label: VALID_PHONE });
 });
 
+test('provision: false performs read-only lookup and does not create a wallet for unknown phone', async () => {
+  let createCalled = false;
+  const prisma = {
+    alias: { findUnique: async () => null },
+    user: { findUnique: async () => null },
+    wallet: { findFirst: async () => null },
+  };
+  const resolve = createRecipientResolver({
+    prisma,
+    walletService: {
+      createOrGetWallet: async () => {
+        createCalled = true;
+        return { publicKey: WALLET_ACCOUNT };
+      },
+    },
+    provision: false,
+  });
+
+  const result = await resolve(user, VALID_PHONE);
+  assert.equal(createCalled, false);
+  assert.deepEqual(result, {
+    destination: null,
+    recipientPhoneNumber: VALID_PHONE,
+    label: VALID_PHONE,
+  });
+});
+
+test('provision: false returns existing wallet read-only without calling createOrGetWallet', async () => {
+  let createCalled = false;
+  const prisma = {
+    alias: { findUnique: async () => null },
+    user: { findUnique: async () => ({ id: 'u_existing' }) },
+    wallet: { findFirst: async () => ({ publicKey: WALLET_ACCOUNT_2 }) },
+  };
+  const resolve = createRecipientResolver({
+    prisma,
+    walletService: {
+      createOrGetWallet: async () => {
+        createCalled = true;
+        return { publicKey: WALLET_ACCOUNT };
+      },
+    },
+    provision: false,
+  });
+
+  const result = await resolve(user, VALID_PHONE_2);
+  assert.equal(createCalled, false);
+  assert.deepEqual(result, {
+    destination: WALLET_ACCOUNT_2,
+    recipientPhoneNumber: VALID_PHONE_2,
+    label: VALID_PHONE_2,
+  });
+});
+

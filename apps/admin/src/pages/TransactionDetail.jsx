@@ -5,6 +5,7 @@ import { getAdminTransaction } from '@/lib/adminApi';
 import { formatDate } from '@shared/formatDate';
 import { formatAmountSafe } from '@shared/formatCurrency.js';
 import StatusBadge from '@/components/StatusBadge';
+import PayoutStatusBadge from '@/components/PayoutStatusBadge';
 import PaymentPathVisualizer from '@/components/PaymentPathVisualizer';
 import Loader from '@shared/Loader';
 import { exportReceiptPdf } from '@/lib/receiptPdf';
@@ -339,6 +340,33 @@ export default function TransactionDetail() {
           <Field label="Recipient Phone" value={tx.recipientPhoneNumber} />
         </dl>
 
+        {/* Payout */}
+        <div className="px-4 py-3 bg-gray-50 dark:bg-slate-800/60 border-t border-b border-gray-200 dark:border-slate-800">
+          <h2 className="text-sm font-semibold text-gray-700 dark:text-gray-300">Payout</h2>
+        </div>
+        <dl className="divide-y divide-gray-100 dark:divide-slate-800 px-4">
+          {tx.metadata?.payout ? (
+            <>
+              <Field label="Partner" value={tx.metadata.payout.partner} />
+              <Field label="Status">
+                <PayoutStatusBadge status={tx.metadata.payout.status} />
+              </Field>
+              <Field label="Reference" value={tx.metadata.payout.reference} mono />
+              <Field
+                label="Last Update"
+                value={tx.metadata.payout.updatedAt ? formatDate(tx.metadata.payout.updatedAt) : null}
+              />
+              {tx.metadata.payout.failureReason && (
+                <Field label="Failure Reason" value={tx.metadata.payout.failureReason} />
+              )}
+            </>
+          ) : (
+            <Field label="Payout">
+              <span className="text-gray-500">Not applicable</span>
+            </Field>
+          )}
+        </dl>
+
         {/* Parties */}
         <div className="px-4 py-3 bg-gray-50 dark:bg-slate-800/60 border-t border-b border-gray-200 dark:border-slate-800">
           <h2 className="text-sm font-semibold text-gray-700 dark:text-gray-300">Parties</h2>
@@ -349,7 +377,11 @@ export default function TransactionDetail() {
               ? (
                 <button
                   type="button"
-                  onClick={() => navigate(`/users?phone=${encodeURIComponent(tx.userId.phoneNumber)}`)}
+                  onClick={() => navigate(
+                    tx.userId?.id || tx.userId?._id
+                      ? `/users/${encodeURIComponent(tx.userId.id || tx.userId._id)}`
+                      : `/users?phone=${encodeURIComponent(tx.userId.phoneNumber)}`
+                  )}
                   className="text-primary hover:underline text-left"
                 >
                   {tx.userId.phoneNumber}

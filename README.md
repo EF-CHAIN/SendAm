@@ -518,8 +518,10 @@ Routes are declared in `apps/landing/src/App.jsx` and `apps/admin/src/App.jsx`.
 - The admin `*` route renders the Dashboard **inside** the admin shell, so an
   unknown admin path looks like a working page rather than a 404.
 - `/onboarding` reads `GET /api/compliance/onboarding`, which requires an
-  authenticated REST session. Without one the API answers 401/403 and the page
-  falls back to a built-in sample checklist so it stays demoable.
+  authenticated REST session. Without one the API answers 401/403, the page
+  stops polling, and shows a signed-out state directing visitors to WhatsApp.
+  Sample data is shown only in dev mock mode (`VITE_USE_MSW=true`) with a
+  "Sample data" label.
 
 ## Security Notes
 

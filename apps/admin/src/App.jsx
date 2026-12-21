@@ -12,7 +12,9 @@ const Login = lazy(() => import('./pages/Login.jsx'));
 const SetPassword = lazy(() => import('./pages/SetPassword.jsx'));
 const Dashboard = lazy(() => import('./pages/Dashboard.jsx'));
 const Users = lazy(() => import('./pages/Users.jsx'));
+const UserDetail = lazy(() => import('./pages/UserDetail.jsx'));
 const Wallets = lazy(() => import('./pages/Wallets.jsx'));
+const WalletDetail = lazy(() => import('./pages/WalletDetail.jsx'));
 const Transactions = lazy(() => import('./pages/Transactions.jsx'));
 const TransactionDetail = lazy(() => import('./pages/TransactionDetail.jsx'));
 const KycReview = lazy(() => import('./pages/KycReview.jsx'));
@@ -31,7 +33,9 @@ export default function App() {
           <Route element={<AdminLayout />}>
             <Route path="/" element={<Dashboard />} />
             <Route path="/users" element={<Users />} />
+            <Route path="/users/:id" element={<UserDetail />} />
             <Route path="/wallets" element={<Wallets />} />
+            <Route path="/wallets/:id" element={<WalletDetail />} />
             <Route path="/transactions" element={<Transactions />} />
             <Route path="/transactions/:id" element={<TransactionDetail />} />
             <Route path="/kyc" element={<KycReview />} />

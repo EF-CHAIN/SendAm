@@ -5,7 +5,7 @@ const { validateAddress } = require('../wallet/stellar.adapter');
 const { executePayment } = require('../payment/payment.orchestrator');
 const { sendTextMessage } = require('../services/whatsapp.service');
 const { claimPendingSend } = require('./pendingClaim');
-const { createRecipientResolver } = require('./recipientResolver');
+const { createRecipientResolver, findExistingWalletByPhone } = require('./recipientResolver');
 const { createQuote, isConfiguredCurrency, assertConfiguredCurrency } = require('../pricing/pricing.service');
 const defaultPrisma = require('../common/prisma');
 const { canonicalizePhoneNumber, isValidPhoneNumber, getRecipientDisplayCurrency } = require('../utils/validators');
@@ -221,7 +221,7 @@ const parsePaymentIntent = (text) => {
 };
 
 const requestConfirmation = async ({ phoneNumber, user, intent, notify, selectedContact, db = defaultPrisma }) => {
-  const resolveRecipient = createRecipientResolver({ prisma: db, walletService });
+  const resolveRecipient = createRecipientResolver({ prisma: db, walletService, provision: false });
   const alias = !selectedContact && db.alias?.findUnique
     ? await db.alias.findUnique({
       where: { userId_alias: { userId: user.id, alias: String(intent.recipient).toLowerCase() } },
@@ -234,9 +234,17 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
   let recipient;
   if (selectedContact) {
     const { label, target } = selectedContact;
-    const destination = validateAddress(target) ? target
-      : (await walletService.createOrGetWallet({ phoneNumber: canonicalizePhoneNumber(target) })).publicKey;
-    recipient = { destination, label };
+    if (validateAddress(target)) {
+      recipient = { destination: target, label };
+    } else {
+      const canonicalPhone = canonicalizePhoneNumber(target);
+      const existing = await findExistingWalletByPhone({ prisma: db, phoneNumber: canonicalPhone });
+      recipient = {
+        destination: existing?.publicKey || null,
+        recipientPhoneNumber: canonicalPhone,
+        label,
+      };
+    }
   } else {
     recipient = await resolveRecipient(user, intent.recipient);
   }
@@ -266,34 +274,47 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
         await notify(phoneNumber, t('contact_confirm_single', { label: candidates[0].label }, locale));
         return;
       }
-      if (notify === sendTextMessage && config.messageTransport === 'meta') {
-        try {
-          await sendMetaMessage(phoneNumber, 'interactive', {
-            type: 'list',
-            body: { text: t('contact_pick_question', {}, locale) },
-            action: {
-              button: t('contact_pick_button', {}, locale),
-              sections: [{ rows: candidates.map(({ label, target }, i) => ({
-                id: `contact:${token}:${i + 1}`,
-                title: Array.from(label).slice(0, 24).join(''),
-                description: t('contact_pick_destination', { suffix: target.slice(-4) }, locale),
-              })) }],
-            },
-          }, AbortSignal.timeout(3000));
-          return;
-        } catch {
-          logger.warn('whatsapp_contact_picker_failed');
-        }
-      }
+      const contactPicker = {
+        type: 'list',
+        body: { text: t('contact_pick_question', {}, locale) },
+        action: {
+          button: t('contact_pick_button', {}, locale),
+          sections: [{ rows: candidates.map(({ label, target }, i) => ({
+            id: `contact:${token}:${i + 1}`,
+            title: Array.from(label).slice(0, 24).join(''),
+            description: t('contact_pick_destination', { suffix: target.slice(-4) }, locale),
+          })) }],
+        },
+      };
       const choices = candidates.map(({ label, target }, i) => t('contact_pick_choice', {
         index: i + 1, label, suffix: target.slice(-4),
       }, locale));
-      await notify(phoneNumber, [t('contact_pick_prompt', {}, locale), ...choices].join('\n'));
+      const fallbackText = [t('contact_pick_prompt', {}, locale), ...choices].join('\n');
+      if (notify === sendTextMessage && config.messageTransport === 'meta') {
+        try {
+          await sendMetaMessage(phoneNumber, 'interactive', contactPicker, AbortSignal.timeout(3000));
+          return;
+        } catch {
+          logger.warn('whatsapp_contact_picker_failed');
+          await notify(phoneNumber, fallbackText);
+          return;
+        }
+      }
+      await notify(phoneNumber, fallbackText, { interactive: contactPicker });
       return;
     }
   }
 
-  if (!validateAddress(String(recipient.destination || '').trim())) {
+  const resolvedPhone = recipient.recipientPhoneNumber || recipientPhoneNumber;
+  if (recipient.destination) {
+    if (!validateAddress(String(recipient.destination).trim())) {
+      await notify(
+        phoneNumber,
+        t('invalid_destination', { label: recipient.label }, locale)
+      );
+      return;
+    }
+  } else if (!resolvedPhone) {
     await notify(
       phoneNumber,
       t('invalid_destination', { label: recipient.label }, locale)
@@ -301,39 +322,36 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
     return;
   }
 
+  const lookupTarget = recipient.destination || resolvedPhone;
   const hasFindFirst = Boolean(db.transaction?.findFirst && db.alias?.findFirst);
 
   const previousTx = db.transaction?.findFirst
     ? await db.transaction.findFirst({
-        where: {
-          userId: user.id,
-          destination: recipient.destination,
-          status: 'success',
-        },
+        where: recipient.destination
+          ? { userId: user.id, destination: recipient.destination, status: 'success' }
+          : { userId: user.id, recipientPhoneNumber: resolvedPhone, status: 'success' },
       }).catch(() => null)
     : (db.transaction?.findMany ? (await db.transaction.findMany({
-        where: {
-          userId: user.id,
-          destination: recipient.destination,
-          status: 'success',
-        },
+        where: recipient.destination
+          ? { userId: user.id, destination: recipient.destination, status: 'success' }
+          : { userId: user.id, recipientPhoneNumber: resolvedPhone, status: 'success' },
       }).catch(() => []))[0] : null);
 
   const isSavedContact = db.alias?.findFirst
     ? await db.alias.findFirst({
         where: {
           userId: user.id,
-          target: recipient.destination,
+          target: lookupTarget,
         },
       }).catch(() => null)
     : (db.alias?.findUnique ? await db.alias.findUnique({
-        where: { userId_alias: { userId: user.id, alias: recipient.destination.toLowerCase() } },
+        where: { userId_alias: { userId: user.id, alias: String(lookupTarget).toLowerCase() } },
       }).catch(() => null) : null);
 
   const isFirstTime = !previousTx;
   const isHighRisk = hasFindFirst ? (isFirstTime && !isSavedContact) : false;
 
-  const addressStr = String(recipient.destination).trim();
+  const addressStr = String(lookupTarget).trim();
   const fingerprint = `SDA-FP-${crypto.createHash('sha256').update(addressStr).digest('hex').slice(0, 8).toUpperCase()}`;
 
   const now = new Date();
@@ -408,12 +426,12 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
       rate: String(quote.rate),
       quoteFirm,
     } : {}),
-    destination: recipient.destination,
+    destination: recipient.destination || null,
     alias: recipient.label,
     memo: intent.memo,
     memoType: intent.memoType,
     routeType: 'domestic',
-    recipientPhoneNumber,
+    recipientPhoneNumber: resolvedPhone,
     requestedAt: now.toISOString(),
     expiresAt: pendingSendExpiry(now, quote?.expiresAt).toISOString(),
     isHighRisk,
@@ -635,6 +653,29 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
     return true;
   }
 
+  let destination = pending.destination;
+  if (!destination && pending.recipientPhoneNumber) {
+    try {
+      const wallet = await walletService.createOrGetWallet({
+        phoneNumber: pending.recipientPhoneNumber,
+      });
+      destination = wallet?.publicKey;
+      if (!destination) {
+        throw new Error('Provisioned wallet did not return a publicKey');
+      }
+    } catch (error) {
+      logger.warn('recipient_wallet_provisioning_failed', {
+        recipientPhoneNumber: pending.recipientPhoneNumber,
+        message: error?.message,
+      });
+      await notify(
+        phoneNumber,
+        `Could not prepare a wallet for ${pending.recipientPhoneNumber}. No payment was sent. Please try again.`
+      );
+      return true;
+    }
+  }
+
   // Chosen here so a failure can be traced to its transaction row and logs.
   const transactionId = crypto.randomUUID();
   let result;
@@ -643,7 +684,7 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
       transactionId,
       sender: user,
       recipientPhoneNumber: pending.recipientPhoneNumber,
-      destination: pending.destination,
+      destination,
       amount: pending.amount,
       asset: pending.asset,
       memo: pending.memo,
@@ -804,16 +845,19 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
 
   if (['corridor', 'corridors'].includes(normalized)) {
     await resetUnrecognizedCount({ prisma: db, user });
+    const corridorMenu = buildLocalizedCorridorMenu(locale);
+    const fallbackText = t('corridor_list', {}, locale);
     if (notify === sendTextMessage && config.messageTransport === 'meta') {
       try {
-        const corridorMenu = buildLocalizedCorridorMenu(locale);
         await sendMetaMessage(phoneNumber, 'interactive', corridorMenu, AbortSignal.timeout(3000));
         return;
       } catch {
         logger.warn('whatsapp_corridor_menu_failed');
+        await notify(phoneNumber, fallbackText);
+        return;
       }
     }
-    await notify(phoneNumber, t('corridor_list', {}, locale));
+    await notify(phoneNumber, fallbackText, { interactive: corridorMenu });
     return;
   }
 
@@ -876,6 +920,7 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
       ambiguousIntent: ambiguous,
       notify,
       db,
+      isMetaNotifier: notify === sendTextMessage,
     });
     return;
   }
