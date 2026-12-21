@@ -120,13 +120,47 @@ export const handlers = [
           status: "Completed",
           createdAt: new Date().toISOString(),
         },
+        {
+          _id: "tx-payout-paid",
+          type: "withdrawal",
+          amount: "50",
+          asset: "USDC",
+          status: "Completed",
+          createdAt: new Date().toISOString(),
+          metadata: {
+            payout: {
+              partner: "Flutterwave",
+              status: "paid",
+              reference: "FLW-PAY-1001",
+              updatedAt: new Date().toISOString(),
+              failureReason: null,
+            },
+          },
+        },
+        {
+          _id: "tx-payout-failed",
+          type: "withdrawal",
+          amount: "25",
+          asset: "USDC",
+          status: "Completed",
+          createdAt: new Date().toISOString(),
+          metadata: {
+            payout: {
+              partner: "Paystack",
+              status: "failed",
+              reference: "PST-PAY-1002",
+              updatedAt: new Date().toISOString(),
+              failureReason: "Recipient bank account rejected transfer",
+            },
+          },
+        },
       ],
       pagination: {
         limit: 50,
         nextCursor: "cursor-page-2",
         prevCursor: null,
         hasMore: true,
-        total: 1,
+        total: 3,
       },
     });
   }),
@@ -234,8 +268,44 @@ export const handlers = [
     });
   }),
 
-  http.post("*/api/compliance/kyc/:id/review", () => {
-    return HttpResponse.json({ success: true });
+  http.post("*/api/compliance/kyc/:id/review", async ({ params, request }) => {
+    if (params.id === "unknown") {
+      return HttpResponse.json({ success: false, message: "KYC profile not found" }, { status: 404 });
+    }
+    const body = await request.json().catch(() => ({}));
+    if (!body?.updatedAt) {
+      return HttpResponse.json({ success: false, message: "updatedAt is required" }, { status: 400 });
+    }
+    if (params.id === "kyc-override" || body?.status === "override") {
+      return HttpResponse.json(
+        {
+          success: true,
+          data: {
+            approvalId: `appr-${params.id}`,
+            status: "pending_approval",
+          },
+        },
+        { status: 202 }
+      );
+    }
+    return HttpResponse.json({
+      success: true,
+      data: {
+        _id: params.id,
+        status: body?.status || "approved",
+        updatedAt: new Date().toISOString(),
+      },
+    });
+  }),
+
+  http.post("*/api/compliance/kyc/:id/approve", ({ params }) => {
+    return HttpResponse.json({
+      success: true,
+      data: {
+        _id: params.id,
+        status: "approved",
+      },
+    });
   }),
 
   // System health

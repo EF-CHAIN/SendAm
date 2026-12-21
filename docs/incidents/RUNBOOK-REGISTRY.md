@@ -106,15 +106,15 @@ here.
 
 ## Drill schedule
 
-| Drill | Frequency | Owner | Last run | Next due |
-|-------|-----------|-------|----------|----------|
-| [Payment outage tabletop](drills/2026-08-29-tabletop-payment.md) | Quarterly | Payments lead | 2026-08-29 | 2026-11-29 |
-| [Key-management tabletop](drills/2026-08-29-tabletop-key-management.md) | Quarterly | Security lead | 2026-08-29 | 2026-11-29 |
-| Database restore drill | Monthly (automated) | Engineering lead | 2026-08-29 | 2026-09-29 |
-| Queue failure tabletop | Semi-annual | Engineering lead | 2026-08-29 | 2027-02-29 |
-| Provider outage tabletop | Semi-annual | Provider owner | 2026-08-29 | 2027-02-29 |
-| Credential compromise tabletop | Semi-annual | Security lead | 2026-08-29 | 2027-02-29 |
+| Drill | Frequency | Owner | Last run | Next due | Status |
+|-------|-----------|-------|----------|----------|--------|
+| [Payment outage tabletop](drills/2026-08-29-tabletop-payment.md) | Quarterly | Payments lead | 2026-08-29 | 2026-11-29 | Overdue |
+| [Key-management tabletop](drills/2026-08-29-tabletop-key-management.md) | Quarterly | Security lead | 2026-08-29 | 2026-11-29 | Overdue |
+| Database restore drill | Weekly (automated, cron `17 9 * * 1`) | Engineering lead | 2026-12-15 | 2026-12-21 | Failing ([latest run](https://github.com/EF-CHAIN/SendAm/actions/runs/49480558691)) |
+| Queue failure tabletop | Semi-annual | Engineering lead | 2026-08-29 | 2027-02-28 | Scheduled |
+| Provider outage tabletop | Semi-annual | Provider owner | 2026-08-29 | 2027-02-28 | Scheduled |
+| Credential compromise tabletop | Semi-annual | Security lead | 2026-08-29 | 2027-02-28 | Scheduled |
 
 ---
 
-*Last updated: 2026-09-30. Policy version: runbook-registry-v1.*
+*Last updated: 2026-12-20. Policy version: runbook-registry-v1.*

@@ -127,6 +127,9 @@ jobs:
       # frontends import through the @shared alias, and their tests.
       - name: Shared package tests
         run: npm run test:shared
+      # Verify admin MSW mock responses conform to apps/api/openapi.json.
+      - name: OpenAPI <-> Admin MSW contract check
+        run: node apps/api/scripts/validate-openapi-msw.js
       # Build both Vite frontends so a compile break in either app fails the
       # check and blocks the merge, exactly like a failing test.
       - run: npm run build:landing
@@ -195,3 +198,67 @@ jobs:
           path: reports/a11y/accessibility-report.html
           if-no-files-found: error
           retention-days: 30
+
+  admin-real-api-e2e:
+    name: Admin Playwright E2E (real API)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: sendam
+          POSTGRES_PASSWORD: sendam
+          POSTGRES_DB: sendam
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://sendam:sendam@localhost:5432/sendam
+      ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      JWT_SECRET: e2e-test-jwt-secret-change-me
+      ADMIN_BOOTSTRAP_EMAIL: admin@sendam.local
+      ADMIN_PASSWORD: BootstrapPass123!
+      CORS_ORIGINS: http://localhost:5174
+      VITE_API_BASE_URL: http://localhost:3002/api
+      E2E_REAL_API: '1'
+      CI: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Generate Prisma client and run migrations
+        run: |
+          npm run prisma:generate --workspace=apps/api
+          npm run prisma:deploy --workspace=apps/api
+      - name: Seed E2E fixtures
+        run: node apps/admin/e2e/fixtures/seed-real-api.js
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Start API and run admin real-API Playwright spec
+        run: |
+          npm start --workspace=apps/api &
+          API_PID=$!
+          trap "kill $API_PID || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:3002/health > /dev/null; then break; fi
+            sleep 1
+          done
+          npm run test:e2e:admin -- e2e/real-api.spec.js
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: admin-real-api-playwright-report
+          path: |
+            apps/admin/playwright-report/
+            apps/admin/test-results/
+          if-no-files-found: ignore
+          retention-days: 14
