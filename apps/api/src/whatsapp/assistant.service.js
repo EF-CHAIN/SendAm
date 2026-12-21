@@ -266,29 +266,33 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
         await notify(phoneNumber, t('contact_confirm_single', { label: candidates[0].label }, locale));
         return;
       }
-      if (notify === sendTextMessage && config.messageTransport === 'meta') {
-        try {
-          await sendMetaMessage(phoneNumber, 'interactive', {
-            type: 'list',
-            body: { text: t('contact_pick_question', {}, locale) },
-            action: {
-              button: t('contact_pick_button', {}, locale),
-              sections: [{ rows: candidates.map(({ label, target }, i) => ({
-                id: `contact:${token}:${i + 1}`,
-                title: Array.from(label).slice(0, 24).join(''),
-                description: t('contact_pick_destination', { suffix: target.slice(-4) }, locale),
-              })) }],
-            },
-          }, AbortSignal.timeout(3000));
-          return;
-        } catch {
-          logger.warn('whatsapp_contact_picker_failed');
-        }
-      }
+      const contactPicker = {
+        type: 'list',
+        body: { text: t('contact_pick_question', {}, locale) },
+        action: {
+          button: t('contact_pick_button', {}, locale),
+          sections: [{ rows: candidates.map(({ label, target }, i) => ({
+            id: `contact:${token}:${i + 1}`,
+            title: Array.from(label).slice(0, 24).join(''),
+            description: t('contact_pick_destination', { suffix: target.slice(-4) }, locale),
+          })) }],
+        },
+      };
       const choices = candidates.map(({ label, target }, i) => t('contact_pick_choice', {
         index: i + 1, label, suffix: target.slice(-4),
       }, locale));
-      await notify(phoneNumber, [t('contact_pick_prompt', {}, locale), ...choices].join('\n'));
+      const fallbackText = [t('contact_pick_prompt', {}, locale), ...choices].join('\n');
+      if (notify === sendTextMessage && config.messageTransport === 'meta') {
+        try {
+          await sendMetaMessage(phoneNumber, 'interactive', contactPicker, AbortSignal.timeout(3000));
+          return;
+        } catch {
+          logger.warn('whatsapp_contact_picker_failed');
+          await notify(phoneNumber, fallbackText);
+          return;
+        }
+      }
+      await notify(phoneNumber, fallbackText, { interactive: contactPicker });
       return;
     }
   }
@@ -804,16 +808,19 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
 
   if (['corridor', 'corridors'].includes(normalized)) {
     await resetUnrecognizedCount({ prisma: db, user });
+    const corridorMenu = buildLocalizedCorridorMenu(locale);
+    const fallbackText = t('corridor_list', {}, locale);
     if (notify === sendTextMessage && config.messageTransport === 'meta') {
       try {
-        const corridorMenu = buildLocalizedCorridorMenu(locale);
         await sendMetaMessage(phoneNumber, 'interactive', corridorMenu, AbortSignal.timeout(3000));
         return;
       } catch {
         logger.warn('whatsapp_corridor_menu_failed');
+        await notify(phoneNumber, fallbackText);
+        return;
       }
     }
-    await notify(phoneNumber, t('corridor_list', {}, locale));
+    await notify(phoneNumber, fallbackText, { interactive: corridorMenu });
     return;
   }
 
@@ -876,6 +883,7 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
       ambiguousIntent: ambiguous,
       notify,
       db,
+      isMetaNotifier: notify === sendTextMessage,
     });
     return;
   }

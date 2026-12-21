@@ -491,10 +491,14 @@ export default function ChatScreen() {
     );
   }
 
-  function handleQuickReply(payload, messageId) {
+  function handleQuickReply(payload, messageId, displayText) {
     if (sending || (messageId && disabledReplies[messageId])) return;
     if (messageId) {
       setDisabledReplies((prev) => ({ ...prev, [messageId]: payload }));
+    }
+    if (displayText && displayText !== payload) {
+      handleSend(displayText, false, { interactiveReplyId: payload });
+      return;
     }
     handleSend(payload);
   }
@@ -541,22 +545,27 @@ export default function ChatScreen() {
     if (!row) return;
     const { messageId } = listDrawer;
     handleCloseList();
-    // WhatsApp shows the chosen row's title as the user's reply.
-    handleQuickReply(row.title, messageId);
+    // WhatsApp shows the chosen row's title as the user's reply, while sending the row id to the backend.
+    handleQuickReply(row.id, messageId, row.title);
   }
 
   function appendBotReplies(replies) {
     const now = new Date().toISOString();
-    const newMsgs = replies.map((reply, index) => ({
-      id: `b-${Date.now()}-${index}`,
-      text: reply,
-      sender: 'bot',
-      timestamp: now,
-    }));
+    const newMsgs = replies.map((reply, index) => {
+      const text = typeof reply === 'string' ? reply : String(reply?.text || '');
+      const interactive = reply && typeof reply === 'object' ? reply.interactive : undefined;
+      return {
+        id: `b-${Date.now()}-${index}`,
+        text,
+        ...(interactive ? { interactive } : {}),
+        sender: 'bot',
+        timestamp: now,
+      };
+    });
     setMessages((prev) => [...prev, ...newMsgs]);
 
-    if (voiceSynthesizeEnabled && replies.length > 0) {
-      voiceService.speak(replies.join('. '));
+    if (voiceSynthesizeEnabled && newMsgs.length > 0) {
+      voiceService.speak(newMsgs.map((m) => m.text).filter(Boolean).join('. '));
     }
   }
 
@@ -678,7 +687,8 @@ export default function ChatScreen() {
     handleSend();
   }
 
-  async function handleSend(customText, skipUserBubble = false) {
+  async function handleSend(customText, skipUserBubble = false, options = {}) {
+    const { interactiveReplyId } = options;
     const attachment = customText === undefined ? previewAttachment : null;
     const text = (customText !== undefined ? customText : attachment ? captionText : inputText).trim();
     if ((!text && !attachment) || sending) return;
@@ -747,16 +757,22 @@ export default function ChatScreen() {
         await new Promise((resolve) => setTimeout(resolve, networkProfile.delayMs));
       }
 
+      const requestBody = { phoneNumber, text: userMessageText };
+      if (typeof interactiveReplyId === 'string' && interactiveReplyId.trim()) {
+        requestBody.interactiveReplyId = interactiveReplyId.trim();
+      }
       const response = await fetch(`${API_BASE_URL}/api/sim/message`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phoneNumber, text: userMessageText }),
+        body: JSON.stringify(requestBody),
       });
       if (!response.ok) {
         throw new Error(`Request failed with status ${response.status}`);
       }
       const data = await response.json();
-      const replies = data.replies ?? [];
+      const replies = Array.isArray(data.messages) && data.messages.length > 0
+        ? data.messages
+        : (data.replies ?? []);
 
       // Bot replied: mark user message as read (double blue ticks)
       updateMessageStatus(userMsgId, MessageStatus.READ);
