@@ -1,25 +1,48 @@
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
+import fs from 'node:fs';
 import path from 'node:path';
 import { visualizer } from 'rollup-plugin-visualizer';
 import { enforceEntryChunkBudget, splitVendorChunks } from '../../scripts/vite-bundle-budget.mjs';
 
 const MAX_ENTRY_CHUNK_KB = 250;
 
+function stripMockServiceWorker(outDir = 'dist') {
+  return {
+    name: 'strip-mock-service-worker',
+    apply: 'build',
+    closeBundle() {
+      const target = path.resolve(__dirname, outDir, 'mockServiceWorker.js');
+      if (fs.existsSync(target)) {
+        fs.unlinkSync(target);
+      }
+    },
+  };
+}
+
 // https://vite.dev/config/
-export default defineConfig({
-  plugins: [
-    react(),
-    visualizer({
-      filename: path.resolve(__dirname, 'dist/stats.html'),
-      title: 'SendAm Admin Bundle Analysis',
-      template: 'treemap',
-      gzipSize: true,
-      brotliSize: true,
-      open: false,
-    }),
-    enforceEntryChunkBudget({ maxEntryKb: MAX_ENTRY_CHUNK_KB }),
-  ],
+export default defineConfig(({ command, mode }) => {
+  const env = loadEnv(mode, __dirname, '');
+  if (command === 'build' && mode === 'production' && !env.VITE_API_BASE_URL) {
+    throw new Error(
+      'Missing VITE_API_BASE_URL for production admin build. Set VITE_API_BASE_URL before running `vite build`.'
+    );
+  }
+
+  return {
+    plugins: [
+      react(),
+      stripMockServiceWorker(),
+      visualizer({
+        filename: path.resolve(__dirname, 'dist/stats.html'),
+        title: 'SendAm Admin Bundle Analysis',
+        template: 'treemap',
+        gzipSize: true,
+        brotliSize: true,
+        open: false,
+      }),
+      enforceEntryChunkBudget({ maxEntryKb: MAX_ENTRY_CHUNK_KB }),
+    ],
   build: {
     chunkSizeWarningLimit: MAX_ENTRY_CHUNK_KB,
     rollupOptions: {
@@ -55,4 +78,5 @@ export default defineConfig({
     setupFiles: './src/setupTests.js',
     exclude: ['**/node_modules/**', '**/e2e/**', '**/dist/**'],
   },
+  };
 });

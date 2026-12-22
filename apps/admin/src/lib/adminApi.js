@@ -121,6 +121,14 @@ export const getAdminTransaction = async (id) => {
   return data;
 };
 
+// Per-transfer workflow events for the TransactionDetail timeline (#1283).
+export const getTransactionEvents = async (id) => {
+  const { data } = await api.get('/admin/events', {
+    params: { aggregateType: 'Transaction', aggregateId: id },
+  });
+  return data;
+};
+
 export const getAdminKyc = async (params = {}) => {
   const { data } = await api.get('/admin/kyc', { params });
   return data;
@@ -203,18 +211,30 @@ export const getPasskeyStepUpChallenge = async ({ action } = {}) => {
   return data?.data || null;
 };
 
-export const approveKyc = async (id, stepUp = {}) => {
+export const approveKyc = async (id, options = {}) => {
+  const { updatedAt, reason = 'approved_by_reviewer', ...stepUp } = options;
   const { data } = await api.post(`/compliance/kyc/${id}/review`, {
     status: 'approved',
+    reason,
+    ...(updatedAt ? { updatedAt } : {}),
     ...buildStepUpPayload(stepUp),
   });
   return data;
 };
 
-export const rejectKyc = async (id, reason, stepUp = {}) => {
+export const rejectKyc = async (id, reason, options = {}) => {
+  const { updatedAt, ...stepUp } = options;
   const { data } = await api.post(`/compliance/kyc/${id}/review`, {
     status: 'rejected',
     reason,
+    ...(updatedAt ? { updatedAt } : {}),
+    ...buildStepUpPayload(stepUp),
+  });
+  return data;
+};
+
+export const approveKycOverride = async (approvalId, stepUp = {}) => {
+  const { data } = await api.post(`/compliance/kyc/${approvalId}/approve`, {
     ...buildStepUpPayload(stepUp),
   });
   return data;

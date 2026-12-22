@@ -15,6 +15,8 @@ const { Keypair } = require('@stellar/stellar-sdk');
 
 const ED25519_CURVE_SEED = 'ed25519 seed';
 const HARDENED_OFFSET = 0x80000000;
+const MAX_ACCOUNT_INDEX = HARDENED_OFFSET - 1; // 2^31 - 1 (0x7fffffff)
+const MAX_HARDENED_INDEX = 0xffffffff;
 const STELLAR_PURPOSE = 44;
 const STELLAR_COIN_TYPE = 148;
 const STELLAR_BASE_PATH = `m/${STELLAR_PURPOSE}'/${STELLAR_COIN_TYPE}'`;
@@ -97,6 +99,10 @@ const deriveChildKey = (parentNode, index) => {
     throw new TypeError('Child index must be a non-negative integer');
   }
 
+  if (index > MAX_HARDENED_INDEX) {
+    throw new RangeError(`Child index must be at most ${MAX_HARDENED_INDEX} (2^32 - 1)`);
+  }
+
   // Ensure index is hardened for SLIP-0010 Ed25519
   const hardenedIndex = index >= HARDENED_OFFSET ? index : index + HARDENED_OFFSET;
 
@@ -130,7 +136,10 @@ const derivePath = (seed, path) => {
   }
 
   const cleanPath = path.trim();
-  const segments = cleanPath.split('/').filter(Boolean);
+  const segments = cleanPath.split('/');
+  if (segments.some((segment) => segment.length === 0)) {
+    throw new Error(`Invalid derivation path: "${path}"`);
+  }
 
   if (segments[0] === 'm') {
     segments.shift();
@@ -146,9 +155,16 @@ const derivePath = (seed, path) => {
       );
     }
 
-    const indexNumber = parseInt(segment.slice(0, -1), 10);
-    if (!Number.isSafeInteger(indexNumber) || indexNumber < 0) {
+    const rawIndex = segment.slice(0, -1);
+    if (!/^\d+$/.test(rawIndex)) {
       throw new Error(`Invalid path segment: "${segment}"`);
+    }
+
+    const indexNumber = Number(rawIndex);
+    if (!Number.isSafeInteger(indexNumber) || indexNumber < 0 || indexNumber > MAX_ACCOUNT_INDEX) {
+      throw new RangeError(
+        `Path segment index out of range (0..${MAX_ACCOUNT_INDEX}): "${segment}"`
+      );
     }
 
     current = deriveChildKey(current, indexNumber);
@@ -162,12 +178,18 @@ const derivePath = (seed, path) => {
  * Path: m/44'/148'/<accountIndex>'
  *
  * @param {Buffer|string} seed - Master binary seed
- * @param {number} [accountIndex=0] - Account index (default 0)
+ * @param {number} [accountIndex=0] - Account index (default 0, max 2^31 - 1)
  * @returns {Keypair} Stellar Keypair instance
  */
 const deriveStellarKeypair = (seed, accountIndex = 0) => {
   if (typeof accountIndex !== 'number' || !Number.isSafeInteger(accountIndex) || accountIndex < 0) {
     throw new TypeError('Account index must be a non-negative integer');
+  }
+
+  if (accountIndex > MAX_ACCOUNT_INDEX) {
+    throw new RangeError(
+      `Account index must be at most ${MAX_ACCOUNT_INDEX} (2^31 - 1)`
+    );
   }
 
   const path = `${STELLAR_BASE_PATH}/${accountIndex}'`;
@@ -192,6 +214,8 @@ const deriveFromMnemonic = (mnemonic, passphrase = '', accountIndex = 0) => {
 module.exports = {
   ED25519_CURVE_SEED,
   HARDENED_OFFSET,
+  MAX_ACCOUNT_INDEX,
+  MAX_HARDENED_INDEX,
   STELLAR_PURPOSE,
   STELLAR_COIN_TYPE,
   STELLAR_BASE_PATH,

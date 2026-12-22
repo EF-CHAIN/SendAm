@@ -45,6 +45,218 @@ const BATCH_SIZE = Number(config.compliance?.expiryBatchSize ?? 200);
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
+const KYC_RENEWAL_REMINDER_WINDOWS_DAYS = [30, 7];
+
+const EXPIRY_FIELD_NAMES = [
+  'kycExpiresAt',
+  'kycExpiryAt',
+  'kycExpiryDate',
+  'kycExpirationDate',
+  'idDocumentExpiresAt',
+  'idDocumentExpiryDate',
+  'documentExpiresAt',
+  'documentExpiryDate',
+  'identityDocumentExpiresAt',
+  'identityDocumentExpiryDate',
+  'idExpiresAt',
+  'idExpiryDate',
+  'verificationExpiresAt',
+  'verificationExpiryDate',
+  'expiryDate',
+  'expiryAt',
+  'expiresAt',
+  'documentExpiry',
+  'idDocumentExpiry',
+  'document_expiry',
+  'id_document_expiry',
+  'id_expiry',
+  'kyc_expiry',
+];
+
+const parseExpiryDate = (value) => {
+  if (value === null || value === undefined || value === '') return null;
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    const millis = value < 1e12 ? value * 1000 : value;
+    const date = new Date(millis);
+    return Number.isNaN(date.getTime()) ? null : date;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    let millis = Date.parse(trimmed);
+    if (Number.isNaN(millis) && /^\d+$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      millis = numeric < 1e12 ? numeric * 1000 : numeric;
+    }
+    if (Number.isNaN(millis)) return null;
+    const date = new Date(millis);
+    return Number.isNaN(date.getTime()) ? null : date;
+  }
+  return null;
+};
+
+const readMetadata = (profile) => {
+  if (!profile || !profile.metadata || typeof profile.metadata !== 'object' || Array.isArray(profile.metadata)) {
+    return {};
+  }
+  return profile.metadata;
+};
+
+const resolveKycExpiry = (profile) => {
+  if (!profile || typeof profile !== 'object') return null;
+
+  for (const field of EXPIRY_FIELD_NAMES) {
+    const parsed = parseExpiryDate(profile[field]);
+    if (parsed) return parsed;
+  }
+
+  const metadata = readMetadata(profile);
+  for (const field of EXPIRY_FIELD_NAMES) {
+    const parsed = parseExpiryDate(metadata[field]);
+    if (parsed) return parsed;
+  }
+
+  for (const nestedKey of ['kyc', 'document', 'idDocument', 'identityDocument']) {
+    const nested = metadata[nestedKey];
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      for (const field of EXPIRY_FIELD_NAMES) {
+        const parsed = parseExpiryDate(nested[field]);
+        if (parsed) return parsed;
+      }
+    }
+  }
+
+  return null;
+};
+
+const isKycExpired = (profile, now = Date.now()) => {
+  const expiry = resolveKycExpiry(profile);
+  if (!expiry) return false;
+  const nowMs = now instanceof Date ? now.getTime() : Number(now);
+  return expiry.getTime() <= nowMs;
+};
+
+const buildReminderWindow = (expiry, now = Date.now()) => {
+  if (!expiry) return null;
+  const nowMs = now instanceof Date ? now.getTime() : Number(now);
+  const msUntilExpiry = expiry.getTime() - nowMs;
+  if (msUntilExpiry <= 0) return null;
+
+  let selectedDays = null;
+  for (const days of KYC_RENEWAL_REMINDER_WINDOWS_DAYS) {
+    if (msUntilExpiry <= days * MS_PER_DAY) {
+      selectedDays = days;
+    }
+  }
+  if (selectedDays === null) return null;
+
+  return {
+    windowDays: selectedDays,
+    windowKey: `${selectedDays}d`,
+    reminderType: `renewal_${selectedDays}d`,
+    expiresAt: expiry,
+    expiresAtIso: expiry.toISOString(),
+  };
+};
+
+const getKycReminderWindow = (profile, now = Date.now()) => buildReminderWindow(resolveKycExpiry(profile), now);
+
+const resolveDerivedKycExpiry = (profile, now = Date.now()) => {
+  if (!profile || typeof profile !== 'object') return null;
+  const nowMs = now instanceof Date ? now.getTime() : Number(now);
+  const candidates = [];
+  const screenedAt = parseExpiryDate(profile.lastScreenedAt);
+  if (screenedAt) {
+    candidates.push(new Date(screenedAt.getTime() + SANCTION_EXPIRY_DAYS * MS_PER_DAY));
+  }
+  const updatedAt = parseExpiryDate(profile.updatedAt);
+  if (updatedAt) {
+    candidates.push(new Date(updatedAt.getTime() + KYC_STALE_DAYS * MS_PER_DAY));
+  }
+  const futureCandidates = candidates.filter((date) => date.getTime() > nowMs);
+  if (futureCandidates.length === 0) return null;
+  futureCandidates.sort((a, b) => a.getTime() - b.getTime());
+  return futureCandidates[0];
+};
+
+const normalizeExpiryIso = (value) => {
+  const parsed = parseExpiryDate(value);
+  return parsed ? parsed.toISOString() : null;
+};
+
+const hasRenewalReminderBeenSent = (profile, windowDays, expiresAtIso) => {
+  const metadata = readMetadata(profile);
+  const days = Number(windowDays);
+  const sentForCurrentExpiry = (storedExpiry) => {
+    const normalized = normalizeExpiryIso(storedExpiry);
+    if (!normalized) return true;
+    return normalized === expiresAtIso;
+  };
+
+  for (const mapKey of ['renewalReminders', 'kycRenewalReminders', 'expiryReminders']) {
+    const map = metadata[mapKey];
+    if (!map || typeof map !== 'object' || Array.isArray(map)) continue;
+    const entry = map[`${days}d`] ?? map[String(days)] ?? map[`renewal_${days}d`];
+    if (entry === undefined || entry === null) continue;
+    if (typeof entry === 'object') {
+      const storedExpiry = entry.expiresAt ?? entry.expiryDate ?? entry.expiresAtIso ?? entry.expiry;
+      if (sentForCurrentExpiry(storedExpiry)) return true;
+      continue;
+    }
+    const parsedEntry = parseExpiryDate(entry);
+    if (parsedEntry && !String(entry).endsWith('Z') && parsedEntry.toISOString() !== expiresAtIso) {
+      continue;
+    }
+    return true;
+  }
+
+  for (const key of [
+    `renewalReminder${days}d`,
+    `kycRenewalReminder${days}d`,
+    `renewalReminder${days}dSentAt`,
+    `kycRenewalReminder${days}dSentAt`,
+    `reminder${days}dSentAt`,
+  ]) {
+    const value = metadata[key];
+    if (value === undefined || value === null || value === false) continue;
+    if (typeof value === 'object') {
+      const storedExpiry = value.expiresAt ?? value.expiryDate ?? value.expiry;
+      if (sentForCurrentExpiry(storedExpiry)) return true;
+      continue;
+    }
+    const expiresKey = `${key}ExpiresAt`;
+    const storedExpiry = metadata[expiresKey] ?? metadata[`renewalReminder${days}dExpiresAt`];
+    if (storedExpiry !== undefined && storedExpiry !== null && !sentForCurrentExpiry(storedExpiry)) continue;
+    return true;
+  }
+
+  for (const key of [
+    `renewalReminder${days}dSent`,
+    `kycRenewalReminder${days}dSent`,
+    `reminder${days}dSent`,
+  ]) {
+    if (metadata[key] !== true) continue;
+    const storedExpiry = metadata[`${key}ExpiresAt`]
+      ?? metadata[`renewalReminder${days}dExpiresAt`]
+      ?? metadata[`kycRenewalReminder${days}dExpiresAt`];
+    if (storedExpiry !== undefined && storedExpiry !== null && !sentForCurrentExpiry(storedExpiry)) continue;
+    return true;
+  }
+
+  for (const listKey of ['sentRenewalReminders', 'renewalReminderWindows']) {
+    const list = metadata[listKey];
+    if (Array.isArray(list) && list.some((item) => String(item) === `${days}d` || Number(item) === days)) {
+      return true;
+    }
+  }
+
+  return false;
+};
+
 // ── Expiry classifiers ────────────────────────────────────────────────────
 
 /**
@@ -158,6 +370,170 @@ const sendReminder = async ({ user, profile, reminderType }) => {
   });
 };
 
+const renewalReminderBody = (windowDays) => (
+  windowDays <= 7
+    ? '⏰ Your SendAm identity verification expires in 7 days. Reply *VERIFY* now to renew and avoid losing send access.'
+    : '📅 Your SendAm identity verification expires in 30 days. Reply *VERIFY* to renew now and keep sending without interruption.'
+);
+
+const sendRenewalReminder = async ({ user, profile, renewalWindow }) => {
+  const now = new Date();
+  const sentAt = now.toISOString();
+  const expiresAt = renewalWindow.expiresAtIso;
+  const days = renewalWindow.windowDays;
+  const reminderType = renewalWindow.reminderType;
+  const metadata = {
+    ...readMetadata(profile),
+    renewalReminders: {
+      ...(readMetadata(profile).renewalReminders || {}),
+      [`${days}d`]: {
+        sentAt,
+        expiresAt,
+        reminderType,
+      },
+    },
+    [`renewalReminder${days}dSentAt`]: sentAt,
+    [`renewalReminder${days}dExpiresAt`]: expiresAt,
+    [`renewalReminder${days}dSent`]: true,
+    lastReminderSentAt: sentAt,
+    lastReminderType: reminderType,
+  };
+
+  let created = true;
+  try {
+    await prisma.notification.create({
+      data: {
+        userId: user.id,
+        channel: 'whatsapp',
+        type: `verification_reminder.${reminderType}`,
+        recipient: user.phoneNumber,
+        body: renewalReminderBody(days),
+        status: 'queued',
+        referenceType: 'KycProfile',
+        referenceId: profile.id,
+        idempotencyKey: `verification_expiry:${profile.id}:${days}d:${expiresAt}`,
+      },
+    });
+  } catch (err) {
+    if (err?.code === 'P2002' || err?.code === 'UNIQUE_CONSTRAINT') {
+      created = false;
+    } else {
+      throw err;
+    }
+  }
+
+  await prisma.kycProfile.update({
+    where: { id: profile.id },
+    data: { metadata },
+  });
+  profile.metadata = metadata;
+
+  if (created) {
+    await writeAuditLog({
+      actorType: 'system',
+      actorId: 'verification-expiry-job',
+      action: 'verification.reminder.sent',
+      entityType: 'KycProfile',
+      entityId: profile.id,
+      metadata: {
+        reminderType,
+        windowDays: days,
+        expiresAt,
+        userId: user.id,
+        kycStatus: profile.status,
+        sanctionsStatus: profile.sanctionsStatus,
+        lastScreenedAt: profile.lastScreenedAt?.toISOString?.() ?? null,
+        profileUpdatedAt: profile.updatedAt?.toISOString?.() ?? null,
+        policyVersion: '2026-12-20',
+      },
+    });
+
+    logger.info('verification_reminder_sent', {
+      userId: user.id,
+      profileId: profile.id,
+      reminderType,
+      windowDays: days,
+      expiresAt,
+    });
+  } else {
+    logger.info('verification_reminder_duplicate_skipped', {
+      userId: user.id,
+      profileId: profile.id,
+      reminderType,
+      windowDays: days,
+      expiresAt,
+    });
+  }
+
+  return created;
+};
+
+const downgradeExpiredKyc = async ({ user, profile, expiryDate }) => {
+  const metadata = readMetadata(profile);
+  if (
+    (metadata.expiryDowngradedAt || metadata.expiredAt)
+    && profile.tier === 0
+    && user.kycTier === 0
+  ) {
+    return false;
+  }
+
+  const nowIso = new Date().toISOString();
+  const uniqueExpiryIso = expiryDate instanceof Date ? expiryDate.toISOString() : parseExpiryDate(expiryDate)?.toISOString() ?? null;
+  const updatedMetadata = {
+    ...metadata,
+    expiredAt: metadata.expiredAt || nowIso,
+    expiryDowngradedAt: nowIso,
+    expiryReason: 'kyc_document_expired',
+    expiredDocumentAt: uniqueExpiryIso,
+    previousTier: metadata.previousTier ?? profile.tier ?? user.kycTier ?? 0,
+  };
+
+  await prisma.kycProfile.update({
+    where: { id: profile.id },
+    data: {
+      tier: 0,
+      metadata: updatedMetadata,
+    },
+  });
+
+  await prisma.user.update({
+    where: { id: user.id },
+    data: { kycTier: 0 },
+  });
+
+  profile.metadata = updatedMetadata;
+  profile.tier = 0;
+  user.kycTier = 0;
+
+  await writeAuditLog({
+    actorType: 'system',
+    actorId: 'verification-expiry-job',
+    action: 'verification.expiry.downgraded',
+    entityType: 'KycProfile',
+    entityId: profile.id,
+    metadata: {
+      userId: user.id,
+      expiryDate: uniqueExpiryIso,
+      kycStatus: profile.status,
+      previousTier: updatedMetadata.previousTier,
+      newTier: 0,
+      reason: 'kyc_document_expired',
+      policyVersion: '2026-12-20',
+    },
+  });
+
+  logger.warn('verification_expiry_downgraded', {
+    userId: user.id,
+    profileId: profile.id,
+    expiryDate: uniqueExpiryIso,
+    previousTier: updatedMetadata.previousTier,
+    newTier: 0,
+  });
+
+  return true;
+};
+
 // ── Enforcement ───────────────────────────────────────────────────────────
 
 /**
@@ -218,6 +594,7 @@ const runVerificationExpirySweep = async () => {
   let reminders = 0;
   let escalations = 0;
   let errors = 0;
+  let expired = 0;
 
   logger.info('verification_expiry_sweep_started', {
     sanctionExpiryDays: SANCTION_EXPIRY_DAYS,
@@ -247,6 +624,34 @@ const runVerificationExpirySweep = async () => {
     if (!user || user.anonymizedAt) continue;
 
     try {
+      const expiryDate = resolveKycExpiry(profile);
+      if (expiryDate && profile.status === 'approved') {
+        if (expiryDate.getTime() <= Date.now()) {
+          const downgraded = await downgradeExpiredKyc({ user, profile, expiryDate });
+          if (downgraded) expired++;
+          continue;
+        }
+
+        const renewalWindow = getKycReminderWindow(profile);
+        if (renewalWindow) {
+          if (!hasRenewalReminderBeenSent(profile, renewalWindow.windowDays, renewalWindow.expiresAtIso)) {
+            const sent = await sendRenewalReminder({ user, profile, renewalWindow });
+            if (sent) reminders++;
+          }
+        }
+        continue;
+      } else if (!expiryDate && profile.status === 'approved') {
+        const derivedExpiry = resolveDerivedKycExpiry(profile);
+        const renewalWindow = buildReminderWindow(derivedExpiry);
+        if (renewalWindow) {
+          if (!hasRenewalReminderBeenSent(profile, renewalWindow.windowDays, renewalWindow.expiresAtIso)) {
+            const sent = await sendRenewalReminder({ user, profile, renewalWindow });
+            if (sent) reminders++;
+          }
+          continue;
+        }
+      }
+
       // ── 1. Escalation (highest priority) ───────────────────────────────
       if (isEscalationDue(profile)) {
         await escalateToReview({ user, profile });
@@ -299,7 +704,12 @@ const runVerificationExpirySweep = async () => {
   }
 
   logger.info('verification_expiry_sweep_complete', { reminders, escalations, errors });
-  return { reminders, escalations, errors };
+  const result = { reminders, escalations, errors };
+  Object.defineProperties(result, {
+    expired: { value: expired, enumerable: false },
+    downgrades: { value: expired, enumerable: false },
+  });
+  return result;
 };
 
 // ── Admin status query ────────────────────────────────────────────────────
@@ -322,6 +732,13 @@ const getVerificationExpiryStatus = (profile) => {
       kycEscalationDays: KYC_ESCALATION_DAYS,
     },
   };
+  const expiry = resolveKycExpiry(profile);
+  const renewalWindow = getKycReminderWindow(profile);
+  Object.defineProperties(status, {
+    kycExpiresAt: { value: expiry ? expiry.toISOString() : null, enumerable: false },
+    isKycExpired: { value: expiry ? isKycExpired(profile) : false, enumerable: false },
+    renewalReminderWindow: { value: renewalWindow ? renewalWindow.windowKey : null, enumerable: false },
+  });
   return status;
 };
 
@@ -331,7 +748,18 @@ module.exports = {
   isSanctionExpired,
   isKycStale,
   isEscalationDue,
+  isKycExpired,
+  resolveKycExpiry,
+  getKycExpiryDate: resolveKycExpiry,
+  getKycExpiry: resolveKycExpiry,
+  getKycReminderWindow,
+  getRenewalReminderWindow: getKycReminderWindow,
+  hasRenewalReminderBeenSent,
+  downgradeExpiredKyc,
+  sendRenewalReminder,
   SANCTION_EXPIRY_DAYS,
   KYC_STALE_DAYS,
   KYC_ESCALATION_DAYS,
+  KYC_RENEWAL_REMINDER_WINDOWS_DAYS,
+  KYC_EXPIRY_REMINDER_DAYS: KYC_RENEWAL_REMINDER_WINDOWS_DAYS,
 };

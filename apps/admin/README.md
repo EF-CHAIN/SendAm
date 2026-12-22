@@ -67,6 +67,19 @@ transactions, failed transactions, pending transactions, pending KYC) followed b
 the rate source. The `baseCurrency` equivalent renders as `unavailable` when the API omits
 `baseAmount`.
 
+`GET /api/admin/stats` also returns `corridorAnalytics`, aggregated in PostgreSQL over
+successful transactions (`status = 'success'`) from the last 365 days, grouped by UTC day
+and `fiatCurrency` (rows without `fiatCurrency` are excluded):
+
+| Field | Unit / Type | Source |
+| --- | --- | --- |
+| `timestamp` | ISO-8601 UTC day string | `date_trunc('day', "createdAt" AT TIME ZONE 'UTC')` |
+| `corridor` | Uppercase currency code (e.g. `NGN`, `KES`, `GHS`) | `UPPER("fiatCurrency")` |
+| `volume` | Number (base transaction units) | `SUM("regulatoryAmount")` |
+| `txCount` | Integer | `COUNT(*)` |
+| `fees` | Number (defaults to `0` when absent/non-numeric) | `SUM(metadata.fee)` |
+| `avgLatencyMs` | Number (milliseconds) or `null` | `AVG(EXTRACT(EPOCH FROM ("updatedAt" - "createdAt")) * 1000)` |
+
 ### Users (`/users`)
 
 - Filter and page the user table, then drill into **Onboarding Status** to see the blockers that
@@ -98,6 +111,11 @@ creation date.
    Routing, Parties, Timestamps, and Metadata.
 3. From the detail view an operator can **Decode XDR** (opens `XdrDecoderModal`), **Download PDF
    Receipt**, or expand **View Raw JSON** and **Copy JSON** to move the payload into another tool.
+4. Both pages render an optional read-only payout-partner leg from `tx.metadata.payout`:
+   `{ partner, status, reference, updatedAt, failureReason }` where `status` is one of
+   `not_started`, `pending`, `processing`, `paid`, `failed`, or `returned`. This contract is
+   **not yet produced by the API**; rows without `metadata.payout` display `Not applicable`,
+   and unknown statuses fall back to a neutral badge.
 
 ### KYC review (`/kyc`)
 
@@ -251,6 +269,15 @@ Create `apps/admin/.env`:
 ```env
 VITE_API_BASE_URL=http://localhost:3002/api
 ```
+
+### API vs Mock Mode
+
+- **Real API (default):** `VITE_USE_MSW` is unset or `false`. Production builds
+  require `VITE_API_BASE_URL` and fail `vite build` if it is missing.
+- **Mock mode (dev only):** run `VITE_USE_MSW=true npm run dev:admin`. MSW is
+  never started in production builds, `mockServiceWorker.js` is stripped from
+  `dist/`, and a non-dismissible demo-data banner is displayed at the top of the
+  page.
 
 ## Develop
 

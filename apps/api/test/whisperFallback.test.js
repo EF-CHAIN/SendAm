@@ -1,11 +1,19 @@
+process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
+
 const { test, describe, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  DEFAULT_MIN_CONFIDENCE,
   isFallbackEligibleError,
   transcribeWithWhisper,
   transcribeVoiceWithFallback,
   setWhisperImpl,
 } = require('../src/voice/whisperFallback.service');
+const {
+  extractPaymentSummary,
+  formatTranscriptReadback,
+  evaluateTranscriptGuard,
+} = require('../src/voice/voice.service');
 
 describe('Whisper Fallback Service (#972)', () => {
   const dummyAudio = Buffer.from('RIFF....WAVEfmt');
@@ -145,5 +153,69 @@ describe('Whisper Fallback Service (#972)', () => {
         return true;
       }
     );
+  });
+
+  test('automatically falls back to Whisper when primary Deepgram confidence is below threshold', async () => {
+    let fallbackReasons = [];
+    const primaryLowConf = async () => ({
+      transcript: 'Send 50 USDC to Emeka',
+      confidence: 0.42,
+    });
+    const fallbackClean = async () => ({
+      transcript: 'Send 15 USDC to Emeka',
+      confidence: 0.94,
+    });
+
+    const result = await transcribeVoiceWithFallback(dummyAudio, {
+      primaryTranscribe: primaryLowConf,
+      fallbackTranscribe: fallbackClean,
+      minConfidence: DEFAULT_MIN_CONFIDENCE,
+      onFallback: (info) => fallbackReasons.push(info),
+    });
+
+    assert.equal(result.provider, 'whisper_fallback');
+    assert.equal(result.fallback, true);
+    assert.equal(result.fallbackReason, 'low_confidence');
+    assert.equal(result.primaryConfidence, 0.42);
+    assert.equal(result.confidence, 0.94);
+    assert.equal(result.transcript, 'Send 15 USDC to Emeka');
+    assert.equal(result.belowThreshold, false);
+    assert.equal(fallbackReasons.length, 1);
+    assert.equal(fallbackReasons[0].reason, 'low_confidence');
+  });
+
+  test('rejects transcripts remaining below minimum confidence with a polite retry prompt', async () => {
+    const primaryLow = async () => ({ transcript: 'Send 50 to Emeka', confidence: 0.35 });
+    const fallbackStillLow = async () => ({ transcript: 'Send 15 to Emeka', confidence: 0.51 });
+
+    const transcription = await transcribeVoiceWithFallback(dummyAudio, {
+      primaryTranscribe: primaryLow,
+      fallbackTranscribe: fallbackStillLow,
+      minConfidence: 0.75,
+    });
+
+    assert.equal(transcription.belowThreshold, true);
+    const guard = evaluateTranscriptGuard(transcription, { minConfidence: 0.75 });
+    assert.equal(guard.accepted, false);
+    assert.equal(guard.reason, 'low_confidence');
+    assert.match(guard.retryPrompt, /record your message again|quieter/i);
+  });
+
+  test('echoes exact parsed amount and recipient in confirmation readback for PIN confirmation', () => {
+    const parsed = extractPaymentSummary('Send 15 USDC to Emeka');
+    assert.deepEqual(parsed, { amount: '15', asset: 'USDC', recipient: 'Emeka' });
+
+    const guard = evaluateTranscriptGuard(
+      { transcript: 'Send 15 USDC to Emeka', confidence: 0.96 },
+      { minConfidence: 0.75 }
+    );
+    assert.equal(guard.accepted, true);
+    assert.ok(guard.readback.includes('Send 15 USDC to Emeka'));
+    assert.ok(guard.readback.includes('Amount: 15 USDC'));
+    assert.ok(guard.readback.includes('Recipient: Emeka'));
+    assert.match(guard.readback, /PIN/);
+
+    const fallbackReadback = formatTranscriptReadback('Check my balance');
+    assert.ok(fallbackReadback.includes('Check my balance'));
   });
 });

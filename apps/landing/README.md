@@ -9,8 +9,12 @@ Part of the [SendAm](../../README.md) monorepo.
 ```text
 /                 Landing page
 /onboarding       Onboarding status
-/receipt/:id      Public receipt page, linked from every WhatsApp receipt
+/receipt/:id      Public receipt page, linked from every WhatsApp receipt (uses TrackTransfer when VITE_ENABLE_TRACK_PAGE=true)
 ```
+
+> **Note:** Before enabling `VITE_ENABLE_TRACK_PAGE=true` in production, add the
+> SendAm API origin to the `connect-src` directive in `apps/landing/vercel.json`
+> (and `apps/landing/vite.config.js` for local dev), and set `VITE_API_BASE_URL`.
 
 ## Environment Variables
 
@@ -20,6 +24,16 @@ Create `apps/landing/.env`:
 VITE_ADMIN_URL=http://localhost:3001
 VITE_API_BASE_URL=http://localhost:3002/api
 ```
+
+### API vs Mock Mode
+
+- **Real API (default):** `VITE_USE_MSW` is unset or `false`. Production builds
+  fail `vite build` if an API-backed feature (such as `VITE_ENABLE_TRACK_PAGE=true`)
+  is enabled without `VITE_API_BASE_URL`.
+- **Mock mode (dev only):** run `VITE_USE_MSW=true npm run dev:landing`. MSW is
+  never started in production builds, `mockServiceWorker.js` is excluded from
+  both `dist/` and the service-worker precache manifest, and a non-dismissible
+  demo-data banner is displayed at the top of the page.
 
 ## Receipt page
 

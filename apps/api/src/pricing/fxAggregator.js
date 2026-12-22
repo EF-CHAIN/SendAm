@@ -40,6 +40,7 @@ const FX_ERROR_CODES = Object.freeze({
   OPEN_CIRCUIT: 'FX_OPEN_CIRCUIT',
   NO_FRESH_RATE: 'FX_NO_FRESH_RATE',
   UNSUPPORTED_PAIR: 'FX_UNSUPPORTED_PAIR',
+  SPREAD_DIVERGENCE: 'FX_SPREAD_DIVERGENCE',
 });
 
 // Stablecoins are treated as interchangeable for rate composition on the P2P
@@ -106,6 +107,67 @@ const maxRate = () => Number(config.pricing?.maxRate ?? '1000000000');
 const providerTimeoutMs = () => Number(config.pricing?.timeoutMs ?? 3000);
 const maxRateAgeMs = () => Number(config.pricing?.fxMaxRateAgeMs ?? 60000);
 const minProviders = () => Math.max(1, Number(config.pricing?.fxMinProviders ?? 1));
+const configuredMaxSpreadBps = () => {
+  const raw = config.pricing?.maxSpreadBps;
+  if (raw === null || raw === undefined || raw === '') return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+};
+
+/**
+ * Filter candidate provider quotes against a configurable maxSpreadBps guard.
+ *  - With >= 3 quotes: discards any quote whose deviation from the median
+ *    exceeds maxSpreadBps; requires >= 2 agreeing inliers whose pairwise
+ *    spread is within maxSpreadBps.
+ *  - With 2 quotes: rejects if pairwise spread exceeds maxSpreadBps.
+ *  - With <= 1 quote: returns as-is (no pairwise divergence possible).
+ */
+const filterOutliers = (quotes, maxSpreadBps) => {
+  if (!Number.isFinite(maxSpreadBps) || maxSpreadBps <= 0 || quotes.length < 2) {
+    return { inliers: quotes, outliers: [], diverged: false };
+  }
+
+  const rates = quotes.map((q) => toNumber(q.rate));
+  if (quotes.length === 2) {
+    const spread = disagreementBps(rates);
+    if (spread > maxSpreadBps) {
+      return {
+        inliers: [],
+        outliers: quotes.map((q) => ({ provider: q.provider, rate: q.rate, deviationBps: spread })),
+        diverged: true,
+        spreadBps: spread,
+      };
+    }
+    return { inliers: quotes, outliers: [], diverged: false, spreadBps: spread };
+  }
+
+  const baseMedian = median(rates);
+  if (!isPositiveNumber(baseMedian)) {
+    return { inliers: [], outliers: [], diverged: true, spreadBps: Infinity };
+  }
+
+  const inliers = [];
+  const outliers = [];
+  quotes.forEach((quote) => {
+    const val = toNumber(quote.rate);
+    const deviationBps = Math.round((Math.abs(val - baseMedian) / baseMedian) * 10000);
+    if (deviationBps > maxSpreadBps) {
+      outliers.push({ provider: quote.provider, rate: quote.rate, deviationBps });
+    } else {
+      inliers.push(quote);
+    }
+  });
+
+  const inlierRates = inliers.map((q) => toNumber(q.rate));
+  const remainingSpread = disagreementBps(inlierRates);
+  const diverged = inliers.length < 2 || remainingSpread > maxSpreadBps;
+  return {
+    inliers: diverged ? [] : inliers,
+    outliers,
+    diverged,
+    spreadBps: diverged ? disagreementBps(rates) : remainingSpread,
+  };
+};
 
 /**
  * Median of numeric rates. Even-sized samples average the two middle values.
@@ -439,7 +501,6 @@ const fetchProviderQuote = async ({ provider, sourceCurrency, targetCurrency, de
           reason: 'invalid_data',
         });
       }
-      recordProviderSuccess(provider.name);
       return quote;
     } catch (error) {
       lastError = error;
@@ -478,6 +539,7 @@ const fetchAggregatedRate = async ({
   providers = DEFAULT_PROVIDERS,
   maxAgeMs = maxRateAgeMs(),
   minProviders: requiredProviders = minProviders(),
+  maxSpreadBps = configuredMaxSpreadBps(),
   post,
 } = {}) => {
   const source = normalizeCurrency(sourceCurrency);
@@ -585,48 +647,105 @@ const fetchAggregatedRate = async ({
     );
   }
 
-  const values = fresh.map((quote) => toNumber(quote.rate));
+  const effectiveMaxSpreadBps = Number.isFinite(Number(maxSpreadBps)) && Number(maxSpreadBps) > 0
+    ? Number(maxSpreadBps)
+    : null;
+
+  let usable = fresh;
+  let discardedOutliers = [];
+
+  if (effectiveMaxSpreadBps !== null && fresh.length >= 2) {
+    const filtered = filterOutliers(fresh, effectiveMaxSpreadBps);
+    discardedOutliers = filtered.outliers;
+    if (filtered.outliers.length > 0 && !filtered.diverged) {
+      filtered.outliers.forEach((outlier) => {
+        recordProviderFailure(outlier.provider, 'outlier');
+      });
+      increment('sendam_fx_outliers_discarded_total', { pair });
+    }
+    if (filtered.diverged) {
+      increment('sendam_fx_degraded_total', { pair, reason: 'spread_divergence' });
+      sendOperatorAlert({
+        reason: 'spread_divergence',
+        message: `FX providers diverged by ${filtered.spreadBps}bps (maxSpreadBps=${effectiveMaxSpreadBps}) for ${pair}; quote rejected.`,
+        details: {
+          pair,
+          maxSpreadBps: effectiveMaxSpreadBps,
+          spreadBps: filtered.spreadBps,
+          providers: fresh.map((candidate) => ({ provider: candidate.provider, rate: candidate.rate })),
+        },
+      }, { post }).catch(() => {});
+      throw new FxAggregatorError(
+        FX_ERROR_CODES.SPREAD_DIVERGENCE,
+        `FX providers diverged beyond maxSpreadBps (${filtered.spreadBps}bps > ${effectiveMaxSpreadBps}bps) for ${pair}.`,
+        {
+          pair,
+          maxSpreadBps: effectiveMaxSpreadBps,
+          spreadBps: filtered.spreadBps,
+          providers: fresh.map((candidate) => ({ provider: candidate.provider, rate: candidate.rate })),
+        }
+      );
+    }
+    usable = filtered.inliers;
+    if (usable.length < requiredProviders) {
+      throw new FxAggregatorError(
+        FX_ERROR_CODES.SPREAD_DIVERGENCE,
+        `Insufficient agreeing FX providers for ${pair} after discarding outliers (${usable.length} < ${requiredProviders}).`,
+        { pair, discardedOutliers, requiredProviders }
+      );
+    }
+  }
+
+  usable.forEach((candidate) => recordProviderSuccess(candidate.provider));
+
+  const values = usable.map((quote) => toNumber(quote.rate));
   const medianValue = median(values);
   if (!isPositiveNumber(medianValue) || !isPlausibleRate(formatRate(medianValue))) {
     throw new FxAggregatorError(FX_ERROR_CODES.NO_FRESH_RATE, `No usable FX rate for ${pair}.`, { pair });
   }
 
-  const sourceTimestamp = new Date(Math.min(...fresh.map((quote) => {
+  const sourceTimestamp = new Date(Math.min(...usable.map((quote) => {
     const value = quote.sourceTimestamp instanceof Date ? quote.sourceTimestamp : new Date(quote.sourceTimestamp);
     return Number.isFinite(value.getTime()) ? value.getTime() : now.getTime();
   })));
 
   const quote = {
-    provider: `${AGGREGATED_PROVIDER}:${fresh.map((candidate) => candidate.provider).join('+')}`,
+    provider: `${AGGREGATED_PROVIDER}:${usable.map((candidate) => candidate.provider).join('+')}`,
     sourceCurrency: source,
     targetCurrency: target,
     sourceTimestamp,
     rate: formatRate(medianValue),
-    providers: fresh.map((candidate) => ({
+    providers: usable.map((candidate) => ({
       provider: candidate.provider,
       rate: candidate.rate,
       sourceTimestamp: candidate.sourceTimestamp,
     })),
-    providerCount: fresh.length,
+    providerCount: usable.length,
+    discardedOutliers,
     stale: false,
     disagreementBps: disagreementBps(values),
-    raw: { providers: fresh.map((candidate) => ({ provider: candidate.provider, raw: candidate.raw })) },
+    raw: { providers: usable.map((candidate) => ({ provider: candidate.provider, raw: candidate.raw })) },
   };
 
   quoteCache.set(key, { quote, cachedAt: new Date() });
 
-  if (failures.length || quote.disagreementBps > Number(config.pricing?.fxMaxDisagreementBps ?? 200)) {
-    const reason = failures.length ? 'partial_provider_failure' : 'provider_disagreement';
+  if (failures.length || discardedOutliers.length || quote.disagreementBps > Number(config.pricing?.fxMaxDisagreementBps ?? 200)) {
+    const reason = failures.length
+      ? 'partial_provider_failure'
+      : (discardedOutliers.length ? 'outlier_discarded' : 'provider_disagreement');
     increment('sendam_fx_degraded_total', { pair, reason });
     sendOperatorAlert({
       reason,
       message: failures.length
-        ? `${failures.length} FX provider(s) failed for ${pair}; using median of ${fresh.length}.`
-        : `FX providers disagree by ${quote.disagreementBps}bps for ${pair}.`,
+        ? `${failures.length} FX provider(s) failed for ${pair}; using median of ${usable.length}.`
+        : (discardedOutliers.length
+          ? `Discarded ${discardedOutliers.length} outlier FX provider(s) for ${pair}; using median of ${usable.length}.`
+          : `FX providers disagree by ${quote.disagreementBps}bps for ${pair}.`),
       details: {
         pair,
-        providers: fresh.map((candidate) => candidate.provider),
+        providers: usable.map((candidate) => candidate.provider),
         failures,
+        discardedOutliers,
         disagreementBps: quote.disagreementBps,
       },
     }, { post }).catch(() => {});
@@ -654,6 +773,8 @@ module.exports = {
   fetchBinanceP2pFiatPrice,
   median,
   disagreementBps,
+  filterOutliers,
+  isCircuitOpen,
   resetFxAggregatorState,
   sendOperatorAlert,
 };

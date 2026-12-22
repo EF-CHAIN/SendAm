@@ -91,6 +91,14 @@ module.exports = {
     // automatic fallback (free-form send, as before).
     fallbackTemplateName: process.env.WHATSAPP_FALLBACK_TEMPLATE_NAME || null,
     fallbackTemplateLanguage: process.env.WHATSAPP_FALLBACK_TEMPLATE_LANGUAGE || 'en',
+    // SendAm locales (en, fr, es) the fallback template is approved in. A
+    // customer whose locale is not listed gets fallbackTemplateLanguage. Unset
+    // lists only that language, so nothing unapproved is ever requested.
+    fallbackTemplateLocales: (process.env.WHATSAPP_FALLBACK_TEMPLATE_LOCALES
+      || process.env.WHATSAPP_FALLBACK_TEMPLATE_LANGUAGE || 'en')
+      .split(',')
+      .map((locale) => locale.trim().toLowerCase())
+      .filter(Boolean),
   },
   limits: {
     maxSendAmount: Number(process.env.MAX_SEND_AMOUNT || 1000),
@@ -261,6 +269,7 @@ module.exports = {
     fxMaxRateAgeMs: Number(process.env.PRICING_FX_MAX_RATE_AGE_MS || 60000),
     fxMinProviders: Number(process.env.PRICING_FX_MIN_PROVIDERS || 1),
     fxMaxDisagreementBps: Number(process.env.PRICING_FX_MAX_DISAGREEMENT_BPS || 200),
+    maxSpreadBps: process.env.PRICING_FX_MAX_SPREAD_BPS ? Number(process.env.PRICING_FX_MAX_SPREAD_BPS) : null,
     fxAlertWebhookUrl: process.env.PRICING_FX_ALERT_WEBHOOK_URL || process.env.ERROR_MONITOR_WEBHOOK_URL,
     fxAlertToken: process.env.PRICING_FX_ALERT_TOKEN || process.env.ERROR_MONITOR_TOKEN,
     fxAlertCooldownMs: Number(process.env.PRICING_FX_ALERT_COOLDOWN_MS || 60000),

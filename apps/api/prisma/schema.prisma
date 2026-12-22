@@ -26,6 +26,7 @@ model User {
   consentSource             String?   @default("system")
   consentUpdatedAt          DateTime? @default(now())
   locale                    String    @default("en")
+  voiceReceiptsEnabled      Boolean   @default(false) // spoken receipts are opt-in (#1124)
   deletedAt                 DateTime?
   deletionStatus      String?
   anonymizedAt        DateTime?

@@ -3,6 +3,7 @@ import {
   getAdminKyc,
   approveKyc,
   rejectKyc,
+  approveKycOverride,
   fetchAdminKycExportData,
   exportAdminKyc,
 } from '@/lib/adminApi';
@@ -79,31 +80,86 @@ export default function KycReview() {
     };
   }, [params, refreshKey]);
 
-  const handleApprove = async (id, stepUp = {}) => {
+  const handleApprove = async (id, stepUp = {}, updatedAt) => {
     setMutatingId(id);
     setError('');
     try {
-      await approveKyc(id, stepUp);
-      setRows((prev) =>
-        prev.map((r) => (r._id === id ? { ...r, status: 'approved' } : r))
-      );
+      const res = await approveKyc(id, { ...stepUp, updatedAt, reason: 'approved_by_reviewer' });
+      if (res?.data?.status === 'pending_approval') {
+        setRows((prev) =>
+          prev.map((r) =>
+            r._id === id
+              ? { ...r, status: 'pending_approval', approvalId: res.data.approvalId }
+              : r
+          )
+        );
+      } else {
+        setRows((prev) =>
+          prev.map((r) =>
+            r._id === id
+              ? { ...r, status: 'approved', updatedAt: res?.data?.updatedAt || r.updatedAt }
+              : r
+          )
+        );
+      }
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to approve KYC');
+      if (err.response?.status === 409) {
+        handleRefresh();
+      }
     } finally {
       setMutatingId(null);
     }
   };
 
-  const handleReject = async (id, reason, stepUp = {}) => {
+  const handleReject = async (id, reason, stepUp = {}, updatedAt) => {
     setMutatingId(id);
     setError('');
     try {
-      await rejectKyc(id, reason, stepUp);
-      setRows((prev) =>
-        prev.map((r) => (r._id === id ? { ...r, status: 'rejected' } : r))
-      );
+      const res = await rejectKyc(id, reason, { ...stepUp, updatedAt });
+      if (res?.data?.status === 'pending_approval') {
+        setRows((prev) =>
+          prev.map((r) =>
+            r._id === id
+              ? { ...r, status: 'pending_approval', approvalId: res.data.approvalId }
+              : r
+          )
+        );
+      } else {
+        setRows((prev) =>
+          prev.map((r) =>
+            r._id === id
+              ? { ...r, status: 'rejected', updatedAt: res?.data?.updatedAt || r.updatedAt }
+              : r
+          )
+        );
+      }
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to reject KYC');
+      if (err.response?.status === 409) {
+        handleRefresh();
+      }
+    } finally {
+      setMutatingId(null);
+    }
+  };
+
+  const handleApproveOverride = async (row, stepUp = {}) => {
+    const id = row._id;
+    const approvalId = row.approvalId || id;
+    setMutatingId(id);
+    setError('');
+    try {
+      const res = await approveKycOverride(approvalId, stepUp);
+      setRows((prev) =>
+        prev.map((r) =>
+          r._id === id
+            ? { ...r, status: res?.data?.status || 'approved', approvalId: undefined }
+            : r
+        )
+      );
+    } catch (err) {
+      setError(err.response?.data?.message || 'Failed to approve override');
     } finally {
       setMutatingId(null);
     }
@@ -147,9 +203,10 @@ export default function KycReview() {
     event.preventDefault();
     if (!confirmTarget) return;
     const id = confirmTarget._id;
+    const updatedAt = confirmTarget.updatedAt;
     if (confirmAction === 'approve') {
       closeConfirm();
-      startStepUp('kyc.approve', (stepUp) => handleApprove(id, stepUp));
+      startStepUp('kyc.approve', (stepUp) => handleApprove(id, stepUp, updatedAt));
       return;
     }
     if (!rejectionReasonValid) return;
@@ -157,7 +214,7 @@ export default function KycReview() {
       ? `${rejectionReason}: ${rejectionNotes.trim()}`
       : rejectionReason;
     closeConfirm();
-    startStepUp('kyc.reject', (stepUp) => handleReject(id, reason, stepUp));
+    startStepUp('kyc.reject', (stepUp) => handleReject(id, reason, stepUp, updatedAt));
   };
 
   const handleExportSubmit = async ({ format, passphrase }) => {
@@ -218,6 +275,19 @@ export default function KycReview() {
           >
             Compare
           </button>
+          {row.status === 'pending_approval' && (
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-amber-800">Awaiting second approver</span>
+              <button
+                type="button"
+                onClick={() => startStepUp('kyc.approve', (stepUp) => handleApproveOverride(row, stepUp))}
+                disabled={mutatingId === row._id}
+                className="px-2.5 py-1 text-xs bg-amber-600 text-white rounded hover:bg-amber-700 disabled:opacity-50"
+              >
+                Approve override
+              </button>
+            </div>
+          )}
           {['pending', 'review'].includes(row.status) && (
             <>
               <button
