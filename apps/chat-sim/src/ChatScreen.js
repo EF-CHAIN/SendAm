@@ -650,6 +650,16 @@ export default function ChatScreen() {
     const duration = recordSeconds || 1;
     setRecordSeconds(0);
 
+    // The simulator records no audio, so the note's transcript is whatever was
+    // dictated into the message box, or a sample intent when that is empty.
+    // It goes to /api/sim/voice, which runs the API voice pipeline (#1281).
+    const sampleVoiceIntents = [
+      'Abeg send 5000 Naira to +2348000000002',
+      'Send 10 USDC to +2348000000003',
+      'Pay 2500 NGN to +2348000000004 for fuel',
+    ];
+    const transcript = inputText.trim() || sampleVoiceIntents[messages.length % sampleVoiceIntents.length];
+
     const voiceId = `v-${Date.now()}`;
     const formatted = `0:${duration < 10 ? '0' : ''}${duration}`;
     const voiceMsg = {
@@ -658,19 +668,12 @@ export default function ChatScreen() {
       type: 'voice',
       isVoice: true,
       duration,
-      text: `🎤 Voice note (${formatted})`,
+      transcript,
+      text: `🎤 Voice note (${formatted}): ${transcript}`,
     };
 
     setMessages((prev) => [...prev, voiceMsg]);
-
-    // Send Nigerian Pidgin / English voice intent to SendAm bot
-    const sampleVoiceIntents = [
-      'Abeg send 5000 Naira to +2348000000002',
-      'Send 10 USDC to +2348000000003',
-      'Pay 2500 NGN to +2348000000004 for fuel',
-    ];
-    const transcript = sampleVoiceIntents[messages.length % sampleVoiceIntents.length];
-    handleSend(transcript, true);
+    handleSend(transcript, true, { voice: true });
   }
 
   function cancelVoiceRecording() {
@@ -690,7 +693,7 @@ export default function ChatScreen() {
   }
 
   async function handleSend(customText, skipUserBubble = false, options = {}) {
-    const { interactiveReplyId } = options;
+    const { interactiveReplyId, voice = false } = options;
     const attachment = customText === undefined ? previewAttachment : null;
     const text = (customText !== undefined ? customText : attachment ? captionText : inputText).trim();
     if ((!text && !attachment) || sending) return;
@@ -759,11 +762,13 @@ export default function ChatScreen() {
         await new Promise((resolve) => setTimeout(resolve, networkProfile.delayMs));
       }
 
-      const requestBody = { phoneNumber, text: userMessageText };
-      if (typeof interactiveReplyId === 'string' && interactiveReplyId.trim()) {
+      const requestBody = voice
+        ? { phoneNumber, transcript: userMessageText }
+        : { phoneNumber, text: userMessageText };
+      if (!voice && typeof interactiveReplyId === 'string' && interactiveReplyId.trim()) {
         requestBody.interactiveReplyId = interactiveReplyId.trim();
       }
-      const response = await fetch(`${API_BASE_URL}/api/sim/message`, {
+      const response = await fetch(`${API_BASE_URL}/api/sim/${voice ? 'voice' : 'message'}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),

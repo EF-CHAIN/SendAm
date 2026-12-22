@@ -165,6 +165,14 @@ function VoiceBubble({ item, isUser }) {
           WhatsApp Audio Note
         </Text>
       </View>
+      {item.transcript ? (
+        <Text
+          testID="voice-transcript"
+          className={`text-xs italic px-1 ${isUser ? 'text-green-50' : 'text-gray-700'}`}
+        >
+          {item.transcript}
+        </Text>
+      ) : null}
     </View>
   );
 }

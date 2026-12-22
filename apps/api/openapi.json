@@ -808,6 +808,121 @@
         }
       }
     },
+    "/api/sim/voice": {
+      "post": {
+        "tags": [
+          "Simulator"
+        ],
+        "summary": "Send a voice note to the chat simulator",
+        "x-feature-flag": "ENABLE_CHAT_SIM",
+        "description": "Unauthenticated dev simulator harness. Runs a simulator-supplied transcript through the voice pipeline (VoiceCommand record with metadata.source = 'sim', confidence guard, readback, assistant). Media download and speaker verification are skipped. An empty transcript returns the retry prompt.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "phoneNumber",
+                  "transcript"
+                ],
+                "properties": {
+                  "phoneNumber": {
+                    "type": "string",
+                    "example": "+2348012345678"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "transcript": {
+                    "type": "string",
+                    "example": "Send 20 USDC to +2348000000002"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Simulator replies for the voice note",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "replies": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "messages": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "text": {
+                            "type": "string"
+                          },
+                          "interactive": {
+                            "type": "object"
+                          }
+                        }
+                      }
+                    },
+                    "voice": {
+                      "type": "object",
+                      "properties": {
+                        "voiceCommandId": {
+                          "type": "string"
+                        },
+                        "source": {
+                          "type": "string",
+                          "enum": [
+                            "sim"
+                          ]
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "transcribed",
+                            "low_confidence"
+                          ]
+                        },
+                        "transcript": {
+                          "type": "string"
+                        },
+                        "skipped": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "enum": [
+                              "media_download",
+                              "speaker_verification"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/invitations/accept": {
       "post": {
         "tags": [
