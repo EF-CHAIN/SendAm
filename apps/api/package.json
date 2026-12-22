@@ -52,7 +52,8 @@
     "libphonenumber-js": "^1.11.4",
     "morgan": "^1.10.0",
     "pdfkit": "^0.15.2",
-    "pg": "^8.22.0"
+    "pg": "^8.22.0",
+    "ws": "^8.23.4"
   },
   "prisma": {
     "seed": "node prisma/seed.js"

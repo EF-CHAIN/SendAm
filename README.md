@@ -291,6 +291,11 @@ Notes for the deployment checklist:
 - `VITE_WS_URL` is read by the admin websocket client but is **not** present in
   `apps/admin/.env.example`. Leave it unset unless the API's websocket is served from a different
   host or path than `<admin-host>:3002/ws`; the default already matches the local API port.
+  The API serves that socket itself (`apps/api/src/realtime/adminFeedServer.js`): the client
+  sends `{"type":"auth","token":"…"}` as its first message (the token is never put in the URL),
+  needs the `admin.read` permission, and is closed if it has not authenticated within 5 seconds.
+  Transaction events cross from the worker to the API over Redis pub/sub when `REDIS_URL` is
+  set, and stay in-process otherwise.
 - No analytics variable is consumed by the frontend today — a repo-wide search for `VITE_*` in
   application source returns only the four variables above. Adding one (for example a Vercel
   Analytics or Sentry DSN) requires a code change first; setting the variable alone does nothing.
