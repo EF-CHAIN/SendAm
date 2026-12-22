@@ -83,3 +83,22 @@ export async function fetchMessages(phoneNumber, since) {
     throw new ApiError(`Failed to fetch messages: ${error.message}`);
   }
 }
+
+/**
+ * Fetches the latest real transfers for an identity (#1278), newest first.
+ * @param {string} phoneNumber - The user's phone number identity
+ * @returns {Promise<Array>} { id, receiptId, amount, asset, status, txHash, explorerUrl, createdAt, updatedAt }
+ */
+export async function fetchTransfers(phoneNumber) {
+  try {
+    const response = await fetch(`${API_BASE_URL}/api/sim/transfers/${encodeURIComponent(phoneNumber)}`, {
+      method: 'GET',
+      headers: { 'Accept': 'application/json' },
+    });
+    const data = await handleResponse(response);
+    return Array.isArray(data?.transfers) ? data.transfers : [];
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw new ApiError(`Failed to fetch transfers: ${error.message}`);
+  }
+}

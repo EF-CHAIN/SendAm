@@ -22,6 +22,9 @@ import MessageList, {
 } from './MessageList';
 import EmojiPicker from './EmojiPicker';
 import usePolling from './usePolling';
+import useTransferStatus from './useTransferStatus';
+import TransferStatusCard from './TransferStatusCard';
+import { machineEventsForTransfer } from './transferStatus';
 import {
   PaymentStateMachine,
   PaymentState,
@@ -370,6 +373,16 @@ export default function ChatScreen() {
   }, [stateMachine]);
 
   usePolling(phoneNumber, setMessages);
+
+  const transferStatus = useTransferStatus(phoneNumber);
+  const latestTransfer = transferStatus.latest;
+
+  // Drive the inspector from the backend's transfer status, never from timers.
+  useEffect(() => {
+    for (const [event, payload] of machineEventsForTransfer(latestTransfer, stateMachine.getState())) {
+      stateMachine.transition(event, payload);
+    }
+  }, [latestTransfer?.id, latestTransfer?.status, latestTransfer?.txHash, stateMachine]);
 
   useLayoutEffect(() => {
     if (!emojiPickerOpen && restoreInputFocus.current) {
@@ -725,24 +738,11 @@ export default function ChatScreen() {
     scheduleStatus(userMsgId, MessageStatus.SENT, 300);
     scheduleStatus(userMsgId, MessageStatus.DELIVERED, 600);
 
-    // If current state machine is awaiting PIN and user enters a 4-6 digit PIN
-    if (
-      machineSnapshot.state === PaymentState.AWAITING_PIN ||
-      machineSnapshot.state === PaymentState.RATE_QUOTED
-    ) {
-      if (/^\d{4,6}$/.test(text)) {
-        stateMachine.transition(PaymentEvent.AUTHORIZE);
-        // Simulate immediate stellar settlement progression
-        setTimeout(() => {
-          stateMachine.transition(PaymentEvent.SUBMIT);
-        }, 400);
-        setTimeout(() => {
-          stateMachine.transition(PaymentEvent.STELLAR_SUCCESS, {
-            txHash: `${Date.now().toString(16).padEnd(64, '0')}`,
-          });
-        }, 800);
-      }
-    } else if (machineSnapshot.state === PaymentState.IDLE) {
+    // A PIN reply no longer moves the inspector by itself: authorisation and
+    // settlement follow the real transfer from /api/sim/transfers (#1278).
+    const followsPayment =
+      machineSnapshot.state !== PaymentState.IDLE || /^\d{4,6}$/.test(String(text).trim());
+    if (machineSnapshot.state === PaymentState.IDLE) {
       const parsed = stateMachine.parsePaymentIntent(text);
       if (parsed) {
         stateMachine.transition(PaymentEvent.START_VOICE_COMMAND);
@@ -779,16 +779,14 @@ export default function ChatScreen() {
       // Bot replied: mark user message as read (double blue ticks)
       updateMessageStatus(userMsgId, MessageStatus.READ);
       appendBotReplies(replies);
+      // A reply in a payment may have created or moved a transfer: read its real
+      // status. Ordinary chat (balance, help, menus) makes no extra request.
       if (
-        machineSnapshot.state === 'AUTHORIZING' ||
-        machineSnapshot.state === 'SUBMITTING' ||
-        machineSnapshot.state === PaymentState.AUTHORIZING ||
-        machineSnapshot.state === PaymentState.SUBMITTING ||
-        machineSnapshot.state === PaymentState.SETTLING_STELLAR
+        followsPayment ||
+        stateMachine.getState() !== PaymentState.IDLE ||
+        latestTransfer
       ) {
-        stateMachine.transition(PaymentEvent.STELLAR_SUCCESS, {
-          txHash: `0x${Date.now().toString(16)}`,
-        });
+        transferStatus.refresh();
       }
     } catch (error) {
       const errorReply = `Couldn't reach SendAm: ${error.message}`;
@@ -1540,6 +1538,7 @@ export default function ChatScreen() {
           darkMode={darkMode}
         />
       </View>
+      <TransferStatusCard transfer={latestTransfer} darkMode={darkMode} />
       <MessageAnnouncer messages={messages} />
       {isTyping ? <TypingIndicator darkMode={darkMode} /> : null}
 

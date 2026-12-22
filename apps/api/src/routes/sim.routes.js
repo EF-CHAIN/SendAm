@@ -56,4 +56,23 @@ router.get(
   simController.listMessages,
 );
 
+router.get(
+  '/transfers/:phone',
+  validateRequest({
+    params: {
+      allowedKeys: ['phone'],
+      required: ['phone'],
+      fields: {
+        phone: {
+          type: 'string',
+          trim: true,
+          custom: (value) => value.length > 5,
+          message: 'A valid phone number is required',
+        },
+      },
+    },
+  }),
+  simController.listTransfers,
+);
+
 module.exports = router;

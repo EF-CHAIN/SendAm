@@ -39,6 +39,10 @@ beforeEach(() => {
 });
 afterEach(() => jest.useRealTimers());
 
+// A voice note sends a payment command, so the screen also reads its transfer
+// status (#1278); these checks count only the message that was sent.
+const messagePosts = () => global.fetch.mock.calls.filter(([url]) => String(url).endsWith('/api/sim/message'));
+
 describe('ChatScreen controls', () => {
   beforeEach(async () => {
     await act(async () => { renderer = create(<ChatScreen />); });
@@ -140,7 +144,7 @@ describe('ChatScreen controls', () => {
     expect(global.fetch).not.toHaveBeenCalled();
 
     await press('Send voice note');
-    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(messagePosts()).toHaveLength(1);
     expect(control('Play voice note')).toBeTruthy();
     expect(control('Record voice note')).toBeTruthy();
   });
@@ -166,7 +170,7 @@ describe('ChatScreen controls', () => {
 
     await act(async () => { mic().onPressIn(); mic().onLongPress(); });
     await act(async () => { mic().onPressOut(); });
-    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(messagePosts()).toHaveLength(1);
   });
 });
 

@@ -140,6 +140,13 @@ as direction `out` and returned inline in the response:
 3 seconds, advancing the `since` cursor to the newest `createdAt` and merging remote rows into the
 optimistic local list by matching text and sender, so sent messages are not duplicated.
 
+**Transfer status.** The payment inspector and the status card under the conversation follow
+`GET /api/sim/transfers/:phone`, not local timers: after a reply in a payment (or a PIN reply) the
+simulator reads the session's latest transfer, polls every 2 seconds while it is pending, and stops
+once it is settled or failed. A wrong PIN therefore never shows "settled", and the explorer link
+appears only when the backend has a transaction hash (`src/useTransferStatus.js`,
+`src/transferStatus.js`, `src/TransferStatusCard.js`).
+
 Validation behaviour, verified against `apps/api/src/controllers/sim.controller.js`:
 
 | Case | Result |
