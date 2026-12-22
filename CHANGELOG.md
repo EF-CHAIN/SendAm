@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- API startup refuses a deployment whose `STELLAR_NETWORK_PASSPHRASE`, `HORIZON_URL` or Soroban RPC endpoints (`SOROBAN_RPC_URL`, `SOROBAN_RPC_URLS`) belong to a different network than `STELLAR_NETWORK`, and lists every mismatch in one error (#1101).
 - API worker purges completed and failed BullMQ job history older than `QUEUE_HISTORY_RETENTION_DAYS` (default 7) daily via `queue.clean()` in bounded batches, keeping Redis memory bounded (#1017).
 - API logger and HTTP access log redact Stellar secret keys, PINs and phone numbers through the shared `middlewares/redactPii` module (#1020).
 - API exports Prometheus metrics `stellar_tx_submission_duration_seconds`, `stellar_tx_result_total{result}`, `stellar_tx_failure_codes_total{code}`, `stellar_fee_charged_stroops_total` and `stellar_base_fee_stroops`, with a `SendAmStellarSubmissionFailureRateHigh` alert at more than 2% failures over 5 minutes (#1019).
