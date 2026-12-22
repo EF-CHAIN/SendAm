@@ -1,8 +1,50 @@
-#![no_std]
-
 use soroban_sdk::{
-    contractclient, contracterror, contracttype, symbol_short, Address, BytesN, Env,
+    contractclient, contracterror, contractevent, contracttype, Address, BytesN,
+    ContractExecutable, Env,
 };
+
+// The events below keep the topics and data the contract has always published, so anything
+// reading them sees no change: topics `(name, admin)`, and the data either one value or a
+// list of values.
+
+/// The admin role was handed to `new_admin`. Topics `("set_adm", admin)`, data `new_admin`.
+#[contractevent(topics = ["set_adm"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminChanged {
+    #[topic]
+    pub admin: Address,
+    pub new_admin: Address,
+}
+
+/// An upgrade was proposed. Topics `("propose", admin)`, data `(new_wasm_hash, unlock_at)`.
+#[contractevent(topics = ["propose"], data_format = "vec")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeProposed {
+    #[topic]
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+    pub unlock_at: u64,
+}
+
+/// A pending upgrade was cancelled. Topics `("cancel", admin)`, data `new_wasm_hash`.
+#[contractevent(topics = ["cancel"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeCancelled {
+    #[topic]
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+}
+
+/// The contract code was replaced. Topics `("upgrade", admin)`, data
+/// `(old_wasm_hash, new_wasm_hash)`.
+#[contractevent(topics = ["upgrade"], data_format = "vec")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Upgraded {
+    #[topic]
+    pub admin: Address,
+    pub old_wasm_hash: BytesN<32>,
+    pub new_wasm_hash: BytesN<32>,
+}
 
 /// Required timelock duration before a proposed WASM upgrade can be executed.
 /// Enforces a 48-hour delay (172,800 seconds).
@@ -96,10 +138,11 @@ impl UpgradeManager {
     ) -> Result<(), UpgradeError> {
         Self::assert_admin(env, current_admin)?;
         env.storage().instance().set(&UpgradeDataKey::Admin, new_admin);
-        env.events().publish(
-            (symbol_short!("set_adm"), current_admin.clone()),
-            new_admin.clone(),
-        );
+        AdminChanged {
+            admin: current_admin.clone(),
+            new_admin: new_admin.clone(),
+        }
+        .publish(env);
         Ok(())
     }
 
@@ -141,10 +184,12 @@ impl UpgradeManager {
             .set(&UpgradeDataKey::PendingUpgrade, &proposal);
 
         // Emit proposal event with target hash and unlock timestamp
-        env.events().publish(
-            (symbol_short!("propose"), admin.clone()),
-            (new_wasm_hash.clone(), unlock_at),
-        );
+        UpgradeProposed {
+            admin: admin.clone(),
+            new_wasm_hash: new_wasm_hash.clone(),
+            unlock_at,
+        }
+        .publish(env);
 
         Ok(unlock_at)
     }
@@ -157,10 +202,11 @@ impl UpgradeManager {
             env.storage()
                 .instance()
                 .remove(&UpgradeDataKey::PendingUpgrade);
-            env.events().publish(
-                (symbol_short!("cancel"), admin.clone()),
-                proposal.new_wasm_hash,
-            );
+            UpgradeCancelled {
+                admin: admin.clone(),
+                new_wasm_hash: proposal.new_wasm_hash,
+            }
+            .publish(env);
             Ok(())
         } else {
             Err(UpgradeError::NoUpgradePending)
@@ -202,7 +248,8 @@ impl UpgradeManager {
         let old_wasm_hash = Self::get_current_wasm_hash(env);
 
         // Update contract bytecode via Soroban deployer
-        env.deployer().update_current_contract_wasm(new_wasm_hash.clone());
+        env.deployer()
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash.clone()));
 
         // Update recorded WASM hash and clear pending proposal
         env.storage()
@@ -213,10 +260,12 @@ impl UpgradeManager {
             .remove(&UpgradeDataKey::PendingUpgrade);
 
         // Emit upgrade event: topic = (symbol_short!("upgrade"), admin), data = (old_wasm_hash, new_wasm_hash)
-        env.events().publish(
-            (symbol_short!("upgrade"), admin.clone()),
-            (old_wasm_hash, new_wasm_hash.clone()),
-        );
+        Upgraded {
+            admin: admin.clone(),
+            old_wasm_hash,
+            new_wasm_hash: new_wasm_hash.clone(),
+        }
+        .publish(env);
 
         Ok(())
     }
@@ -288,6 +337,7 @@ mod test {
     use super::*;
     use soroban_sdk::{
         contract, contractimpl,
+        symbol_short,
         testutils::{Address as _, Events, Ledger},
         vec, Address, BytesN, Env, IntoVal,
     };
@@ -430,5 +480,54 @@ mod test {
         // Attempt upgrade with mismatched hash
         let res = client.try_upgrade(&admin, &different_wasm);
         assert!(res.is_err());
+    }
+
+    /// The typed events must publish exactly what `env.events().publish(topics, data)` did
+    /// before the migration.
+    #[test]
+    fn test_events_keep_their_published_format() {
+        let (env, admin, _attacker, client) = setup_env();
+        let id = client.address.clone();
+        let new_wasm = BytesN::from_array(&env, &[2u8; 32]);
+
+        let unlock_at = client.propose_upgrade(&admin, &new_wasm);
+        assert_eq!(
+            env.events().all(),
+            vec![
+                &env,
+                (
+                    id.clone(),
+                    (symbol_short!("propose"), admin.clone()).into_val(&env),
+                    (new_wasm.clone(), unlock_at).into_val(&env),
+                ),
+            ]
+        );
+
+        client.cancel_upgrade(&admin);
+        assert_eq!(
+            env.events().all(),
+            vec![
+                &env,
+                (
+                    id.clone(),
+                    (symbol_short!("cancel"), admin.clone()).into_val(&env),
+                    new_wasm.into_val(&env),
+                ),
+            ]
+        );
+
+        let new_admin = Address::generate(&env);
+        client.set_admin(&admin, &new_admin);
+        assert_eq!(
+            env.events().all(),
+            vec![
+                &env,
+                (
+                    id,
+                    (symbol_short!("set_adm"), admin).into_val(&env),
+                    new_admin.into_val(&env),
+                ),
+            ]
+        );
     }
 }

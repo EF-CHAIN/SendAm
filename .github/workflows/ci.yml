@@ -54,6 +54,57 @@ jobs:
           git diff --name-only "$BASE_SHA" "$HEAD_SHA" \
             | xargs -d '\n' --no-run-if-empty node apps/api/scripts/check-test-coverage.js
 
+  soroban-contracts:
+    name: Soroban contracts (build, size, test, clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain with the wasm32v1-none target
+        run: |
+          rustup toolchain install stable --target wasm32v1-none --component clippy
+          rustup default stable
+      # soroban-sdk 30 refuses to build a contract for wasm with anything but
+      # `stellar contract build` from stellar-cli v30 or newer.
+      - name: Install stellar-cli v30
+        uses: stellar/stellar-cli@v30.1.0
+      - name: Cache cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: soroban-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: soroban-${{ runner.os }}-
+      - name: Build every contract with stellar contract build
+        run: |
+          stellar --version
+          stellar contract build
+      - name: Check every wasm artifact is at most 128 KB
+        run: |
+          limit=$((128 * 1024))
+          shopt -s nullglob
+          files=(target/wasm32v1-none/release/*.wasm)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::stellar contract build produced no wasm under target/wasm32v1-none/release"
+            exit 1
+          fi
+          status=0
+          for file in "${files[@]}"; do
+            size=$(stat -c %s "$file")
+            printf '%8d bytes  %s\n' "$size" "$file"
+            if [ "$size" -gt "$limit" ]; then
+              echo "::error file=$file::$file is $size bytes, over the $limit byte limit"
+              status=1
+            fi
+          done
+          exit "$status"
+      # The smart-wallet tests import the wasm built above, so this runs after the build.
+      - name: Run contract tests
+        run: cargo test --workspace
+      - name: Lint contracts
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
   attest-soroban-wasm:
     name: Attest Soroban WASM provenance
     runs-on: ubuntu-latest
@@ -64,17 +115,18 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust toolchain with WASM target
+      - name: Install Rust toolchain with the wasm32v1-none target
         run: |
-          rustup toolchain install stable --target wasm32-unknown-unknown
+          rustup toolchain install stable --target wasm32v1-none
           rustup default stable
+      - name: Install stellar-cli v30
+        uses: stellar/stellar-cli@v30.1.0
       - name: Build release Soroban WASM artifacts
-        working-directory: contracts
-        run: cargo build --release --target wasm32-unknown-unknown
+        run: stellar contract build
       - name: Check compiled WASM artifacts
         id: wasm
         run: |
-          FILES=$(ls contracts/target/wasm32-unknown-unknown/release/*.wasm 2>/dev/null || true)
+          FILES=$(ls target/wasm32v1-none/release/*.wasm 2>/dev/null || true)
           if [ -n "$FILES" ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
@@ -84,4 +136,4 @@ jobs:
         if: steps.wasm.outputs.present == 'true'
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: 'contracts/target/wasm32-unknown-unknown/release/*.wasm'
+          subject-path: 'target/wasm32v1-none/release/*.wasm'

@@ -1,8 +1,11 @@
 #![no_std]
+// `set_rate_signed` takes eight arguments, and so do the client functions generated for it.
+// Changing that would change the contract's interface.
+#![allow(clippy::too_many_arguments)]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short,
-    Address, Bytes, BytesN, Env, Symbol, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, Address, Bytes, BytesN,
+    Env, Symbol, Vec,
 };
 
 /// Default maximum allowable age of price feeds (5 minutes = 300 seconds).
@@ -144,6 +147,78 @@ pub trait RateOracleTrait {
     fn get_rate_data_unchecked(env: Env, base: Symbol, quote: Symbol) -> Result<RateData, OracleError>;
 }
 
+// The events below keep the topics and data the contract has always published: topics
+// `(name, admin)` with one value as data, and for a rate update topics
+// `("rate_upd", base, quote)` with data `(rate, decimals, timestamp)`.
+
+#[contractevent(topics = ["init"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleInitialized {
+    #[topic]
+    pub admin: Address,
+    pub max_staleness_seconds: u64,
+}
+
+#[contractevent(topics = ["set_adm"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminChanged {
+    #[topic]
+    pub admin: Address,
+    pub new_admin: Address,
+}
+
+#[contractevent(topics = ["cfg_stale"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StalenessConfigured {
+    #[topic]
+    pub admin: Address,
+    pub max_staleness_seconds: u64,
+}
+
+#[contractevent(topics = ["add_sgn"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeedSignerAdded {
+    #[topic]
+    pub admin: Address,
+    pub signer: Address,
+}
+
+#[contractevent(topics = ["rem_sgn"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeedSignerRemoved {
+    #[topic]
+    pub admin: Address,
+    pub signer: Address,
+}
+
+#[contractevent(topics = ["add_pk"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PubkeySignerAdded {
+    #[topic]
+    pub admin: Address,
+    pub pubkey: BytesN<32>,
+}
+
+#[contractevent(topics = ["rem_pk"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PubkeySignerRemoved {
+    #[topic]
+    pub admin: Address,
+    pub pubkey: BytesN<32>,
+}
+
+#[contractevent(topics = ["rate_upd"], data_format = "vec")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RateUpdated {
+    #[topic]
+    pub base: Symbol,
+    #[topic]
+    pub quote: Symbol,
+    pub rate: i128,
+    pub decimals: u32,
+    pub timestamp: u64,
+}
+
 #[contract]
 pub struct RateOracle;
 
@@ -162,10 +237,11 @@ impl RateOracleTrait for RateOracle {
             .instance()
             .set(&DataKey::MaxStalenessSeconds, &max_staleness_seconds);
 
-        env.events().publish(
-            (symbol_short!("init"), admin.clone()),
+        OracleInitialized {
+            admin: admin.clone(),
             max_staleness_seconds,
-        );
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -185,10 +261,11 @@ impl RateOracleTrait for RateOracle {
         }
 
         env.storage().instance().set(&DataKey::Admin, &new_admin);
-        env.events().publish(
-            (symbol_short!("set_adm"), current_admin),
+        AdminChanged {
+            admin: current_admin,
             new_admin,
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -217,10 +294,11 @@ impl RateOracleTrait for RateOracle {
             .instance()
             .set(&DataKey::MaxStalenessSeconds, &max_staleness_seconds);
 
-        env.events().publish(
-            (symbol_short!("cfg_stale"), admin),
+        StalenessConfigured {
+            admin,
             max_staleness_seconds,
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -235,10 +313,8 @@ impl RateOracleTrait for RateOracle {
             .instance()
             .set(&DataKey::FeedSigner(signer.clone()), &true);
 
-        env.events().publish(
-            (symbol_short!("add_sgn"), admin),
-            signer,
-        );
+        FeedSignerAdded { admin, signer }
+        .publish(&env);
         Ok(())
     }
 
@@ -253,10 +329,8 @@ impl RateOracleTrait for RateOracle {
             .instance()
             .remove(&DataKey::FeedSigner(signer.clone()));
 
-        env.events().publish(
-            (symbol_short!("rem_sgn"), admin),
-            signer,
-        );
+        FeedSignerRemoved { admin, signer }
+        .publish(&env);
         Ok(())
     }
 
@@ -278,10 +352,8 @@ impl RateOracleTrait for RateOracle {
             .instance()
             .set(&DataKey::PubkeySigner(pubkey.clone()), &true);
 
-        env.events().publish(
-            (symbol_short!("add_pk"), admin),
-            pubkey,
-        );
+        PubkeySignerAdded { admin, pubkey }
+        .publish(&env);
         Ok(())
     }
 
@@ -296,10 +368,8 @@ impl RateOracleTrait for RateOracle {
             .instance()
             .remove(&DataKey::PubkeySigner(pubkey.clone()));
 
-        env.events().publish(
-            (symbol_short!("rem_pk"), admin),
-            pubkey,
-        );
+        PubkeySignerRemoved { admin, pubkey }
+        .publish(&env);
         Ok(())
     }
 
@@ -453,10 +523,14 @@ impl RateOracle {
         env.storage().instance().set(&key, &new_data);
 
         // Emit rate update event
-        env.events().publish(
-            (symbol_short!("rate_upd"), base, quote),
-            (rate, decimals, timestamp),
-        );
+        RateUpdated {
+            base,
+            quote,
+            rate,
+            decimals,
+            timestamp,
+        }
+        .publish(env);
 
         Ok(())
     }
@@ -466,8 +540,9 @@ impl RateOracle {
 mod test {
     use super::*;
     use soroban_sdk::{
+        symbol_short,
         testutils::{Address as _, Events, Ledger},
-        vec, Address, BytesN, Env, Symbol,
+        vec, Address, Env, Event as _, IntoVal, Symbol,
     };
 
     fn setup_oracle() -> (Env, Address, Address, RateOracleClient<'static>) {
@@ -666,5 +741,98 @@ mod test {
         let jpy = Symbol::new(&env, "JPY");
 
         assert_eq!(client.try_get_rate(&eur, &jpy), Err(Ok(OracleError::RateNotFound)));
+    }
+
+    /// The typed events must publish exactly what `env.events().publish(topics, data)` did
+    /// before the migration, so indexers reading the old format keep working.
+    #[test]
+    fn test_events_keep_their_published_format() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000_000);
+        let id = env.register(RateOracle, ());
+        let client = RateOracleClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let signer = Address::generate(&env);
+
+        client.init(&admin, &300);
+        assert_eq!(
+            env.events().all(),
+            vec![
+                &env,
+                (
+                    id.clone(),
+                    (symbol_short!("init"), admin.clone()).into_val(&env),
+                    300u64.into_val(&env),
+                ),
+            ]
+        );
+
+        client.add_feed_signer(&admin, &signer);
+        assert_eq!(
+            env.events().all(),
+            vec![
+                &env,
+                (
+                    id.clone(),
+                    (symbol_short!("add_sgn"), admin.clone()).into_val(&env),
+                    signer.clone().into_val(&env),
+                ),
+            ]
+        );
+
+        let base = Symbol::new(&env, "NGN");
+        let quote = Symbol::new(&env, "USDC");
+        client.set_rate(&signer, &base, &quote, &16_000_000_000i128, &7, &1_000_000);
+        assert_eq!(
+            env.events().all(),
+            vec![
+                &env,
+                (
+                    id.clone(),
+                    (symbol_short!("rate_upd"), base.clone(), quote.clone()).into_val(&env),
+                    (16_000_000_000i128, 7u32, 1_000_000u64).into_val(&env),
+                ),
+            ]
+        );
+        // And the same event through its type.
+        assert_eq!(
+            env.events().all(),
+            [RateUpdated {
+                base,
+                quote,
+                rate: 16_000_000_000,
+                decimals: 7,
+                timestamp: 1_000_000,
+            }
+            .to_xdr(&env, &id)]
+        );
+
+        client.set_max_staleness(&admin, &600);
+        assert_eq!(
+            env.events().all(),
+            vec![
+                &env,
+                (
+                    id.clone(),
+                    (symbol_short!("cfg_stale"), admin.clone()).into_val(&env),
+                    600u64.into_val(&env),
+                ),
+            ]
+        );
+
+        let new_admin = Address::generate(&env);
+        client.set_admin(&admin, &new_admin);
+        assert_eq!(
+            env.events().all(),
+            vec![
+                &env,
+                (
+                    id.clone(),
+                    (symbol_short!("set_adm"), admin).into_val(&env),
+                    new_admin.into_val(&env),
+                ),
+            ]
+        );
     }
 }
