@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { TARGET_CURRENCIES, SOURCE_CURRENCIES } from '@/lib/currencyConstants.js';
+import { TARGET_CURRENCIES } from '@/lib/currencyConstants.js';
 import { GITHUB_URL } from '@/lib/links.js';
 
 const html = readFileSync(resolve(__dirname, '../../index.html'), 'utf8');
@@ -54,9 +54,11 @@ describe('index.html JSON-LD structured data', () => {
     expect(served).toEqual(corridors);
   });
 
-  it('keeps currenciesAccepted in sync with the supported source currencies', () => {
-    const accepted = byType('FinancialService').currenciesAccepted.split(',').map((c) => c.trim());
-    expect(accepted).toEqual(SOURCE_CURRENCIES.map((c) => c.code));
+  it('does not publish flat-fee priceRange or live currenciesAccepted claims', () => {
+    const service = byType('FinancialService');
+    expect(service.priceRange).toBeUndefined();
+    expect(service.currenciesAccepted).toBeUndefined();
+    expect(service.description).not.toMatch(/flat\s*1%/i);
   });
 
   it('uses unique, absolute @id values', () => {

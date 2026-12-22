@@ -466,3 +466,318 @@ describe('SEP-24 Status Polling and Webhook Handlers (#946)', () => {
     });
   });
 });
+
+describe('SEP-24 status alerts are localized (#1316)', () => {
+  const base = {
+    kind: 'withdrawal',
+    amount: '50',
+    assetCode: 'USDC',
+    anchorTransactionId: 'anc-77',
+  };
+
+  const expected = {
+    completed: {
+      en: 'Your 50 USDC withdrawal has been completed (Ref: anc-77). Stellar tx: abc123.',
+      fr: 'Votre retrait de 50 USDC est terminé (Réf. : anc-77). Transaction Stellar : abc123.',
+      es: 'Su retiro de 50 USDC se ha completado (Ref.: anc-77). Transacción Stellar: abc123.',
+    },
+    refunded: {
+      en: 'Your 50 USDC withdrawal has been refunded (Ref: anc-77): Returned to wallet.',
+      fr: 'Votre retrait de 50 USDC a été remboursé (Réf. : anc-77) : Returned to wallet.',
+      es: 'Su retiro de 50 USDC ha sido reembolsado (Ref.: anc-77): Returned to wallet.',
+    },
+    error: {
+      en: 'Your 50 USDC withdrawal failed (Ref: anc-77): Invalid bank account. Please contact support if funds were debited.',
+      fr: 'Votre retrait de 50 USDC a échoué (Réf. : anc-77) : Invalid bank account. Contactez le support si des fonds ont été débités.',
+      es: 'Su retiro de 50 USDC ha fallado (Ref.: anc-77): Invalid bank account. Contacte con soporte si se debitaron fondos.',
+    },
+  };
+  const extras = {
+    completed: { stellarTransactionId: 'abc123' },
+    refunded: { message: 'Returned to wallet' },
+    error: { message: 'Invalid bank account' },
+  };
+
+  for (const [status, byLocale] of Object.entries(expected)) {
+    for (const [locale, text] of Object.entries(byLocale)) {
+      test(`${status} in ${locale}`, () => {
+        assert.equal(
+          sep24PollJob.formatSep24StatusMessage({ ...base, ...extras[status], anchorStatus: status, locale }),
+          text,
+        );
+      });
+    }
+  }
+
+  test('a deposit uses the localized deposit noun', () => {
+    const args = { ...base, kind: 'deposit', anchorStatus: 'pending_stellar' };
+    assert.equal(
+      sep24PollJob.formatSep24StatusMessage({ ...args, locale: 'en' }),
+      'Update: your 50 USDC deposit is settling on the Stellar network (Ref: anc-77).',
+    );
+    assert.match(sep24PollJob.formatSep24StatusMessage({ ...args, locale: 'fr' }), /votre dépôt de 50 USDC/);
+    assert.match(sep24PollJob.formatSep24StatusMessage({ ...args, locale: 'es' }), /su depósito de 50 USDC/);
+  });
+
+  test('an unsupported or missing locale falls back to English', () => {
+    const args = { ...base, ...extras.completed, anchorStatus: 'completed' };
+    assert.equal(sep24PollJob.formatSep24StatusMessage({ ...args, locale: 'de' }), expected.completed.en);
+    assert.equal(sep24PollJob.formatSep24StatusMessage({ ...args, locale: undefined }), expected.completed.en);
+    assert.equal(sep24PollJob.formatSep24StatusMessage(args), expected.completed.en);
+  });
+
+  test('links and anchor text are passed through unchanged, never re-interpolated', () => {
+    const text = sep24PollJob.formatSep24StatusMessage({
+      ...base,
+      anchorStatus: 'pending_user',
+      message: 'Upload ID {ref}',
+      moreInfoUrl: 'https://anchor.example/tx/anc-77?step=1',
+      locale: 'fr',
+    });
+    assert.equal(
+      text,
+      'Action requise : notre partenaire a besoin d\'une confirmation supplémentaire pour votre retrait de 50 USDC (Réf. : anc-77). : Upload ID {ref} Détails : https://anchor.example/tx/anc-77?step=1',
+    );
+  });
+
+  test('every alerting status has a translation in every locale; non-alerting statuses stay silent', () => {
+    const { catalog, SUPPORTED_LOCALES } = require('../src/i18n/messages');
+    for (const status of [...sep24PollJob.SEP24_ACTIVE_STATUSES, ...sep24PollJob.SEP24_TERMINAL_STATUSES]) {
+      const text = sep24PollJob.formatSep24StatusMessage({ ...base, anchorStatus: status, locale: 'en' });
+      if (status === 'incomplete') {
+        assert.equal(text, null);
+        continue;
+      }
+      for (const locale of SUPPORTED_LOCALES) {
+        assert.equal(typeof catalog[locale][`sep24_${status}`], 'string', `${locale}.sep24_${status}`);
+      }
+    }
+  });
+
+  test('applySep24StatusUpdate writes the alert in the transaction user\'s locale', async () => {
+    for (const [locale, pattern] of [['es', /^Su retiro de 50 USDC ha sido reembolsado/], ['fr', /^Votre retrait de 50 USDC a été remboursé/], [null, /^Your 50 USDC withdrawal has been refunded/]]) {
+      const id = `tx-locale-${locale || 'none'}`;
+      transactionsStore.set(id, {
+        id,
+        userId: 'user-loc',
+        user: { id: 'user-loc', phoneNumber: '+2348011112222', locale },
+        type: 'withdrawal',
+        amount: '50',
+        asset: 'USDC',
+        rail: 'sep24',
+        status: 'processing',
+        providerTransactionId: `anc-${id}`,
+        metadata: {
+          sep24: { anchorTransactionId: `anc-${id}`, anchorStatus: 'pending_anchor', kind: 'withdrawal', assetCode: 'USDC' },
+        },
+      });
+
+      const res = await sep24PollJob.applySep24StatusUpdate({
+        transaction: transactionsStore.get(id),
+        anchorTransaction: { id: `anc-${id}`, kind: 'withdrawal', status: 'refunded', message: 'Returned to wallet' },
+        source: 'poll',
+      });
+
+      assert.equal(res.notified, true);
+      assert.match(notificationsSent[notificationsSent.length - 1].body, pattern);
+    }
+  });
+});
+
+describe('SEP-24 monotonic guards, adaptive backoff & ledger reconciliation (#1382)', () => {
+  test('blocks active-stage and terminal regressive transitions without overwriting state', async () => {
+    transactionsStore.set('tx-mono', {
+      id: 'tx-mono',
+      userId: 'user-mono',
+      user: { id: 'user-mono', phoneNumber: '+2348011112222', locale: 'en' },
+      type: 'deposit',
+      amount: '100',
+      asset: 'USDC',
+      rail: 'sep24',
+      status: 'processing',
+      providerTransactionId: 'anc-mono',
+      metadata: {
+        sep24: { anchorTransactionId: 'anc-mono', anchorStatus: 'pending_stellar', kind: 'deposit', assetCode: 'USDC' },
+      },
+    });
+
+    // Active-stage regression: pending_stellar -> pending_anchor
+    const regressActive = await sep24PollJob.applySep24StatusUpdate({
+      transaction: transactionsStore.get('tx-mono'),
+      anchorTransaction: { id: 'anc-mono', status: 'pending_anchor' },
+      source: 'poll',
+    });
+    assert.equal(regressActive.updated, false);
+    assert.equal(regressActive.ignoredRegression, true);
+    assert.equal(regressActive.ignoredTerminal, false);
+    assert.equal(transactionsStore.get('tx-mono').metadata.sep24.anchorStatus, 'pending_stellar');
+    assert.equal(notificationsSent.length, 0);
+
+    // Forward transition: pending_stellar -> completed
+    const completed = await sep24PollJob.applySep24StatusUpdate({
+      transaction: transactionsStore.get('tx-mono'),
+      anchorTransaction: { id: 'anc-mono', status: 'completed', amount_out: '100' },
+      source: 'poll',
+    });
+    assert.equal(completed.updated, true);
+    assert.equal(transactionsStore.get('tx-mono').status, 'success');
+
+    // Terminal regression: completed -> pending_anchor
+    const regressTerminal = await sep24PollJob.applySep24StatusUpdate({
+      transaction: transactionsStore.get('tx-mono'),
+      anchorTransaction: { id: 'anc-mono', status: 'pending_anchor' },
+      source: 'webhook',
+    });
+    assert.equal(regressTerminal.updated, false);
+    assert.equal(regressTerminal.ignoredRegression, true);
+    assert.equal(regressTerminal.ignoredTerminal, true);
+    assert.equal(transactionsStore.get('tx-mono').metadata.sep24.anchorStatus, 'completed');
+  });
+
+  test('computes adaptive poll intervals (fast <10m, medium >=10m, slow >=60m, error backoff capped)', () => {
+    const startMs = Date.parse('2026-12-20T00:00:00.000Z');
+
+    // < 10 minutes: fast 15s
+    assert.equal(
+      sep24PollJob.computeAdaptivePollIntervalMs({ createdAt: startMs, nowMs: startMs + 2 * 60 * 1000 }),
+      sep24PollJob.ADAPTIVE_POLL_FAST_MS,
+    );
+    // >= 10 minutes: slower 60s
+    assert.equal(
+      sep24PollJob.computeAdaptivePollIntervalMs({ createdAt: startMs, nowMs: startMs + 10 * 60 * 1000 }),
+      sep24PollJob.ADAPTIVE_POLL_MEDIUM_MS,
+    );
+    // >= 60 minutes: slow 300s
+    assert.equal(
+      sep24PollJob.computeAdaptivePollIntervalMs({ createdAt: startMs, nowMs: startMs + 65 * 60 * 1000 }),
+      sep24PollJob.ADAPTIVE_POLL_SLOW_MS,
+    );
+    // Error backoff doubles and caps at maxMs
+    assert.equal(
+      sep24PollJob.computeAdaptivePollIntervalMs({ createdAt: startMs, nowMs: startMs + 60_000, consecutiveErrors: 2 }),
+      sep24PollJob.ADAPTIVE_POLL_FAST_MS * 4,
+    );
+    assert.equal(
+      sep24PollJob.computeAdaptivePollIntervalMs({ createdAt: startMs, nowMs: startMs + 65 * 60 * 1000, consecutiveErrors: 5 }),
+      sep24PollJob.ADAPTIVE_POLL_MAX_MS,
+    );
+  });
+
+  test('runSep24PollSweep enforces adaptive backoff when polling stalled transactions', async () => {
+    await withAnchorAndWebhookServers(async ({ anchorUrl }) => {
+      let nowMs = Date.parse('2026-12-20T00:00:00.000Z');
+      transactionsStore.set('tx-backoff', {
+        id: 'tx-backoff',
+        userId: 'user-bo',
+        user: { id: 'user-bo', phoneNumber: '+2348011112222', locale: 'en' },
+        type: 'deposit',
+        amount: '100',
+        asset: 'USDC',
+        rail: 'sep24',
+        status: 'pending',
+        createdAt: new Date(nowMs).toISOString(),
+        providerTransactionId: 'anc-bo',
+        metadata: {
+          sep24: {
+            anchorTransactionId: 'anc-bo',
+            anchorStatus: 'pending_user_transfer_start',
+            kind: 'deposit',
+            assetCode: 'USDC',
+            transferServerUrl: anchorUrl,
+          },
+        },
+      });
+      anchorTxStates.set('anc-bo', { id: 'anc-bo', status: 'pending_user_transfer_start' });
+
+      // First sweep polls immediately (<10m -> schedules nextPollAt +15s)
+      const s1 = await sep24PollJob.runSep24PollSweep({ prismaClient: mockPrisma, now: () => nowMs });
+      assert.equal(s1.polled, 1);
+      assert.equal(s1.skippedBackoff, 0);
+      assert.equal(transactionsStore.get('tx-backoff').metadata.sep24.pollIntervalMs, 15_000);
+
+      // 5s later: still within 15s fast window -> skipped
+      nowMs += 5_000;
+      const s2 = await sep24PollJob.runSep24PollSweep({ prismaClient: mockPrisma, now: () => nowMs });
+      assert.equal(s2.polled, 0);
+      assert.equal(s2.skippedBackoff, 1);
+
+      // Advance past 10m threshold -> due immediately, next interval slows to 60s
+      nowMs += 11 * 60 * 1000;
+      const s3 = await sep24PollJob.runSep24PollSweep({ prismaClient: mockPrisma, now: () => nowMs });
+      assert.equal(s3.polled, 1);
+      assert.equal(s3.skippedBackoff, 0);
+      assert.equal(transactionsStore.get('tx-backoff').metadata.sep24.pollIntervalMs, 60_000);
+
+      // 30s later: skipped because slower 60s interval applies after 10m
+      nowMs += 30_000;
+      const s4 = await sep24PollJob.runSep24PollSweep({ prismaClient: mockPrisma, now: () => nowMs });
+      assert.equal(s4.polled, 0);
+      assert.equal(s4.skippedBackoff, 1);
+    });
+  });
+
+  test('applySep24StatusUpdate reconciles completed withdrawal into double-entry ledger idempotently', async () => {
+    const ledgerEntries = [];
+    const prismaWithLedger = {
+      ...mockPrisma,
+      ledgerEntry: {
+        findFirst: async ({ where }) => ledgerEntries.find((e) => e.reference === where.reference) || null,
+        create: async ({ data }) => {
+          const entry = { id: `le-poll-${ledgerEntries.length + 1}`, ...data };
+          ledgerEntries.push(entry);
+          return entry;
+        },
+      },
+    };
+
+    transactionsStore.set('tx-wd-rec', {
+      id: 'tx-wd-rec',
+      userId: 'user-wd',
+      user: { id: 'user-wd', phoneNumber: '+2348011112222', locale: 'en' },
+      type: 'withdrawal',
+      amount: '75',
+      asset: 'USDC',
+      rail: 'sep24',
+      status: 'processing',
+      providerTransactionId: 'anc-wd-rec',
+      metadata: {
+        sep24: { anchorTransactionId: 'anc-wd-rec', anchorStatus: 'pending_anchor', kind: 'withdrawal', assetCode: 'USDC' },
+      },
+    });
+
+    const outcome = await sep24PollJob.applySep24StatusUpdate({
+      transaction: transactionsStore.get('tx-wd-rec'),
+      anchorTransaction: {
+        id: 'anc-wd-rec',
+        kind: 'withdrawal',
+        status: 'completed',
+        amount_in: '75',
+        amount_out: '74.5',
+        stellar_transaction_id: 'stellar-wd-tx-1',
+      },
+      source: 'poll',
+      prismaClient: prismaWithLedger,
+    });
+
+    assert.equal(outcome.updated, true);
+    assert.equal(outcome.ledgerReconciliation.reconciled, true);
+    assert.equal(ledgerEntries.length, 1);
+    assert.equal(ledgerEntries[0].debitAccountId, 'user:user-wd');
+    assert.equal(ledgerEntries[0].creditAccountId, 'clearing:offramp_suspense');
+    assert.equal(ledgerEntries[0].amount, '74.5000000');
+    assert.equal(transactionsStore.get('tx-wd-rec').metadata.sep24.ledgerReconciled, true);
+
+    // Direct re-invocation of reconcileCompletedSep24ToLedger must be a strict idempotent no-op
+    const retry = await sep24PollJob.reconcileCompletedSep24ToLedger({
+      transaction: transactionsStore.get('tx-wd-rec'),
+      anchorTransactionId: 'anc-wd-rec',
+      kind: 'withdrawal',
+      assetCode: 'USDC',
+      amount: '74.5',
+      prismaClient: prismaWithLedger,
+    });
+    assert.equal(retry.reconciled, false);
+    assert.equal(retry.alreadyReconciled, true);
+    assert.equal(ledgerEntries.length, 1);
+  });
+});

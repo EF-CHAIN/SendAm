@@ -41,6 +41,239 @@ const SEP24_STATUS_TO_INTERNAL = Object.freeze({
   too_large: 'failed',
 });
 
+/**
+ * Monotonic progression ranks for SEP-24 transaction lifecycle states (#1382).
+ * Active states advance monotonically; terminal states (>= 100) are immutable.
+ */
+const SEP24_STATUS_RANK = Object.freeze({
+  incomplete: 0,
+  pending_user_transfer_start: 10,
+  pending_user: 15,
+  pending_trust: 15,
+  pending_user_transfer_complete: 20,
+  pending_external: 30,
+  pending_anchor: 40,
+  pending_stellar: 50,
+  completed: 100,
+  refunded: 100,
+  expired: 100,
+  error: 100,
+  no_market: 100,
+  too_small: 100,
+  too_large: 100,
+});
+
+const SEP24_TERMINAL_STATUS_SET = Object.freeze(new Set([
+  'completed',
+  'refunded',
+  'expired',
+  'error',
+  'no_market',
+  'too_small',
+  'too_large',
+]));
+
+/**
+ * Evaluates whether a SEP-24 status transition `currentStatus -> nextStatus`
+ * is permitted by the monotonic lifecycle state machine.
+ *
+ * Prevents both terminal-state overwrites (e.g. `completed -> pending_anchor`)
+ * and active-stage regressions (e.g. `pending_stellar -> pending_anchor` or
+ * `pending_anchor -> pending_user_transfer_start`).
+ *
+ * @param {string|null|undefined} currentStatus
+ * @param {string} nextStatus
+ * @returns {{ allowed: boolean, duplicate: boolean, regressive: boolean,
+ *             terminalLocked: boolean, reason: string }}
+ */
+const canTransitionSep24Status = (currentStatus, nextStatus) => {
+  const next = String(nextStatus || '').trim().toLowerCase();
+  if (!(next in SEP24_STATUS_RANK)) {
+    return {
+      allowed: false,
+      duplicate: false,
+      regressive: false,
+      terminalLocked: false,
+      reason: 'unknown_status',
+    };
+  }
+
+  const current = currentStatus ? String(currentStatus).trim().toLowerCase() : null;
+  if (!current || !(current in SEP24_STATUS_RANK)) {
+    return {
+      allowed: true,
+      duplicate: false,
+      regressive: false,
+      terminalLocked: false,
+      reason: 'initial_status',
+    };
+  }
+
+  if (current === next) {
+    return {
+      allowed: false,
+      duplicate: true,
+      regressive: false,
+      terminalLocked: SEP24_TERMINAL_STATUS_SET.has(current),
+      reason: 'duplicate_status',
+    };
+  }
+
+  if (SEP24_TERMINAL_STATUS_SET.has(current)) {
+    return {
+      allowed: false,
+      duplicate: false,
+      regressive: true,
+      terminalLocked: true,
+      reason: 'terminal_status_immutable',
+    };
+  }
+
+  if (SEP24_STATUS_RANK[next] < SEP24_STATUS_RANK[current]) {
+    return {
+      allowed: false,
+      duplicate: false,
+      regressive: true,
+      terminalLocked: false,
+      reason: 'regressive_status_transition',
+    };
+  }
+
+  return {
+    allowed: true,
+    duplicate: false,
+    regressive: false,
+    terminalLocked: false,
+    reason: 'forward_transition',
+  };
+};
+
+/**
+ * Idempotently reconciles a completed SEP-24 deposit or withdrawal into the
+ * double-entry ledger using deterministic `sep24:<anchorTxId>:settlement`
+ * references so duplicate callbacks or poll sweeps never double-post.
+ */
+const reconcileCompletedSep24ToLedger = async ({
+  transaction,
+  anchorTransactionId,
+  kind = 'deposit',
+  assetCode = 'USDC',
+  amount = null,
+  amountFee = null,
+  stellarTransactionId = null,
+  prismaClient = null,
+  recordClearingTransferFn = null,
+} = {}) => {
+  const refBase = `sep24:${String(anchorTransactionId || transaction?.id || '').trim()}`;
+  const settlementRef = `${refBase}:settlement`;
+  const existingSep24 = transaction?.metadata?.sep24 || {};
+
+  if (existingSep24.ledgerReconciled && existingSep24.ledgerEntryId) {
+    return {
+      reconciled: false,
+      alreadyReconciled: true,
+      reference: existingSep24.ledgerReference || settlementRef,
+      ledgerEntryId: existingSep24.ledgerEntryId,
+    };
+  }
+
+  const resolvedAmount = amount != null && String(amount).trim() !== ''
+    ? String(amount).trim()
+    : (transaction?.amount != null ? String(transaction.amount).trim() : null);
+
+  if (!resolvedAmount || Number(resolvedAmount) <= 0 || !Number.isFinite(Number(resolvedAmount))) {
+    return {
+      reconciled: false,
+      alreadyReconciled: false,
+      skipped: true,
+      reason: 'non_positive_amount',
+      reference: settlementRef,
+    };
+  }
+
+  if (!recordClearingTransferFn && !prismaClient?.ledgerEntry?.create) {
+    return {
+      reconciled: false,
+      alreadyReconciled: false,
+      skipped: true,
+      reason: 'ledger_unavailable',
+      reference: settlementRef,
+    };
+  }
+
+  if (prismaClient?.ledgerEntry?.findFirst) {
+    const existing = await prismaClient.ledgerEntry.findFirst({
+      where: { reference: settlementRef },
+    });
+    if (existing) {
+      return {
+        reconciled: false,
+        alreadyReconciled: true,
+        reference: settlementRef,
+        ledgerEntryId: existing.id || null,
+      };
+    }
+  }
+
+  const { CLEARING_ACCOUNTS, recordClearingTransfer } = require('../payment/doubleEntryLedger');
+  const writer = recordClearingTransferFn || recordClearingTransfer;
+  const isWithdrawal = String(kind || '').toLowerCase().includes('withdraw');
+  const customerAccount = transaction?.userId
+    ? `user:${transaction.userId}`
+    : CLEARING_ACCOUNTS.CUSTOMER_DEPOSITS;
+  const currency = String(assetCode || transaction?.asset || 'USDC').trim().toUpperCase();
+
+  const entry = await writer({
+    debitAccountId: isWithdrawal ? customerAccount : CLEARING_ACCOUNTS.STELLAR_SETTLEMENT,
+    creditAccountId: isWithdrawal ? CLEARING_ACCOUNTS.OFFRAMP_SUSPENSE : customerAccount,
+    amount: resolvedAmount,
+    currency,
+    description: `SEP-24 ${isWithdrawal ? 'withdrawal' : 'deposit'} settlement (${anchorTransactionId})`,
+    transactionId: transaction?.id || null,
+    reference: settlementRef,
+    metadata: {
+      rail: 'sep24',
+      kind: isWithdrawal ? 'withdrawal' : 'deposit',
+      anchorTransactionId,
+      ...(stellarTransactionId ? { stellarTransactionId } : {}),
+    },
+    prisma: prismaClient,
+  });
+
+  let feeEntry = null;
+  if (amountFee != null && Number(amountFee) > 0 && Number.isFinite(Number(amountFee))) {
+    const feeRef = `${refBase}:fee`;
+    const existingFee = prismaClient?.ledgerEntry?.findFirst
+      ? await prismaClient.ledgerEntry.findFirst({ where: { reference: feeRef } })
+      : null;
+    if (!existingFee) {
+      feeEntry = await writer({
+        debitAccountId: customerAccount,
+        creditAccountId: CLEARING_ACCOUNTS.PLATFORM_FEE_REVENUE,
+        amount: String(amountFee).trim(),
+        currency,
+        description: `SEP-24 ${isWithdrawal ? 'withdrawal' : 'deposit'} anchor fee (${anchorTransactionId})`,
+        transactionId: transaction?.id || null,
+        reference: feeRef,
+        metadata: {
+          rail: 'sep24',
+          kind: isWithdrawal ? 'withdrawal' : 'deposit',
+          anchorTransactionId,
+        },
+        prisma: prismaClient,
+      });
+    }
+  }
+
+  return {
+    reconciled: true,
+    alreadyReconciled: false,
+    reference: settlementRef,
+    ledgerEntryId: entry?.id || null,
+    feeLedgerEntryId: feeEntry?.id || null,
+  };
+};
+
 class Sep24Error extends Error {
   constructor(message, { statusCode = 502, code = 'sep24_error', anchorError = null, details = null } = {}) {
     super(message);
@@ -563,6 +796,13 @@ const handleAnchorCallback = async (payload = {}, options = {}) => {
     });
   }
 
+  if (!(anchorStatus in SEP24_STATUS_RANK)) {
+    throw new Sep24Error(`Unsupported SEP-24 status in callback payload: ${anchorStatus}`, {
+      statusCode: 400,
+      code: 'unknown_sep24_status',
+    });
+  }
+
   const internalStatus = SEP24_STATUS_TO_INTERNAL[anchorStatus] || 'processing';
   const redisClient = getRedisClient(options);
   const prismaClient = options.prisma || getDefaultPrisma();
@@ -581,21 +821,99 @@ const handleAnchorCallback = async (payload = {}, options = {}) => {
     });
   }
 
-  const stellarTxId = txPayload.stellar_transaction_id || txPayload.stellar_tx_id || null;
-  const externalTxId = txPayload.external_transaction_id || null;
-  const amountIn = txPayload.amount_in ? String(txPayload.amount_in) : null;
-  const amountOut = txPayload.amount_out ? String(txPayload.amount_out) : null;
-  const amountFee = txPayload.amount_fee ? String(txPayload.amount_fee) : null;
+  const existingMeta = (dbTransaction?.metadata && typeof dbTransaction.metadata === 'object')
+    ? dbTransaction.metadata
+    : {};
+  const existingSep24 = (existingMeta.sep24 && typeof existingMeta.sep24 === 'object')
+    ? existingMeta.sep24
+    : {};
+
+  const currentAnchorStatus = existingSep24.anchorStatus
+    || (cachedSession?.status && cachedSession.status in SEP24_STATUS_RANK ? cachedSession.status : null);
+
+  const transition = canTransitionSep24Status(currentAnchorStatus, anchorStatus);
+  if (!transition.allowed) {
+    if (transition.regressive) {
+      logger.warn('sep24_callback_regressive_status_ignored', {
+        anchorTransactionId,
+        transactionId: dbTransaction?.id || cachedSession?.transactionId || null,
+        currentAnchorStatus,
+        attemptedAnchorStatus: anchorStatus,
+        reason: transition.reason,
+      });
+    }
+    return {
+      updated: false,
+      duplicate: transition.duplicate,
+      ignoredRegression: transition.regressive,
+      ignoredTerminal: transition.terminalLocked,
+      anchorTransactionId,
+      transactionId: dbTransaction?.id || cachedSession?.transactionId || null,
+      anchorStatus: currentAnchorStatus || anchorStatus,
+      attemptedStatus: anchorStatus,
+      internalStatus: dbTransaction?.status || cachedSession?.internalStatus || SEP24_STATUS_TO_INTERNAL[currentAnchorStatus] || internalStatus,
+      kind: txPayload.kind || cachedSession?.kind || dbTransaction?.type || 'deposit',
+      stellarTransactionId: existingSep24.stellarTransactionId || cachedSession?.stellarTransactionId || null,
+      notified: false,
+      ledgerReconciliation: {
+        reconciled: false,
+        alreadyReconciled: Boolean(existingSep24.ledgerReconciled),
+      },
+    };
+  }
+
+  const stellarTxId = txPayload.stellar_transaction_id || txPayload.stellar_tx_id || existingSep24.stellarTransactionId || null;
+  const externalTxId = txPayload.external_transaction_id || existingSep24.externalTransactionId || null;
+  const amountIn = txPayload.amount_in ? String(txPayload.amount_in) : (existingSep24.amountIn || null);
+  const amountOut = txPayload.amount_out ? String(txPayload.amount_out) : (existingSep24.amountOut || null);
+  const amountFee = txPayload.amount_fee ? String(txPayload.amount_fee) : (existingSep24.amountFee || null);
   const kind = txPayload.kind || cachedSession?.kind || dbTransaction?.type || 'deposit';
+  const assetCode = cachedSession?.assetCode || dbTransaction?.asset || txPayload.asset_code || 'USDC';
+
+  let ledgerReconciliation = null;
+  if (anchorStatus === 'completed') {
+    ledgerReconciliation = await reconcileCompletedSep24ToLedger({
+      transaction: dbTransaction || {
+        id: cachedSession?.transactionId || null,
+        userId: cachedSession?.userId || null,
+        amount: cachedSession?.amount || null,
+        asset: assetCode,
+        metadata: existingMeta,
+      },
+      anchorTransactionId,
+      kind,
+      assetCode,
+      amount: amountOut || amountIn || cachedSession?.amount || dbTransaction?.amount || null,
+      amountFee,
+      stellarTransactionId: stellarTxId,
+      prismaClient,
+      recordClearingTransferFn: options.recordClearingTransfer || null,
+    });
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextSep24Meta = {
+    ...existingSep24,
+    anchorTransactionId,
+    anchorStatus,
+    previousAnchorStatus: currentAnchorStatus || null,
+    kind,
+    amountIn,
+    amountOut,
+    amountFee,
+    externalTransactionId: externalTxId,
+    stellarTransactionId: stellarTxId,
+    message: txPayload.message || null,
+    updatedAt: nowIso,
+    ...(ledgerReconciliation?.reconciled ? {
+      ledgerReconciled: true,
+      ledgerReconciledAt: nowIso,
+      ledgerEntryId: ledgerReconciliation.ledgerEntryId,
+      ledgerReference: ledgerReconciliation.reference,
+    } : {}),
+  };
 
   if (dbTransaction && prismaClient?.transaction?.update) {
-    const existingMeta = (dbTransaction.metadata && typeof dbTransaction.metadata === 'object')
-      ? dbTransaction.metadata
-      : {};
-    const existingSep24 = (existingMeta.sep24 && typeof existingMeta.sep24 === 'object')
-      ? existingMeta.sep24
-      : {};
-
     dbTransaction = await prismaClient.transaction.update({
       where: { id: dbTransaction.id },
       data: {
@@ -604,19 +922,7 @@ const handleAnchorCallback = async (payload = {}, options = {}) => {
         ...(amountIn && (!dbTransaction.amount || dbTransaction.amount === '0') ? { amount: amountIn } : {}),
         metadata: {
           ...existingMeta,
-          sep24: {
-            ...existingSep24,
-            anchorTransactionId,
-            anchorStatus,
-            kind,
-            amountIn,
-            amountOut,
-            amountFee,
-            externalTransactionId: externalTxId,
-            stellarTransactionId: stellarTxId,
-            message: txPayload.message || null,
-            updatedAt: new Date().toISOString(),
-          },
+          sep24: nextSep24Meta,
         },
       },
     });
@@ -628,7 +934,7 @@ const handleAnchorCallback = async (payload = {}, options = {}) => {
       status: anchorStatus,
       internalStatus,
       stellarTransactionId: stellarTxId,
-      updatedAt: new Date().toISOString(),
+      updatedAt: nowIso,
     };
     await setStoreValue(
       redisClient,
@@ -657,7 +963,6 @@ const handleAnchorCallback = async (payload = {}, options = {}) => {
   let whatsappNotification = null;
   const sendMessage = options.sendTextMessage || whatsappService.sendTextMessage;
   if (phoneNumber && typeof sendMessage === 'function' && ['completed', 'error', 'refunded', 'expired'].includes(anchorStatus)) {
-    const assetCode = cachedSession?.assetCode || dbTransaction?.asset || txPayload.asset_code || 'USDC';
     const displayAmount = amountOut || amountIn || cachedSession?.amount || dbTransaction?.amount || '';
     const amountLabel = displayAmount ? `${displayAmount} ${assetCode}` : assetCode;
     const actionLabel = String(kind).includes('withdraw') ? 'withdrawal' : 'deposit';
@@ -673,6 +978,10 @@ const handleAnchorCallback = async (payload = {}, options = {}) => {
   }
 
   return {
+    updated: true,
+    duplicate: false,
+    ignoredRegression: false,
+    ignoredTerminal: false,
     anchorTransactionId,
     transactionId: dbTransaction?.id || cachedSession?.transactionId || null,
     anchorStatus,
@@ -680,6 +989,7 @@ const handleAnchorCallback = async (payload = {}, options = {}) => {
     kind,
     stellarTransactionId: stellarTxId,
     notified: Boolean(whatsappNotification),
+    ...(ledgerReconciliation ? { ledgerReconciliation } : {}),
   };
 };
 
@@ -690,7 +1000,10 @@ const clearMemoryStores = () => {
 
 module.exports = {
   SEP24_STATUS_TO_INTERNAL,
+  SEP24_STATUS_RANK,
   Sep24Error,
+  canTransitionSep24Status,
+  reconcileCompletedSep24ToLedger,
   getInfo,
   initiateDeposit,
   initiateWithdrawal,

@@ -16,6 +16,10 @@ const { getRedisConnection } = require('../config/redis');
 const logger = require('../utils/logger');
 
 const CONVERSATION_WINDOW_MS = 24 * 60 * 60 * 1000;
+const DELIVERY_MODE = Object.freeze({
+  FREEFORM: 'freeform',
+  TEMPLATE_REQUIRED: 'template_required',
+});
 const KEY_PREFIX = 'whatsapp:last_inbound:';
 const KEY_TTL_SECONDS = 25 * 60 * 60; // a little longer than the window itself
 const REDIS_TIMEOUT_MS = 500;
@@ -50,11 +54,14 @@ const toDate = (value) => {
   return Number.isNaN(date.getTime()) ? null : date;
 };
 
-/** Accepts a Date, ISO string or epoch ms (job payloads arrive JSON-serialized). */
+/**
+ * Accepts a Date, ISO string or epoch ms (job payloads arrive JSON-serialized).
+ * The window is open until, not including, exactly 24h after the last inbound.
+ */
 const isWithinConversationWindow = (lastInboundAt, now = Date.now()) => {
   const date = toDate(lastInboundAt);
   if (!date) return false;
-  return now - date.getTime() <= CONVERSATION_WINDOW_MS;
+  return now - date.getTime() < CONVERSATION_WINDOW_MS;
 };
 
 const setLastInboundAt = async (phoneNumber, { redis = defaultRedis(), now = Date.now() } = {}) => {
@@ -97,8 +104,64 @@ const resolveLastInboundAt = async (phoneNumber, fallback = null, options = {}) 
   return fromRedis > fromFallback ? fromRedis : fromFallback;
 };
 
+/**
+ * How a message to this user must be sent right now. Uses the most recent of
+ * Redis, User.lastCustomerInteractionAt and `lastInboundAt`, so a Redis outage
+ * does not make an open window look closed. When nothing is known, or a lookup
+ * fails, a template is required: Meta accepts one at any time.
+ *
+ * @param {string|null} userId
+ * @param {Date|number} [now]
+ * @param {object} [options]
+ * @param {string} [options.phoneNumber] Number being messaged. Defaults to the user's.
+ * @param {Date|string|number} [options.lastInboundAt] Inbound time the caller already knows.
+ * @returns {Promise<{ mode: string, remainingSeconds: number, lastInboundAt: Date|null }>}
+ *   `remainingSeconds` is 0 when a template is required.
+ */
+const selectDeliveryMode = async (userId, now = Date.now(), {
+  phoneNumber = null,
+  lastInboundAt: known = null,
+  prisma = null,
+  resolveLastInboundAt: resolve = resolveLastInboundAt,
+} = {}) => {
+  let phone = phoneNumber;
+  let latest = toDate(known);
+
+  if (userId) {
+    try {
+      const db = prisma || require('../common/prisma');
+      const user = await db.user.findUnique({
+        where: { id: userId },
+        select: { phoneNumber: true, lastCustomerInteractionAt: true },
+      });
+      phone = phone || user?.phoneNumber;
+      // The window belongs to a number, so ignore a user reached on another one.
+      const stored = user && normalizePhone(user.phoneNumber) === normalizePhone(phone)
+        ? toDate(user.lastCustomerInteractionAt)
+        : null;
+      if (stored && (!latest || stored > latest)) latest = stored;
+    } catch (error) {
+      logger.warn('whatsapp_window_user_lookup_failed', { userId, message: error.message });
+    }
+  }
+  if (phone) latest = await resolve(phone, latest);
+
+  const nowMs = Number(now);
+  if (!isWithinConversationWindow(latest, nowMs)) {
+    return { mode: DELIVERY_MODE.TEMPLATE_REQUIRED, remainingSeconds: 0, lastInboundAt: latest };
+  }
+  // Clock skew between instances can put the last inbound slightly in the future.
+  const elapsedMs = Math.max(0, nowMs - new Date(latest).getTime());
+  return {
+    mode: DELIVERY_MODE.FREEFORM,
+    remainingSeconds: Math.ceil((CONVERSATION_WINDOW_MS - elapsedMs) / 1000),
+    lastInboundAt: latest,
+  };
+};
+
 module.exports = {
   CONVERSATION_WINDOW_MS,
+  DELIVERY_MODE,
   KEY_PREFIX,
   KEY_TTL_SECONDS,
   normalizePhone,
@@ -107,4 +170,5 @@ module.exports = {
   setLastInboundAt,
   getLastInboundAt,
   resolveLastInboundAt,
+  selectDeliveryMode,
 };

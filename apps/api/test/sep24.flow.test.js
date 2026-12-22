@@ -449,3 +449,151 @@ describe('SEP-24 route security', () => {
     }
   });
 });
+
+describe('SEP-24 monotonic callback guards & idempotent ledger reconciliation (#1382)', () => {
+  const startDeposit = (apiBaseUrl, { headers = customerHeaders(), body } = {}) => fetch(
+    `${apiBaseUrl}/api/sep24/deposit/interactive`,
+    { method: 'POST', headers, body: JSON.stringify(body || { assetCode: 'USDC', amount: '100', account: userAccount }) },
+  );
+
+  test('blocks regressive status overwrites (completed -> pending_anchor and pending_stellar -> pending_user_transfer_start)', async () => {
+    await withTestServers(async ({ apiBaseUrl }) => {
+      const startRes = await startDeposit(apiBaseUrl);
+      assert.equal(startRes.status, 200);
+      const { data } = await startRes.json();
+
+      // Advance forward: incomplete -> pending_anchor -> pending_stellar
+      const anchorRes = await postCallback(apiBaseUrl, {
+        transaction: { id: 'anchor-dep-1', kind: 'deposit', status: 'pending_anchor', amount_in: '100' },
+      });
+      assert.equal(anchorRes.status, 200);
+      assert.equal((await anchorRes.json()).data.updated, true);
+
+      const stellarRes = await postCallback(apiBaseUrl, {
+        transaction: { id: 'anchor-dep-1', kind: 'deposit', status: 'pending_stellar', amount_in: '100' },
+      });
+      assert.equal(stellarRes.status, 200);
+      assert.equal((await stellarRes.json()).data.updated, true);
+
+      // Out-of-order regression: pending_stellar -> pending_user_transfer_start must be ignored
+      const staleRes = await postCallback(apiBaseUrl, {
+        transaction: { id: 'anchor-dep-1', kind: 'deposit', status: 'pending_user_transfer_start' },
+      });
+      assert.equal(staleRes.status, 200);
+      const staleBody = await staleRes.json();
+      assert.equal(staleBody.data.updated, false);
+      assert.equal(staleBody.data.ignoredRegression, true);
+      assert.equal(staleBody.data.anchorStatus, 'pending_stellar');
+      assert.equal(transactionsDb.get(data.transactionId).metadata.sep24.anchorStatus, 'pending_stellar');
+
+      // Advance to completed
+      const completedRes = await postCallback(apiBaseUrl, {
+        transaction: {
+          id: 'anchor-dep-1',
+          kind: 'deposit',
+          status: 'completed',
+          amount_in: '100',
+          amount_out: '99.5',
+          stellar_transaction_id: 'stellar-tx-final-1',
+        },
+      });
+      assert.equal(completedRes.status, 200);
+      assert.equal((await completedRes.json()).data.updated, true);
+      assert.equal(transactionsDb.get(data.transactionId).status, 'completed');
+      const notificationsAfterComplete = whatsappSentMessages.length;
+
+      // Regressive callback after terminal completed: completed -> pending_anchor must be blocked
+      const regressAfterDone = await postCallback(apiBaseUrl, {
+        transaction: { id: 'anchor-dep-1', kind: 'deposit', status: 'pending_anchor' },
+      });
+      assert.equal(regressAfterDone.status, 200);
+      const regressBody = await regressAfterDone.json();
+      assert.equal(regressBody.data.updated, false);
+      assert.equal(regressBody.data.ignoredRegression, true);
+      assert.equal(regressBody.data.ignoredTerminal, true);
+      assert.equal(regressBody.data.anchorStatus, 'completed');
+      assert.equal(transactionsDb.get(data.transactionId).status, 'completed');
+      assert.equal(whatsappSentMessages.length, notificationsAfterComplete);
+
+      // Duplicate completed callback is idempotent and does not re-notify
+      const duplicateRes = await postCallback(apiBaseUrl, {
+        transaction: { id: 'anchor-dep-1', kind: 'deposit', status: 'completed', amount_out: '99.5' },
+      });
+      assert.equal(duplicateRes.status, 200);
+      const dupBody = await duplicateRes.json();
+      assert.equal(dupBody.data.updated, false);
+      assert.equal(dupBody.data.duplicate, true);
+      assert.equal(whatsappSentMessages.length, notificationsAfterComplete);
+    });
+  });
+
+  test('handleAnchorCallback reconciles completed settlement into double-entry ledger idempotently', async () => {
+    const ledgerEntries = [];
+    const txMap = new Map([
+      ['tx-ledger-1', {
+        id: 'tx-ledger-1',
+        userId: 'user-sep24-1',
+        type: 'deposit',
+        amount: '100',
+        asset: 'USDC',
+        rail: 'sep24',
+        status: 'processing',
+        providerTransactionId: 'anchor-ledger-1',
+        recipientPhoneNumber: '+2348055556666',
+        metadata: { sep24: { anchorTransactionId: 'anchor-ledger-1', anchorStatus: 'pending_stellar', kind: 'deposit', assetCode: 'USDC' } },
+      }],
+    ]);
+    const ledgerPrisma = {
+      transaction: {
+        findFirst: async ({ where }) => [...txMap.values()].find((t) => t.providerTransactionId === where.providerTransactionId) || null,
+        update: async ({ where, data }) => {
+          const next = { ...txMap.get(where.id), ...data };
+          txMap.set(where.id, next);
+          return next;
+        },
+      },
+      ledgerEntry: {
+        findFirst: async ({ where }) => ledgerEntries.find((e) => e.reference === where.reference) || null,
+        create: async ({ data }) => {
+          const entry = { id: `le-${ledgerEntries.length + 1}`, ...data };
+          ledgerEntries.push(entry);
+          return entry;
+        },
+      },
+    };
+
+    const first = await sep24Client.handleAnchorCallback(
+      {
+        transaction: {
+          id: 'anchor-ledger-1',
+          kind: 'deposit',
+          status: 'completed',
+          asset_code: 'USDC',
+          amount_in: '100',
+          amount_out: '99.25',
+          amount_fee: '0.75',
+          stellar_transaction_id: 'stellar-settle-1',
+        },
+      },
+      { prisma: ledgerPrisma, redis: null, sendTextMessage: async () => ({ outcome: 'accepted' }) },
+    );
+
+    assert.equal(first.updated, true);
+    assert.equal(first.ledgerReconciliation.reconciled, true);
+    assert.equal(first.ledgerReconciliation.reference, 'sep24:anchor-ledger-1:settlement');
+    assert.equal(ledgerEntries.length, 2); // settlement + fee
+    assert.equal(ledgerEntries[0].debitAccountId, 'clearing:stellar_settlement');
+    assert.equal(ledgerEntries[0].creditAccountId, 'user:user-sep24-1');
+    assert.equal(ledgerEntries[0].amount, '99.2500000');
+    assert.equal(ledgerEntries[1].creditAccountId, 'clearing:platform_fee_revenue');
+
+    // Duplicate callback must NOT double-post to ledger
+    const second = await sep24Client.handleAnchorCallback(
+      { transaction: { id: 'anchor-ledger-1', status: 'completed', amount_out: '99.25' } },
+      { prisma: ledgerPrisma, redis: null, sendTextMessage: async () => ({ outcome: 'accepted' }) },
+    );
+    assert.equal(second.updated, false);
+    assert.equal(second.duplicate, true);
+    assert.equal(ledgerEntries.length, 2);
+  });
+});

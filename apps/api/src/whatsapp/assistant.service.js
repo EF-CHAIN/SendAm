@@ -5,13 +5,13 @@ const { validateAddress } = require('../wallet/stellar.adapter');
 const { executePayment } = require('../payment/payment.orchestrator');
 const { sendTextMessage } = require('../services/whatsapp.service');
 const { claimPendingSend } = require('./pendingClaim');
-const { createRecipientResolver } = require('./recipientResolver');
-const { createQuote } = require('../pricing/pricing.service');
+const { createRecipientResolver, findExistingWalletByPhone } = require('./recipientResolver');
+const { createQuote, isConfiguredCurrency, assertConfiguredCurrency } = require('../pricing/pricing.service');
 const defaultPrisma = require('../common/prisma');
-const { canonicalizePhoneNumber, isValidPhoneNumber } = require('../utils/validators');
+const { canonicalizePhoneNumber, isValidPhoneNumber, getRecipientDisplayCurrency } = require('../utils/validators');
 const { parseConsentCommand, applyConsentKeyword, isMessageAllowed } = require('../compliance/consent.service');
 const { t, SUPPORTED_LOCALES } = require('../i18n/messages');
-const { formatAmountByLocale } = require('../i18n/formatters');
+const { formatAmountByLocale, formatDateByLocale, getTimeZoneForPhone } = require('../i18n/formatters');
 const { handleRecurringMessage } = require('../payment/recurringPayments');
 const { buildStandardReceipt, formatChannelReceiptMessage } = require('../services/receipt.service');
 const {
@@ -23,7 +23,7 @@ const {
 
 const { matchContacts } = require('../services/contactMatcher');
 const { sendMetaMessage } = require('../services/whatsappMedia');
-const { sendVoiceReceipt } = require('../voice/voiceReceipt');
+const { parseVoiceReceiptCommand, sendVoiceReceipt } = require('../voice/voiceReceipt');
 const { parseRegionalIntent } = require('../voice/intentParser');
 const {
   processPinVerification,
@@ -36,6 +36,8 @@ const {
   handleDisambiguationReply,
 } = require('./disambiguation');
 const { buildCorridorSelectionMenu } = require('./interactivePayloads');
+const { FAILURE_KEYS, paymentFailureKey } = require('./paymentFailure');
+const { captureException } = require('../observability/errors');
 const config = require('../config/env');
 const logger = require('../utils/logger');
 const conversationFsm = require('./conversationFsm');
@@ -56,6 +58,103 @@ const queuePdfReceipt = (transactionId) => {
 
 const PENDING_SEND_TTL_MS = 10 * 60 * 1000;
 const NATIVE_ASSET = 'XLM';
+const CORRIDORS = ['NGN:GHS', 'NGN:KES', 'NGN:USDC', 'USD:NGN', 'GHS:NGN'];
+
+const buildLocalizedCorridorMenu = (locale) => buildCorridorSelectionMenu({
+  corridors: CORRIDORS.map((pair) => {
+    const key = `corridor_${pair.replace(':', '_').toLowerCase()}`;
+    return {
+      id: `corridor:${pair}`,
+      title: t(`${key}_title`, {}, locale),
+      description: t(`${key}_description`, {}, locale),
+    };
+  }),
+  bodyText: t('corridor_menu_body', {}, locale),
+  buttonText: t('corridor_menu_button', {}, locale),
+  sectionTitle: t('corridor_menu_section', {}, locale),
+  footer: t('corridor_menu_footer', {}, locale),
+});
+
+const formatMemo = ({ memo, memoType }, locale) => t('memo_line', { type: memoType || 'text', memo }, locale);
+
+const quoteExpiryMs = (quoteExpiresAt) => {
+  const ms = quoteExpiresAt ? new Date(quoteExpiresAt).getTime() : NaN;
+  return Number.isNaN(ms) ? Infinity : ms;
+};
+
+// A pending send must not outlive its quote: executePayment rejects expired ones.
+const pendingSendExpiry = (now, quoteExpiresAt) =>
+  new Date(Math.min(now.getTime() + PENDING_SEND_TTL_MS, quoteExpiryMs(quoteExpiresAt)));
+
+const isTargetCurrencyConfigured = (currency) => {
+  if (!currency) return false;
+  if (typeof isConfiguredCurrency === 'function') return isConfiguredCurrency(currency);
+  if (typeof assertConfiguredCurrency === 'function') {
+    try {
+      assertConfiguredCurrency(currency);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+};
+
+const formatQuoteValidityDuration = (expiresAt, now, locale) => {
+  const expiresMs = new Date(expiresAt).getTime();
+  if (Number.isNaN(expiresMs)) return null;
+  const seconds = Math.max(1, Math.round((expiresMs - now.getTime()) / 1000));
+  if (seconds >= 60) return t('duration_minutes', { count: Math.floor(seconds / 60) }, locale);
+  return t('duration_seconds', { count: seconds }, locale);
+};
+
+// Time of day only, with the zone shown because it is inferred from the phone number.
+const formatQuoteExpiryTime = (expiresAt, phoneNumber, locale) => formatDateByLocale(expiresAt, locale, {
+  year: undefined,
+  month: undefined,
+  day: undefined,
+  timeZone: getTimeZoneForPhone(phoneNumber),
+  timeZoneName: 'short',
+});
+
+const buildConfirmationQuoteLines = ({
+  phoneNumber,
+  asset,
+  quoteFee,
+  quoteExpiresAt,
+  targetCurrency,
+  targetAmount,
+  rate,
+  quoteFirm,
+  now = new Date(),
+  locale = 'en',
+}) => {
+  const lines = [];
+  if (quoteFee) {
+    lines.push(t('payment_fee', { amount: formatAmountByLocale(quoteFee, asset, locale) }, locale));
+  }
+  if (targetCurrency && targetCurrency !== asset && targetAmount != null && rate != null) {
+    const recipientKey = quoteFirm ? 'payment_recipient_gets_firm' : 'payment_recipient_gets_estimate';
+    lines.push(t(recipientKey, {
+      amount: formatAmountByLocale(String(targetAmount), targetCurrency, locale),
+    }, locale));
+    lines.push(t('payment_rate', {
+      sourceCurrency: asset,
+      rate: String(rate),
+      targetCurrency,
+    }, locale));
+  }
+  if (quoteExpiresAt) {
+    const duration = formatQuoteValidityDuration(quoteExpiresAt, now, locale);
+    if (duration) {
+      lines.push(t('payment_quote_valid_for', {
+        duration,
+        time: formatQuoteExpiryTime(quoteExpiresAt, phoneNumber, locale),
+      }, locale));
+    }
+  }
+  return lines.length ? `${lines.join('\n')}\n` : '';
+};
 
 const resolveUser = async (phoneNumber, whatsappName, db = defaultPrisma) => {
   const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
@@ -122,7 +221,7 @@ const parsePaymentIntent = (text) => {
 };
 
 const requestConfirmation = async ({ phoneNumber, user, intent, notify, selectedContact, db = defaultPrisma }) => {
-  const resolveRecipient = createRecipientResolver({ prisma: db, walletService });
+  const resolveRecipient = createRecipientResolver({ prisma: db, walletService, provision: false });
   const alias = !selectedContact && db.alias?.findUnique
     ? await db.alias.findUnique({
       where: { userId_alias: { userId: user.id, alias: String(intent.recipient).toLowerCase() } },
@@ -135,9 +234,17 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
   let recipient;
   if (selectedContact) {
     const { label, target } = selectedContact;
-    const destination = validateAddress(target) ? target
-      : (await walletService.createOrGetWallet({ phoneNumber: canonicalizePhoneNumber(target) })).publicKey;
-    recipient = { destination, label };
+    if (validateAddress(target)) {
+      recipient = { destination: target, label };
+    } else {
+      const canonicalPhone = canonicalizePhoneNumber(target);
+      const existing = await findExistingWalletByPhone({ prisma: db, phoneNumber: canonicalPhone });
+      recipient = {
+        destination: existing?.publicKey || null,
+        recipientPhoneNumber: canonicalPhone,
+        label,
+      };
+    }
   } else {
     recipient = await resolveRecipient(user, intent.recipient);
   }
@@ -164,35 +271,50 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
         } },
       });
       if (candidates.length === 1) {
-        await notify(phoneNumber, `Did you mean ${candidates[0].label}? Reply yes to select or no to cancel.`);
+        await notify(phoneNumber, t('contact_confirm_single', { label: candidates[0].label }, locale));
         return;
       }
+      const contactPicker = {
+        type: 'list',
+        body: { text: t('contact_pick_question', {}, locale) },
+        action: {
+          button: t('contact_pick_button', {}, locale),
+          sections: [{ rows: candidates.map(({ label, target }, i) => ({
+            id: `contact:${token}:${i + 1}`,
+            title: Array.from(label).slice(0, 24).join(''),
+            description: t('contact_pick_destination', { suffix: target.slice(-4) }, locale),
+          })) }],
+        },
+      };
+      const choices = candidates.map(({ label, target }, i) => t('contact_pick_choice', {
+        index: i + 1, label, suffix: target.slice(-4),
+      }, locale));
+      const fallbackText = [t('contact_pick_prompt', {}, locale), ...choices].join('\n');
       if (notify === sendTextMessage && config.messageTransport === 'meta') {
         try {
-          await sendMetaMessage(phoneNumber, 'interactive', {
-            type: 'list',
-            body: { text: 'Which saved contact did you mean?' },
-            action: {
-              button: 'Choose contact',
-              sections: [{ rows: candidates.map(({ label, target }, i) => ({
-                id: `contact:${token}:${i + 1}`,
-                title: Array.from(label).slice(0, 24).join(''),
-                description: `Destination ending in ${target.slice(-4)}`,
-              })) }],
-            },
-          }, AbortSignal.timeout(3000));
+          await sendMetaMessage(phoneNumber, 'interactive', contactPicker, AbortSignal.timeout(3000));
           return;
         } catch {
           logger.warn('whatsapp_contact_picker_failed');
+          await notify(phoneNumber, fallbackText);
+          return;
         }
       }
-      const choices = candidates.map(({ label, target }, i) => `${i + 1}. ${label} (ends in ${target.slice(-4)})`);
-      await notify(phoneNumber, ['Which saved contact did you mean? Reply with its number or no to cancel.', ...choices].join('\n'));
+      await notify(phoneNumber, fallbackText, { interactive: contactPicker });
       return;
     }
   }
 
-  if (!validateAddress(String(recipient.destination || '').trim())) {
+  const resolvedPhone = recipient.recipientPhoneNumber || recipientPhoneNumber;
+  if (recipient.destination) {
+    if (!validateAddress(String(recipient.destination).trim())) {
+      await notify(
+        phoneNumber,
+        t('invalid_destination', { label: recipient.label }, locale)
+      );
+      return;
+    }
+  } else if (!resolvedPhone) {
     await notify(
       phoneNumber,
       t('invalid_destination', { label: recipient.label }, locale)
@@ -200,54 +322,91 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
     return;
   }
 
+  const lookupTarget = recipient.destination || resolvedPhone;
   const hasFindFirst = Boolean(db.transaction?.findFirst && db.alias?.findFirst);
 
   const previousTx = db.transaction?.findFirst
     ? await db.transaction.findFirst({
-        where: {
-          userId: user.id,
-          destination: recipient.destination,
-          status: 'success',
-        },
+        where: recipient.destination
+          ? { userId: user.id, destination: recipient.destination, status: 'success' }
+          : { userId: user.id, recipientPhoneNumber: resolvedPhone, status: 'success' },
       }).catch(() => null)
     : (db.transaction?.findMany ? (await db.transaction.findMany({
-        where: {
-          userId: user.id,
-          destination: recipient.destination,
-          status: 'success',
-        },
+        where: recipient.destination
+          ? { userId: user.id, destination: recipient.destination, status: 'success' }
+          : { userId: user.id, recipientPhoneNumber: resolvedPhone, status: 'success' },
       }).catch(() => []))[0] : null);
 
   const isSavedContact = db.alias?.findFirst
     ? await db.alias.findFirst({
         where: {
           userId: user.id,
-          target: recipient.destination,
+          target: lookupTarget,
         },
       }).catch(() => null)
     : (db.alias?.findUnique ? await db.alias.findUnique({
-        where: { userId_alias: { userId: user.id, alias: recipient.destination.toLowerCase() } },
+        where: { userId_alias: { userId: user.id, alias: String(lookupTarget).toLowerCase() } },
       }).catch(() => null) : null);
 
   const isFirstTime = !previousTx;
   const isHighRisk = hasFindFirst ? (isFirstTime && !isSavedContact) : false;
 
-  const addressStr = String(recipient.destination).trim();
+  const addressStr = String(lookupTarget).trim();
   const fingerprint = `SDA-FP-${crypto.createHash('sha256').update(addressStr).digest('hex').slice(0, 8).toUpperCase()}`;
 
   const now = new Date();
-  const expiresAt = new Date(now.getTime() + PENDING_SEND_TTL_MS);
   const stateId = `ps_${now.getTime()}_${crypto.randomBytes(4).toString('hex')}`;
   const step = isHighRisk ? 'AWAITING_HIGH_RISK_CONFIRMATION' : 'AWAITING_PIN';
 
-  const quote = await createQuote({
-    userId: user.id,
-    sourceCurrency: intent.asset,
-    targetCurrency: intent.asset,
-    sourceAmount: intent.amount,
-    route: 'stellar',
-    provider: 'stellar',
-  }).catch(() => null);
+  const rawDisplayCurrency = recipientPhoneNumber && !validateAddress(String(phoneCandidate || '').trim())
+    ? getRecipientDisplayCurrency(recipientPhoneNumber)
+    : null;
+  const quoteTargetCurrency = (
+    rawDisplayCurrency
+    && rawDisplayCurrency !== intent.asset
+    && isTargetCurrencyConfigured(rawDisplayCurrency)
+  ) ? rawDisplayCurrency : intent.asset;
+  const quoteTxOpt = db?.quote?.create ? { tx: db } : {};
+
+  let quote = null;
+  if (quoteTargetCurrency !== intent.asset) {
+    quote = await createQuote({
+      userId: user.id,
+      sourceCurrency: intent.asset,
+      targetCurrency: quoteTargetCurrency,
+      sourceAmount: intent.amount,
+      route: 'stellar',
+      provider: 'stellar',
+      ...quoteTxOpt,
+    }).catch((err) => {
+      logger.warn('whatsapp_local_currency_quote_failed', {
+        sourceCurrency: intent.asset,
+        targetCurrency: quoteTargetCurrency,
+        message: err?.message,
+      });
+      return null;
+    });
+  }
+  if (!quote) {
+    quote = await createQuote({
+      userId: user.id,
+      sourceCurrency: intent.asset,
+      targetCurrency: intent.asset,
+      sourceAmount: intent.amount,
+      route: 'stellar',
+      provider: 'stellar',
+      ...quoteTxOpt,
+    }).catch(() => null);
+  }
+
+  const hasDisplayQuote = Boolean(
+    quote
+    && quote.targetCurrency
+    && quote.targetCurrency !== intent.asset
+    && quote.targetAmount != null
+    && quote.rate != null,
+  );
+  const quoteFirm = Boolean(quote && (quote.metadata?.firm === true || quote.provider === 'sep38'));
 
   const webPinToken = generateEphemeralPinToken({ userId: user.id, stateId });
   const webPinUrl = getWebPinEntryUrl(webPinToken);
@@ -261,14 +420,20 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
     quoteId: quote?.id,
     quoteExpiresAt: quote?.expiresAt && new Date(quote.expiresAt).toISOString(),
     quoteFee: quote?.fee,
-    destination: recipient.destination,
+    ...(hasDisplayQuote ? {
+      targetCurrency: quote.targetCurrency,
+      targetAmount: String(quote.targetAmount),
+      rate: String(quote.rate),
+      quoteFirm,
+    } : {}),
+    destination: recipient.destination || null,
     alias: recipient.label,
     memo: intent.memo,
     memoType: intent.memoType,
     routeType: 'domestic',
-    recipientPhoneNumber,
+    recipientPhoneNumber: resolvedPhone,
     requestedAt: now.toISOString(),
-    expiresAt: expiresAt.toISOString(),
+    expiresAt: pendingSendExpiry(now, quote?.expiresAt).toISOString(),
     isHighRisk,
     highRiskConfirmed: false,
     fingerprint,
@@ -291,18 +456,53 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
     await notify(phoneNumber, warnMsg);
   } else {
     const formattedAmount = formatAmountByLocale(intent.amount, intent.asset, locale);
-    const memoLine = intent.memo ? `\nMemo (${intent.memoType || 'text'}): ${intent.memo}` : '';
-    const feeLine = quote?.fee ? `${t('payment_fee', { amount: formatAmountByLocale(quote.fee, intent.asset, locale) }, locale)}\n` : '';
-    const quoteLine = quote?.expiresAt ? `Quote expires: ${new Date(quote.expiresAt).toISOString()}\n` : '';
+    const memoLine = intent.memo ? `\n${formatMemo(intent, locale)}` : '';
+    const quoteLine = buildConfirmationQuoteLines({
+      phoneNumber,
+      asset: intent.asset,
+      quoteFee: quote?.fee,
+      quoteExpiresAt: pendingSend.quoteExpiresAt,
+      targetCurrency: pendingSend.targetCurrency,
+      targetAmount: pendingSend.targetAmount,
+      rate: pendingSend.rate,
+      quoteFirm: pendingSend.quoteFirm,
+      now,
+      locale,
+    });
     const confirmMsg = t('payment_confirm', {
       amount: formattedAmount,
       asset: intent.asset,
       label: recipient.label,
       memoLine,
-      quoteLine: feeLine + quoteLine,
+      quoteLine,
     }, locale);
     await notify(phoneNumber, confirmMsg);
   }
+};
+
+// Never rethrows the payment error: the pending send is already claimed, so a
+// job retry could not pay again and would only see a stray PIN (#1267).
+const replyPaymentFailed = async ({ phoneNumber, user, error, transactionId, notify, locale }) => {
+  const messageKey = paymentFailureKey(error);
+  const reference = transactionId.slice(0, 8).toUpperCase();
+  const details = {
+    transactionId,
+    reference,
+    userId: user.id,
+    messageKey,
+    code: error?.code,
+    message: error?.message,
+  };
+  if (messageKey === FAILURE_KEYS.GENERIC) {
+    logger.error('whatsapp_payment_failed_unexpected', details);
+    captureException(error, { source: 'whatsapp_payment', transactionId }).catch(() => null);
+  } else {
+    logger.warn('whatsapp_payment_failed', details);
+  }
+  // The session still holds the claimed send; left in place, the customer's
+  // next message would be checked as a PIN.
+  await conversationFsm.clearSession(phoneNumber).catch(() => null);
+  await notify(phoneNumber, t(messageKey, { reference }, locale));
 };
 
 const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultPrisma }) => {
@@ -332,16 +532,16 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
     return true;
   }
 
-  const expireTime = pendingState.expiresAt
+  const ttlExpireTime = pendingState.expiresAt
     ? new Date(pendingState.expiresAt).getTime()
     : new Date(pendingState.requestedAt).getTime() + PENDING_SEND_TTL_MS;
 
-  if (Date.now() > expireTime) {
+  // Also checked against the quote for sends stored before expiresAt was capped.
+  if (Date.now() >= Math.min(ttlExpireTime, quoteExpiryMs(pendingState.quoteExpiresAt))) {
     await db.user.update({ where: { id: user.id }, data: { pendingSend: Prisma.DbNull } });
-    await conversationFsm.clearSession(phoneNumber, {
-      archiveExpired: true,
-      expiredSession: { context: pendingState },
-    }).catch(() => null);
+    // Not archived for resuming: the restored send would still be expired, and
+    // the resume prompt would swallow the customer's next "send" message.
+    await conversationFsm.clearSession(phoneNumber).catch(() => null);
     await notify(phoneNumber, t('payment_expired', {}, locale));
     return true;
   }
@@ -377,7 +577,7 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
     if (lowered.startsWith(`contact:${token}:`)) index = Number(lowered.split(':')[2]);
     const selectedContact = Number.isInteger(index) && candidates[index - 1];
     if (!selectedContact) {
-      await notify(phoneNumber, 'Select a contact from the current prompt or reply no to cancel.');
+      await notify(phoneNumber, t('contact_pick_invalid', {}, locale));
       return true;
     }
     await db.user.update({ where: { id: user.id }, data: { pendingSend: Prisma.DbNull } });
@@ -390,31 +590,37 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
   if (isHighRiskStep) {
     if (['yes', 'oui', 'si', 'confirm_payment', 'confirm'].includes(lowered)) {
       const now = new Date();
-      const quoteExpiresAt = pendingState.quoteExpiresAt ? new Date(pendingState.quoteExpiresAt).getTime() : Infinity;
-      const newExpiresAt = new Date(Math.min(now.getTime() + PENDING_SEND_TTL_MS, quoteExpiresAt));
       const updatedPending = {
         ...pendingState,
         step: 'AWAITING_PIN',
         highRiskConfirmed: true,
         requestedAt: now.toISOString(),
-        expiresAt: newExpiresAt.toISOString(),
+        expiresAt: pendingSendExpiry(now, pendingState.quoteExpiresAt).toISOString(),
       };
       await db.user.update({
         where: { id: user.id },
         data: { pendingSend: updatedPending },
       });
 
-      const memoLine = updatedPending.memo ? `Memo (${updatedPending.memoType || 'text'}): ${updatedPending.memo}\n` : '';
-      const feeLine = updatedPending.quoteFee ? `${t('payment_fee', {
-        amount: formatAmountByLocale(updatedPending.quoteFee, updatedPending.asset, locale),
-      }, locale)}\n` : '';
-      const quoteLine = updatedPending.quoteExpiresAt ? `Quote expires: ${new Date(updatedPending.quoteExpiresAt).toISOString()}\n` : '';
+      const memoLine = updatedPending.memo ? `${formatMemo(updatedPending, locale)}\n` : '';
+      const quoteLine = buildConfirmationQuoteLines({
+        phoneNumber,
+        asset: updatedPending.asset,
+        quoteFee: updatedPending.quoteFee,
+        quoteExpiresAt: updatedPending.quoteExpiresAt,
+        targetCurrency: updatedPending.targetCurrency,
+        targetAmount: updatedPending.targetAmount,
+        rate: updatedPending.rate,
+        quoteFirm: updatedPending.quoteFirm,
+        now,
+        locale,
+      });
       const confirmMsg = t('payment_confirm_high_risk', {
         amount: updatedPending.amount,
         asset: updatedPending.asset,
         fingerprint: updatedPending.fingerprint,
         memoLine,
-        quoteLine: feeLine + quoteLine,
+        quoteLine,
       }, locale);
       await notify(phoneNumber, confirmMsg);
       return true;
@@ -447,17 +653,49 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
     return true;
   }
 
-  const result = await executePayment({
-    sender: user,
-    recipientPhoneNumber: pending.recipientPhoneNumber,
-    destination: pending.destination,
-    amount: pending.amount,
-    asset: pending.asset,
-    memo: pending.memo,
-    memoType: pending.memoType,
-    routeType: pending.routeType,
-    ...(pending.quoteId ? { quoteId: pending.quoteId } : {}),
-  });
+  let destination = pending.destination;
+  if (!destination && pending.recipientPhoneNumber) {
+    try {
+      const wallet = await walletService.createOrGetWallet({
+        phoneNumber: pending.recipientPhoneNumber,
+      });
+      destination = wallet?.publicKey;
+      if (!destination) {
+        throw new Error('Provisioned wallet did not return a publicKey');
+      }
+    } catch (error) {
+      logger.warn('recipient_wallet_provisioning_failed', {
+        recipientPhoneNumber: pending.recipientPhoneNumber,
+        message: error?.message,
+      });
+      await notify(
+        phoneNumber,
+        `Could not prepare a wallet for ${pending.recipientPhoneNumber}. No payment was sent. Please try again.`
+      );
+      return true;
+    }
+  }
+
+  // Chosen here so a failure can be traced to its transaction row and logs.
+  const transactionId = crypto.randomUUID();
+  let result;
+  try {
+    result = await executePayment({
+      transactionId,
+      sender: user,
+      recipientPhoneNumber: pending.recipientPhoneNumber,
+      destination,
+      amount: pending.amount,
+      asset: pending.asset,
+      memo: pending.memo,
+      memoType: pending.memoType,
+      routeType: pending.routeType,
+      ...(pending.quoteId ? { quoteId: pending.quoteId } : {}),
+    });
+  } catch (error) {
+    await replyPaymentFailed({ phoneNumber, user, error, transactionId, notify, locale });
+    return true;
+  }
 
   const standardReceipt = buildStandardReceipt(result.transaction, { mask: true });
   const receiptMsg = `${t('payment_success', {
@@ -467,9 +705,11 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
 
   const voiceReceipt = notify === sendTextMessage
     ? sendVoiceReceipt({
-        phoneNumber, transaction: result.transaction, label: pending.alias, ledgerConfirmed: result.ledgerConfirmed,
-      }).catch(() => {
-        logger.warn('whatsapp_voice_receipt_failed', { transactionId: result.transaction.id });
+        phoneNumber,
+        transaction: result.transaction,
+        voiceReceiptsEnabled: user.voiceReceiptsEnabled,
+        locale,
+        ledgerConfirmed: result.ledgerConfirmed,
       })
     : Promise.resolve();
   await notify(phoneNumber, receiptMsg, {
@@ -498,22 +738,50 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
     ? await findOpenHandoff(db, user.id)
     : null;
   if (activeHandoff) {
-    await notify(phoneNumber, `Your support request ${activeHandoff.caseNumber} is with our human support team. Automated assistance will resume after the case is closed.`);
+    await notify(phoneNumber, t('handoff_active', { caseNumber: activeHandoff.caseNumber }, locale));
     return;
   }
 
   // Language/locale selection command (#192)
-  const langMatch = normalized.match(/^(?:lang|language|locale)\s+([a-z]{2})$/i);
+  const langMatch = normalized.match(/^(?:lang|language|langue|idioma)\s+([a-zàáâãäåæçèéêëìíîïñòóôõöøùúûüýÿ]+)$/i);
   if (langMatch) {
     await resetUnrecognizedCount({ prisma: db, user });
     const requestedLang = langMatch[1].toLowerCase();
-    const newLocale = SUPPORTED_LOCALES.includes(requestedLang) ? requestedLang : 'en';
-    const updatedUser = await db.user.update({
-      where: { id: user.id },
-      data: { locale: newLocale },
-    });
-    user.locale = updatedUser.locale;
-    await notify(phoneNumber, t('lang_updated', { language: newLocale }, newLocale));
+    const localeMap = new Map([
+      ['en', 'en'],
+      ['english', 'en'],
+      ['fr', 'fr'],
+      ['french', 'fr'],
+      ['français', 'fr'],
+      ['francais', 'fr'],
+      ['es', 'es'],
+      ['spanish', 'es'],
+      ['español', 'es'],
+      ['espanol', 'es'],
+    ]);
+    const newLocale = localeMap.get(requestedLang) || (SUPPORTED_LOCALES.includes(requestedLang) ? requestedLang : null);
+    if (newLocale) {
+      const updatedUser = await db.user.update({
+        where: { id: user.id },
+        data: { locale: newLocale },
+      });
+      user.locale = updatedUser.locale;
+      const localeNames = { en: 'English', fr: 'Français', es: 'Español' };
+      await notify(phoneNumber, t('lang_updated', { language: localeNames[newLocale] }, newLocale));
+    } else {
+      const localeNames = { en: 'English', fr: 'Français', es: 'Español' };
+      const supportedList = SUPPORTED_LOCALES.map(l => localeNames[l]).join(', ');
+      await notify(phoneNumber, t('lang_unsupported', { languages: supportedList }, user.locale));
+    }
+    return;
+  }
+
+  // Spoken receipt preference (#1124)
+  const voiceReceiptsEnabled = parseVoiceReceiptCommand(text);
+  if (voiceReceiptsEnabled !== null) {
+    await resetUnrecognizedCount({ prisma: db, user });
+    await db.user.update({ where: { id: user.id }, data: { voiceReceiptsEnabled } });
+    await notify(phoneNumber, t(voiceReceiptsEnabled ? 'voice_receipts_on' : 'voice_receipts_off', {}, locale));
     return;
   }
 
@@ -551,7 +819,6 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
     await resetUnrecognizedCount({ prisma: db, user });
     return;
   }
-  if (normalized.startsWith('contact:')) return;
 
   // Regional KYC automated prompts and verification for Ghana & Kenya (#983)
   const { handleRegionalKycPrompt } = require('../compliance/providers/ghanaKenyaKyc');
@@ -592,7 +859,7 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
 
   if (normalized === 'help') {
     const supportCase = await handoffByRequest({ prisma: db, user });
-    await notify(phoneNumber, `I've connected you with human support. Your case number is ${supportCase.caseNumber}. Automated assistance will resume after the case is closed.`);
+    await notify(phoneNumber, t('handoff_requested', { caseNumber: supportCase.caseNumber }, locale));
     return;
   }
 
@@ -608,23 +875,29 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
 
   if (['corridor', 'corridors'].includes(normalized)) {
     await resetUnrecognizedCount({ prisma: db, user });
+    const corridorMenu = buildLocalizedCorridorMenu(locale);
+    const fallbackText = t('corridor_list', {}, locale);
     if (notify === sendTextMessage && config.messageTransport === 'meta') {
       try {
-        const corridorMenu = buildCorridorSelectionMenu();
         await sendMetaMessage(phoneNumber, 'interactive', corridorMenu, AbortSignal.timeout(3000));
         return;
       } catch {
         logger.warn('whatsapp_corridor_menu_failed');
+        await notify(phoneNumber, fallbackText);
+        return;
       }
     }
-    await notify(phoneNumber, 'Available Corridors:\n1. NGN -> GHS (Ghana)\n2. NGN -> KES (Kenya)\n3. NGN -> USDC (Stellar)\n4. USD -> NGN (Nigeria)\n5. GHS -> NGN (Nigeria)\n\nTap or reply with a corridor to select.');
+    await notify(phoneNumber, fallbackText, { interactive: corridorMenu });
     return;
   }
 
   if (normalized.startsWith('corridor:')) {
     await resetUnrecognizedCount({ prisma: db, user });
     const corridor = normalized.replace('corridor:', '').toUpperCase();
-    await notify(phoneNumber, `Selected corridor: ${corridor}. To send funds, reply with an amount, e.g. "Send 100 ${corridor.split(/[:\-_]/)[0] || 'XLM'} to <recipient>".`);
+    await notify(phoneNumber, t('corridor_selected', {
+      corridor,
+      currency: corridor.split(/[:\-_]/)[0] || NATIVE_ASSET,
+    }, locale));
     return;
   }
 
@@ -633,7 +906,7 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
     await walletService.ensureWalletsForUser({ user });
     const balances = await walletService.balancesForUser({ userId: user.id });
     const lines = balances.flatMap((b) => {
-      if (b.error) return [`${b.chain}: unavailable (${b.error})`];
+      if (b.error) return [t('balance_unavailable', { chain: b.chain, error: b.error }, locale)];
       return (b.assets || []).map((a) => {
         const total = `${a.asset}: ${formatAmountByLocale(a.value, a.asset, locale)}`;
         return a.spendable === undefined ? total : `${total} (${t('balance_spendable', {
@@ -677,6 +950,7 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
       ambiguousIntent: ambiguous,
       notify,
       db,
+      isMetaNotifier: notify === sendTextMessage,
     });
     return;
   }
@@ -697,14 +971,33 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
       await conversationFsm.transition(phoneNumber, conversationFsm.STATES.AWAITING_AMOUNT, {
         recipient: candidateRecipient,
       });
-      await notify(phoneNumber, `How much would you like to send to ${candidateRecipient}? (e.g. 50 or 50 XLM)`);
+      await notify(phoneNumber, t('send_amount_prompt', { recipient: candidateRecipient }, locale));
       return;
     }
   }
 
+  // Stale interactive button/list taps whose pending state is already gone (#1257).
+  // Answer once without incrementing the unrecognized-message handoff counter.
+  if (
+    normalized === 'confirm_payment'
+    || normalized === 'cancel_payment'
+    || normalized.startsWith('disambiguate:')
+    || normalized.startsWith('contact:')
+  ) {
+    await notify(phoneNumber, t('request_expired', {}, locale));
+    return;
+  }
+
+  // A PIN with no payment waiting for it: a duplicate, or a redelivered job
+  // whose payment was already claimed (#1267).
+  if (/^\d{4,6}$/.test(normalized)) {
+    await notify(phoneNumber, t('already_processed', {}, locale));
+    return;
+  }
+
   const handoff = await handoffUnrecognizedMessage({ prisma: db, user });
   if (handoff.escalated) {
-    await notify(phoneNumber, `I've connected you with human support. Your case number is ${handoff.supportCase.caseNumber}. Automated assistance is paused until the case is closed.`);
+    await notify(phoneNumber, t('handoff_escalated', { caseNumber: handoff.supportCase.caseNumber }, locale));
     return;
   }
   await notify(phoneNumber, t('fallback_menu', {}, locale));

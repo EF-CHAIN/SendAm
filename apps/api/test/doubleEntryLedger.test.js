@@ -5,7 +5,11 @@ const assert = require('node:assert/strict');
 
 const {
   CLEARING_ACCOUNTS,
+  LEDGER_ERROR_CODES,
+  UnbalancedLedgerEntryError,
   validateLedgerEntryInput,
+  assertZeroSumJournal,
+  createJournalBatch,
   createLedgerEntry,
   recordClearingTransfer,
   checkLedgerInvariants,
@@ -182,4 +186,107 @@ test('recordClearingTransfer: wraps createLedgerEntry cleanly', async () => {
   assert.equal(entries.length, 1);
   assert.equal(entries[0].amount, '25.0000000');
   assert.equal(entries[0].currency, 'XLM');
+});
+
+test('assertZeroSumJournal: validates balanced multi-leg principal + fee + cashback journal entries', async () => {
+  // Multi-leg payment:
+  //   Customer debited 100.0000000 USDC
+  //   Platform promo reserve debited 0.2500000 USDC (cashback subsidy)
+  //   Recipient settlement credited 98.5000000 USDC (principal)
+  //   Platform fee revenue credited 1.5000000 USDC (fee)
+  //   Customer cashback wallet credited 0.2500000 USDC (cashback)
+  // Total debits = 100.2500000 === Total credits = 100.2500000
+  const lines = [
+    { accountId: 'user:sender_1', side: 'debit', amount: '100.0000000', currency: 'USDC' },
+    { accountId: CLEARING_ACCOUNTS.OPERATIONAL_RESERVE, side: 'debit', amount: '0.2500000', currency: 'USDC' },
+    { accountId: CLEARING_ACCOUNTS.STELLAR_SETTLEMENT, side: 'credit', amount: '98.5000000', currency: 'USDC' },
+    { accountId: CLEARING_ACCOUNTS.PLATFORM_FEE_REVENUE, side: 'credit', amount: '1.5000000', currency: 'USDC' },
+    { accountId: 'user:sender_1:cashback', side: 'credit', amount: '0.2500000', currency: 'USDC' },
+  ];
+
+  const report = assertZeroSumJournal(lines);
+  assert.equal(report.balanced, true);
+  assert.equal(report.lineCount, 5);
+  assert.equal(report.totalsByCurrency.USDC.debits, '100.2500000');
+  assert.equal(report.totalsByCurrency.USDC.credits, '100.2500000');
+
+  const inserted = [];
+  const mockPrisma = {
+    ledgerEntry: {
+      create: async ({ data }) => {
+        inserted.push(data);
+        return { id: `je_${inserted.length}`, ...data };
+      },
+    },
+  };
+
+  const batch = await createJournalBatch({
+    lines,
+    transactionId: 'tx_multi_leg_1',
+    description: 'Send with fee and loyalty cashback',
+    prisma: mockPrisma,
+  });
+
+  assert.equal(batch.entries.length, inserted.length);
+  assert.ok(inserted.length >= 3);
+
+  // Verify persisted paired rows also pass checkLedgerInvariants
+  const inv = await checkLedgerInvariants({
+    prisma: { ledgerEntry: { findMany: async () => inserted } },
+  });
+  assert.equal(inv.isBalanced, true);
+  assert.equal(inv.discrepancyCount, 0);
+});
+
+test('assertZeroSumJournal & createJournalBatch: throw UNBALANCED_LEDGER_ENTRY on 1-stroop mismatch and perform zero DB writes', async () => {
+  const offByOneStroop = [
+    { accountId: 'user:sender_1', side: 'debit', amount: '100.0000000', currency: 'XLM' },
+    { accountId: CLEARING_ACCOUNTS.STELLAR_SETTLEMENT, side: 'credit', amount: '99.0000000', currency: 'XLM' },
+    { accountId: CLEARING_ACCOUNTS.PLATFORM_FEE_REVENUE, side: 'credit', amount: '0.9999999', currency: 'XLM' },
+  ];
+
+  assert.throws(
+    () => assertZeroSumJournal(offByOneStroop),
+    (err) => err instanceof UnbalancedLedgerEntryError
+      && err.code === LEDGER_ERROR_CODES.UNBALANCED_LEDGER_ENTRY
+      && err.details.imbalances[0].currency === 'XLM'
+      && err.details.imbalances[0].differenceMinorUnits === '1'
+  );
+
+  let dbWrites = 0;
+  const mockPrisma = {
+    ledgerEntry: {
+      create: async () => {
+        dbWrites += 1;
+        return {};
+      },
+    },
+  };
+
+  await assert.rejects(
+    () => createJournalBatch({ lines: offByOneStroop, prisma: mockPrisma }),
+    { code: 'UNBALANCED_LEDGER_ENTRY' }
+  );
+  assert.equal(dbWrites, 0, 'unbalanced journal batch must never write to DB');
+});
+
+test('assertZeroSumJournal: rejects empty/zero-line batches and cross-currency imbalances', () => {
+  assert.throws(
+    () => assertZeroSumJournal([]),
+    (err) => err instanceof UnbalancedLedgerEntryError && err.code === 'UNBALANCED_LEDGER_ENTRY'
+  );
+
+  // Balanced in USD, unbalanced in NGN by 1 kobo (0.01 NGN)
+  assert.throws(
+    () => assertZeroSumJournal([
+      { accountId: 'a1', side: 'debit', amount: '10.00', currency: 'USD' },
+      { accountId: 'a2', side: 'credit', amount: '10.00', currency: 'USD' },
+      { accountId: 'n1', side: 'debit', amount: '15000.00', currency: 'NGN' },
+      { accountId: 'n2', side: 'credit', amount: '14999.99', currency: 'NGN' },
+    ]),
+    (err) => err instanceof UnbalancedLedgerEntryError
+      && err.code === 'UNBALANCED_LEDGER_ENTRY'
+      && err.details.imbalances.length === 1
+      && err.details.imbalances[0].currency === 'NGN'
+  );
 });

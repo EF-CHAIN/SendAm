@@ -5,6 +5,7 @@ import CorridorChart from '@/components/CorridorChart';
 import LiveActivityTicker from '@/components/LiveActivityTicker';
 import Loader from '@shared/Loader';
 import { normalizeError } from '@shared/normalizeError.js';
+import { formatAmountSafe } from '@shared/formatCurrency.js';
 import { Users, Wallet, ArrowRightLeft, CheckCircle2, XCircle, FileSearch } from 'lucide-react';
 
 export default function Dashboard() {
@@ -90,10 +91,10 @@ export default function Dashboard() {
               {stats.balances.map((row) => (
                 <tr key={row.asset} className="border-b border-gray-50 dark:border-slate-800/60 last:border-0 text-slate-800 dark:text-slate-200">
                   <td className="py-2 pr-4 font-medium">{row.asset}</td>
-                  <td className="py-2 pr-4">{Number(row.amount).toLocaleString(undefined, { minimumFractionDigits: row.precision ?? 2, maximumFractionDigits: row.precision ?? 2 })}</td>
+                  <td className="py-2 pr-4">{formatAmountSafe(row.amount, row.asset)}</td>
                   <td className="py-2 pr-4">
                     {row.baseAmount != null
-                      ? Number(row.baseAmount).toLocaleString(undefined, { style: 'currency', currency: row.baseCurrency })
+                      ? formatAmountSafe(row.baseAmount, row.baseCurrency)
                       : <span className="text-gray-400">unavailable</span>}
                   </td>
                   <td className="py-2 text-gray-500 dark:text-gray-400">{row.source}</td>

@@ -6,8 +6,93 @@ const prisma = require('../common/prisma');
 const { canonicalizePhoneNumber } = require('../utils/validators');
 const { ProviderSkippedError } = require('../compliance/providerErrors');
 const { outboundHeaders } = require('../observability/context');
+const { t } = require('../i18n/messages');
 const { verifyVoiceCommand, enrollVoiceProfile } = require('./speakerVerification');
-const { transcribeVoiceWithFallback, transcribeWithWhisper } = require('./whisperFallback.service');
+const {
+  DEFAULT_MIN_CONFIDENCE,
+  transcribeVoiceWithFallback,
+  transcribeWithWhisper,
+} = require('./whisperFallback.service');
+
+const LOW_CONFIDENCE_RETRY_PROMPT = (
+  "I couldn't clearly understand your voice note because of background noise or low audio clarity. "
+  + 'Please record your message again in a quieter space or type it out so we do not misread the amount.'
+);
+
+/**
+ * Extracts amount, optional currency/asset, and recipient from a voice payment
+ * transcript for explicit confirmation readback before PIN entry.
+ */
+const extractPaymentSummary = (transcript) => {
+  const cleaned = String(transcript || '').trim();
+  if (!cleaned) return null;
+
+  const match = cleaned.match(
+    /^(?:please\s+)?(?:send|pay|transfer|dash)\s+([\d,]+(?:\.\d+)?)\s*(?:([a-zA-Z]{2,10})\s+)?(?:to\s+)?(.+?)[.!?]*$/i
+  );
+  if (!match) return null;
+
+  const amount = match[1].replace(/,/g, '');
+  const asset = match[2] ? match[2].toUpperCase() : null;
+  const recipient = match[3] ? match[3].trim() : null;
+  if (!amount || !recipient) return null;
+
+  return { amount, asset, recipient };
+};
+
+/**
+ * Formats an explicit confirmation readback echoing the heard transcript and
+ * parsed amount + recipient so the user can verify before entering their PIN.
+ */
+const formatTranscriptReadback = (transcript, parsed = extractPaymentSummary(transcript)) => {
+  const cleaned = String(transcript || '').trim();
+  if (parsed) {
+    const amountDisplay = parsed.asset ? `${parsed.amount} ${parsed.asset}` : parsed.amount;
+    return (
+      `I heard: "${cleaned}"\n`
+      + `Amount: ${amountDisplay}\n`
+      + `Recipient: ${parsed.recipient}\n`
+      + 'Please confirm these details with your PIN before sending, or reply "cancel" to abort.'
+    );
+  }
+  return `I heard: "${cleaned}". Please confirm before proceeding, or reply "cancel" to abort.`;
+};
+
+/**
+ * Guards voice transcription results against low-confidence / empty output.
+ * Returns a polite retry prompt when confidence falls below `minConfidence`,
+ * or an explicit confirmation readback when accepted.
+ */
+const evaluateTranscriptGuard = (
+  { transcript = '', confidence = null, belowThreshold = false } = {},
+  { minConfidence = config.voice?.minTranscriptConfidence ?? DEFAULT_MIN_CONFIDENCE } = {}
+) => {
+  const cleaned = String(transcript || '').trim();
+  const numericConf = confidence !== null && confidence !== undefined ? Number(confidence) : null;
+  const failsConfidence = belowThreshold
+    || !cleaned
+    || (numericConf !== null && Number.isFinite(numericConf) && numericConf < minConfidence);
+
+  if (failsConfidence) {
+    return {
+      accepted: false,
+      reason: !cleaned ? 'empty_transcript' : 'low_confidence',
+      confidence: numericConf,
+      minConfidence,
+      retryPrompt: LOW_CONFIDENCE_RETRY_PROMPT,
+    };
+  }
+
+  const parsed = extractPaymentSummary(cleaned);
+  return {
+    accepted: true,
+    transcript: cleaned,
+    confidence: numericConf,
+    minConfidence,
+    parsed,
+    readback: formatTranscriptReadback(cleaned, parsed),
+  };
+};
 
 const transcribeWithDeepgram = async (audioBuffer) => {
   if (!config.voice.deepgramApiKey) {
@@ -27,7 +112,11 @@ const transcribeWithDeepgram = async (audioBuffer) => {
     }
   );
 
-  return response.data?.results?.channels?.[0]?.alternatives?.[0]?.transcript || '';
+  const alt = response.data?.results?.channels?.[0]?.alternatives?.[0];
+  return {
+    transcript: alt?.transcript || '',
+    confidence: alt?.confidence ?? null,
+  };
 };
 
 const downloadWhatsAppMedia = async (mediaId) => {
@@ -49,10 +138,18 @@ const downloadWhatsAppMedia = async (mediaId) => {
   return Buffer.from(media.data);
 };
 
+// speakerVerification failure reasons; anything else gets voice_failed_other.
+const VERIFICATION_FAILURE_KEYS = {
+  anti_spoofing_failed: 'voice_failed_spoofing',
+  below_threshold: 'voice_failed_mismatch',
+  embedding_mismatch: 'voice_failed_profile',
+};
+
 const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsappMessageId }) => {
   const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
   let user = await prisma.user.findUnique({ where: { phoneNumber: canonicalPhone } });
   if (!user) user = await prisma.user.create({ data: { phoneNumber: canonicalPhone, whatsappName } });
+  const locale = user.locale || 'en';
 
   const record = await prisma.voiceCommand.create({
     data: {
@@ -71,7 +168,7 @@ const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsap
   };
 
   try {
-    await sendTextMessage(canonicalPhone, 'Got your voice note. Verifying your voice...', {
+    await sendTextMessage(canonicalPhone, t('voice_received', {}, locale), {
       notification: notificationMeta,
     });
     const audio = await downloadWhatsAppMedia(mediaId);
@@ -79,7 +176,7 @@ const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsap
     const profile = await prisma.voiceProfile.findUnique({ where: { userId: user.id } });
     if (!profile) {
       await enrollVoiceProfile(user.id, audio);
-      await sendTextMessage(canonicalPhone, 'Voice profile enrolled. Please send the voice note again to verify.', {
+      await sendTextMessage(canonicalPhone, t('voice_enrolled', {}, locale), {
         notification: notificationMeta,
       });
       await prisma.voiceCommand.update({
@@ -91,17 +188,8 @@ const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsap
 
     const verification = await verifyVoiceCommand(user.id, audio);
     if (!verification.verified) {
-      let msg = 'Voice verification failed. ';
-      if (verification.reason === 'anti_spoofing_failed') {
-        msg += 'Potential spoofing detected. For security, this voice note cannot be processed.';
-      } else if (verification.reason === 'below_threshold') {
-        msg += 'Voice does not match enrolled profile. Please try again or use text.';
-      } else if (verification.reason === 'embedding_mismatch') {
-        msg += 'Voice profile error. Please re-enroll by sending a new voice note.';
-      } else {
-        msg += 'Please try again or use text to authorize payments.';
-      }
-      await sendTextMessage(canonicalPhone, msg, { notification: notificationMeta });
+      const failureKey = VERIFICATION_FAILURE_KEYS[verification.reason] || 'voice_failed_other';
+      await sendTextMessage(canonicalPhone, t(failureKey, {}, locale), { notification: notificationMeta });
       await prisma.voiceCommand.update({
         where: { id: record.id },
         data: { status: 'verification_failed', error: `Speaker verification failed: ${verification.reason}` },
@@ -109,25 +197,48 @@ const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsap
       return;
     }
 
-    await sendTextMessage(canonicalPhone, 'Voice verified. Processing payment...', { notification: notificationMeta });
+    await sendTextMessage(canonicalPhone, t('voice_verified', {}, locale), { notification: notificationMeta });
 
-    const { transcript } = await transcribeVoiceWithFallback(audio, {
+    const minConfidence = config.voice?.minTranscriptConfidence ?? DEFAULT_MIN_CONFIDENCE;
+    const transcription = await transcribeVoiceWithFallback(audio, {
       primaryTranscribe: transcribeWithDeepgram,
       fallbackTranscribe: transcribeWithWhisper,
+      minConfidence,
     });
+
+    const guard = evaluateTranscriptGuard(transcription, { minConfidence });
+    if (!guard.accepted) {
+      await prisma.voiceCommand.update({
+        where: { id: record.id },
+        data: {
+          transcript: transcription.transcript || null,
+          status: 'low_confidence',
+          error: `Transcription rejected (${guard.reason}; confidence=${guard.confidence ?? 'unknown'}, min=${minConfidence})`,
+        },
+      });
+      await sendTextMessage(canonicalPhone, guard.retryPrompt, {
+        notification: notificationMeta,
+      });
+      return;
+    }
 
     await prisma.voiceCommand.update({
       where: { id: record.id },
-      data: { transcript, status: 'transcribed' },
+      data: { transcript: guard.transcript, status: 'transcribed' },
     });
 
-    await processMessage(canonicalPhone, whatsappName, transcript);
+    // Always echo exact heard amount + recipient for explicit PIN confirmation
+    await sendTextMessage(canonicalPhone, guard.readback, {
+      notification: notificationMeta,
+    });
+
+    await processMessage(canonicalPhone, whatsappName, guard.transcript);
   } catch (error) {
     await prisma.voiceCommand.update({
       where: { id: record.id },
       data: { status: 'failed', error: error.message },
     });
-    await sendTextMessage(canonicalPhone, 'I could not read that voice note. Please try again or type the payment.', {
+    await sendTextMessage(canonicalPhone, t('voice_unreadable', {}, locale), {
       notification: notificationMeta,
     });
   }
@@ -144,6 +255,11 @@ const deleteUserData = async (userId) => {
 };
 
 module.exports = {
+  DEFAULT_MIN_CONFIDENCE,
+  LOW_CONFIDENCE_RETRY_PROMPT,
+  extractPaymentSummary,
+  formatTranscriptReadback,
+  evaluateTranscriptGuard,
   processVoiceMessage,
   deleteUserData,
   transcribeWithDeepgram,

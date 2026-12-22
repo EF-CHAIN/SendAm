@@ -93,7 +93,7 @@ const setUpHorizon = ({ account, submitTransaction } = {}) => {
 /** A Horizon lookup that finds nothing, so a tx_bad_seq retry really rebuilds. */
 const horizonLookupFindsNothing = () => {
   mock.method(server, 'transactions', () => ({
-    transactionHash: () => ({ call: async () => { throw new Error('not found'); } }),
+    transaction: () => ({ call: async () => { throw new Error('not found'); } }),
   }));
 };
 

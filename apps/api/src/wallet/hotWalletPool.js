@@ -8,6 +8,8 @@ const DEFAULT_POOL_SIZE = 3;
 const DEFAULT_MAX_BALANCE_XLM = 500.0; // Hard cap on hot wallet balance
 const DEFAULT_MIN_BALANCE_XLM = 50.0;  // Threshold to trigger replenishment & alert
 const DEFAULT_TARGET_REPLENISH_XLM = 200.0; // Target level when topped up (< max balance)
+const DEFAULT_MIN_XLM_RESERVE = 2.0; // Minimum Stellar base reserve + fee headroom
+const DEFAULT_MIN_USDC_THRESHOLD = 100.0; // Low-water USDC rebalance alert threshold
 const DEFAULT_MULTISIG_REQUIRED_WEIGHT = 2; // 2-of-3 cold storage signers
 
 class HotWalletPoolError extends Error {
@@ -58,6 +60,9 @@ class HotWalletPool {
     maxBalanceXlm = DEFAULT_MAX_BALANCE_XLM,
     minBalanceXlm = DEFAULT_MIN_BALANCE_XLM,
     targetReplenishXlm = DEFAULT_TARGET_REPLENISH_XLM,
+    minXlmReserve = DEFAULT_MIN_XLM_RESERVE,
+    minUsdcBalance = DEFAULT_MIN_USDC_THRESHOLD,
+    random = Math.random,
     onAlert = null,
     initialWallets = null,
   } = {}) {
@@ -84,6 +89,9 @@ class HotWalletPool {
     this.coldStorageThreshold = Math.max(1, Number(coldStorageThreshold) || DEFAULT_MULTISIG_REQUIRED_WEIGHT);
     this.maxBalanceXlm = Math.max(10.0, Number(maxBalanceXlm) || DEFAULT_MAX_BALANCE_XLM);
     this.minBalanceXlm = Math.max(1.0, Number(minBalanceXlm) || DEFAULT_MIN_BALANCE_XLM);
+    this.minXlmReserve = Math.max(0, Number.isFinite(Number(minXlmReserve)) ? Number(minXlmReserve) : DEFAULT_MIN_XLM_RESERVE);
+    this.minUsdcBalance = Math.max(0, Number.isFinite(Number(minUsdcBalance)) ? Number(minUsdcBalance) : DEFAULT_MIN_USDC_THRESHOLD);
+    this.random = typeof random === 'function' ? random : Math.random;
 
     // Ensure target replenishment respects the balance cap
     const requestedTarget = Number(targetReplenishXlm) || DEFAULT_TARGET_REPLENISH_XLM;
@@ -101,17 +109,26 @@ class HotWalletPool {
     if (Array.isArray(initialWallets) && initialWallets.length > 0) {
       initialWallets.forEach((w, idx) => {
         const kp = typeof w.secret === 'string' ? StellarSdk.Keypair.fromSecret(w.secret) : (w.keypair || StellarSdk.Keypair.random());
-        this._wallets.push(this._createWalletRecord(`hot-wallet-${idx}`, kp, Number(w.balanceXlm || 0)));
+        const hasUsdc = w.balanceUsdc !== undefined && w.balanceUsdc !== null;
+        this._wallets.push(
+          this._createWalletRecord(
+            w.id || `hot-wallet-${idx}`,
+            kp,
+            Number(w.balanceXlm || 0),
+            hasUsdc ? Number(w.balanceUsdc) : 0,
+            hasUsdc,
+          ),
+        );
       });
     } else {
       for (let i = 0; i < this.poolSize; i++) {
         const kp = StellarSdk.Keypair.random();
-        this._wallets.push(this._createWalletRecord(`hot-wallet-${i}`, kp, this.targetReplenishXlm));
+        this._wallets.push(this._createWalletRecord(`hot-wallet-${i}`, kp, this.targetReplenishXlm, 0, false));
       }
     }
   }
 
-  _createWalletRecord(id, keypair, balanceXlm = 0) {
+  _createWalletRecord(id, keypair, balanceXlm = 0, balanceUsdc = 0, usdcTracked = false) {
     if (balanceXlm > this.maxBalanceXlm) {
       throw new BalanceCapExceededError(
         `Initial balance ${balanceXlm} XLM exceeds maximum cap of ${this.maxBalanceXlm} XLM`,
@@ -124,9 +141,12 @@ class HotWalletPool {
       keypair,
       publicKey: keypair.publicKey(),
       balanceXlm: Number(balanceXlm.toFixed(7)),
+      balanceUsdc: Number(Math.max(0, Number(balanceUsdc) || 0).toFixed(7)),
+      usdcTracked: Boolean(usdcTracked),
       status: 'active', // 'active' | 'in_use' | 'retired'
       disbursementsCount: 0,
       totalDisbursedXlm: 0,
+      totalDisbursedUsdc: 0,
       lastReplenishedAt: Date.now(),
       createdAt: Date.now(),
     };
@@ -158,9 +178,58 @@ class HotWalletPool {
   }
 
   /**
-   * Acquire an active hot wallet with sufficient balance for a disbursement.
+   * Computes headroom-based selection weight for a wallet given a payout
+   * requirement. Returns `null` when the wallet does not satisfy the payout
+   * amount plus minimum XLM reserve and must be skipped.
    */
-  async acquireWallet({ minAmountXlm = 0 } = {}) {
+  _evaluateWalletEligibility(wallet, {
+    payoutAmount = 0,
+    asset = 'XLM',
+    minXlmReserve = this.minXlmReserve,
+  } = {}) {
+    const normalizedAsset = String(asset || 'XLM').trim().toUpperCase();
+    const requiredAmount = Math.max(0, Number(payoutAmount) || 0);
+    const reserve = Math.max(0, Number(minXlmReserve) || 0);
+
+    if (normalizedAsset === 'XLM') {
+      const totalRequiredXlm = requiredAmount + reserve;
+      if (wallet.balanceXlm < totalRequiredXlm) return null;
+      const xlmHeadroom = Math.max(0, wallet.balanceXlm - totalRequiredXlm);
+      return {
+        wallet,
+        xlmHeadroom,
+        usdcHeadroom: wallet.balanceUsdc,
+        weight: xlmHeadroom + 1,
+      };
+    }
+
+    // Non-native asset (e.g. USDC): must satisfy BOTH asset payout and XLM reserve.
+    if (wallet.balanceXlm < reserve || wallet.balanceUsdc < requiredAmount) {
+      return null;
+    }
+    const usdcHeadroom = Math.max(0, wallet.balanceUsdc - requiredAmount);
+    const xlmHeadroom = Math.max(0, wallet.balanceXlm - reserve);
+    const reserveFactor = 1 + (Math.min(xlmHeadroom, 50) / 50);
+    return {
+      wallet,
+      xlmHeadroom,
+      usdcHeadroom,
+      weight: (usdcHeadroom + 1) * reserveFactor,
+    };
+  }
+
+  /**
+   * Balance-aware weighted selection preferring wallets with sufficient payout
+   * liquidity plus minimum XLM reserve headroom (#1379). Automatically skips
+   * wallets below `payoutAmount + minXlmReserve` and emits a `low_water_rebalance`
+   * alert if no eligible wallet can serve the request.
+   */
+  selectWeightedWallet({
+    payoutAmount = 0,
+    asset = 'USDC',
+    minXlmReserve = this.minXlmReserve,
+    random = this.random,
+  } = {}) {
     const active = this._wallets.filter((w) => w.status === 'active');
     if (active.length === 0) {
       this._fireAlert('pool_exhausted', {
@@ -170,20 +239,189 @@ class HotWalletPool {
       throw new HotWalletPoolError('Hot wallet pool is exhausted; no active wallets available', 'POOL_EXHAUSTED');
     }
 
-    // Pick wallet with best balance that has enough for the disbursement
+    const normalizedAsset = String(asset || 'USDC').trim().toUpperCase();
+    const candidates = [];
+    const skipped = [];
+
+    for (const wallet of active) {
+      const scored = this._evaluateWalletEligibility(wallet, {
+        payoutAmount,
+        asset: normalizedAsset,
+        minXlmReserve,
+      });
+      if (scored) {
+        candidates.push(scored);
+      } else {
+        skipped.push({
+          walletId: wallet.id,
+          balanceXlm: wallet.balanceXlm,
+          balanceUsdc: wallet.balanceUsdc,
+        });
+      }
+    }
+
+    if (candidates.length === 0) {
+      const bestUsdc = Math.max(...active.map((w) => w.balanceUsdc), 0);
+      const bestXlm = Math.max(...active.map((w) => w.balanceXlm), 0);
+      this._fireAlert('low_water_rebalance', {
+        reason: 'no_wallet_meets_payout_and_reserve',
+        asset: normalizedAsset,
+        requiredAmount: payoutAmount,
+        minXlmReserve,
+        bestAvailableUsdc: bestUsdc,
+        bestAvailableXlm: bestXlm,
+        skippedWallets: skipped,
+      });
+      this._fireAlert('insufficient_liquidity', {
+        asset: normalizedAsset,
+        requiredAmount: payoutAmount,
+        requiredXlm: normalizedAsset === 'XLM' ? payoutAmount + minXlmReserve : minXlmReserve,
+        highestAvailableXlm: bestXlm,
+        highestAvailableUsdc: bestUsdc,
+        activeWalletsCount: active.length,
+      });
+      throw new LowLiquidityAlertError(
+        `Insufficient hot wallet liquidity for ${payoutAmount} ${normalizedAsset} `
+        + `(minXlmReserve=${minXlmReserve} XLM); best available is ${bestUsdc} USDC / ${bestXlm} XLM`,
+        {
+          asset: normalizedAsset,
+          requiredAmount: payoutAmount,
+          minXlmReserve,
+          highestAvailableUsdc: bestUsdc,
+          highestAvailableXlm: bestXlm,
+        },
+      );
+    }
+
+    const totalWeight = candidates.reduce((sum, c) => sum + c.weight, 0);
+    const draw = Math.max(0, Math.min(0.999999999, Number(random()) || 0)) * totalWeight;
+    let cumulative = 0;
+    let picked = candidates[candidates.length - 1];
+    for (const candidate of candidates) {
+      cumulative += candidate.weight;
+      if (draw < cumulative) {
+        picked = candidate;
+        break;
+      }
+    }
+
+    return {
+      wallet: picked.wallet,
+      weight: picked.weight,
+      totalWeight,
+      probability: picked.weight / totalWeight,
+      eligibleCount: candidates.length,
+      skippedCount: skipped.length,
+    };
+  }
+
+  /**
+   * Scans active/in-use wallets and emits `low_water_rebalance` alerts whenever
+   * any wallet drops below its XLM or USDC low-water threshold.
+   */
+  checkLowWaterSweep() {
+    const lowWaterWallets = [];
+    let totalLiquidityXlm = 0;
+    let totalLiquidityUsdc = 0;
+
+    for (const wallet of this._wallets) {
+      if (wallet.status === 'retired') continue;
+      totalLiquidityXlm = Number((totalLiquidityXlm + wallet.balanceXlm).toFixed(7));
+      totalLiquidityUsdc = Number((totalLiquidityUsdc + wallet.balanceUsdc).toFixed(7));
+
+      const lowXlm = wallet.balanceXlm < this.minBalanceXlm;
+      const lowUsdc = wallet.usdcTracked && wallet.balanceUsdc < this.minUsdcBalance;
+
+      if (lowXlm || lowUsdc) {
+        const entry = {
+          walletId: wallet.id,
+          publicKey: wallet.publicKey,
+          balanceXlm: wallet.balanceXlm,
+          thresholdXlm: this.minBalanceXlm,
+          balanceUsdc: wallet.balanceUsdc,
+          thresholdUsdc: this.minUsdcBalance,
+          lowXlm,
+          lowUsdc,
+        };
+        lowWaterWallets.push(entry);
+        this._fireAlert('low_water_rebalance', entry);
+      }
+    }
+
+    return {
+      lowWaterWallets,
+      totalLiquidityXlm,
+      totalLiquidityUsdc,
+      alertsEmitted: lowWaterWallets.length,
+    };
+  }
+
+  /**
+   * Acquire an active hot wallet with sufficient balance (+ minimum XLM reserve)
+   * for a disbursement. Supports both XLM and USDC payouts with balance-aware
+   * weighted selection.
+   */
+  async acquireWallet({
+    minAmountXlm = 0,
+    payoutAmount = null,
+    asset = 'XLM',
+    minXlmReserve = this.minXlmReserve,
+    weighted = false,
+    random = this.random,
+  } = {}) {
+    const normalizedAsset = String(asset || 'XLM').trim().toUpperCase();
+    const effectivePayout = payoutAmount != null ? Number(payoutAmount) : Number(minAmountXlm || 0);
+
+    if (weighted || normalizedAsset !== 'XLM' || payoutAmount != null) {
+      const selection = this.selectWeightedWallet({
+        payoutAmount: effectivePayout,
+        asset: normalizedAsset,
+        minXlmReserve,
+        random,
+      });
+      const chosen = selection.wallet;
+      chosen.status = 'in_use';
+      return {
+        id: chosen.id,
+        publicKey: chosen.publicKey,
+        keypair: chosen.keypair,
+        balanceXlm: chosen.balanceXlm,
+        balanceUsdc: chosen.balanceUsdc,
+        selectionProbability: selection.probability,
+        skippedCount: selection.skippedCount,
+      };
+    }
+
+    const active = this._wallets.filter((w) => w.status === 'active');
+    if (active.length === 0) {
+      this._fireAlert('pool_exhausted', {
+        reason: 'No active hot wallets available in pool',
+        totalWallets: this._wallets.length,
+      });
+      throw new HotWalletPoolError('Hot wallet pool is exhausted; no active wallets available', 'POOL_EXHAUSTED');
+    }
+
+    // Pick wallet with best balance that covers payout + minimum XLM reserve
+    const requiredWithReserve = effectivePayout + Math.max(0, Number(minXlmReserve) || 0);
     const sorted = [...active].sort((a, b) => b.balanceXlm - a.balanceXlm);
-    const chosen = sorted.find((w) => w.balanceXlm >= minAmountXlm);
+    const chosen = sorted.find((w) => w.balanceXlm >= requiredWithReserve);
 
     if (!chosen) {
       const highestBalance = sorted[0]?.balanceXlm || 0;
+      this._fireAlert('low_water_rebalance', {
+        reason: 'insufficient_xlm_with_reserve',
+        requiredXlm: requiredWithReserve,
+        minXlmReserve,
+        highestAvailableXlm: highestBalance,
+      });
       this._fireAlert('insufficient_liquidity', {
-        requiredXlm: minAmountXlm,
+        requiredXlm: requiredWithReserve,
         highestAvailableXlm: highestBalance,
         activeWalletsCount: active.length,
       });
       throw new LowLiquidityAlertError(
-        `Insufficient hot wallet liquidity: needed ${minAmountXlm} XLM, best available is ${highestBalance} XLM`,
-        { requiredXlm: minAmountXlm, highestAvailableXlm: highestBalance }
+        `Insufficient hot wallet liquidity: needed ${requiredWithReserve} XLM (incl. reserve), best available is ${highestBalance} XLM`,
+        { requiredXlm: requiredWithReserve, highestAvailableXlm: highestBalance }
       );
     }
 
@@ -193,13 +431,20 @@ class HotWalletPool {
       publicKey: chosen.publicKey,
       keypair: chosen.keypair,
       balanceXlm: chosen.balanceXlm,
+      balanceUsdc: chosen.balanceUsdc,
     };
   }
 
   /**
-   * Release wallet back to pool after transaction and trigger auto-replenishment if low.
+   * Release wallet back to pool after transaction and trigger low-water alerts
+   * and auto-replenishment if low.
    */
-  async releaseWallet(walletId, { newBalanceXlm = null, amountDeductedXlm = null } = {}) {
+  async releaseWallet(walletId, {
+    newBalanceXlm = null,
+    amountDeductedXlm = null,
+    newBalanceUsdc = null,
+    amountDeductedUsdc = null,
+  } = {}) {
     const wallet = this._wallets.find((w) => w.id === walletId);
     if (!wallet) {
       throw new HotWalletPoolError(`Unknown wallet ${walletId}`, 'WALLET_NOT_FOUND');
@@ -213,6 +458,16 @@ class HotWalletPool {
       wallet.totalDisbursedXlm = Number((wallet.totalDisbursedXlm + Number(amountDeductedXlm)).toFixed(7));
     }
 
+    if (newBalanceUsdc !== null) {
+      wallet.usdcTracked = true;
+      wallet.balanceUsdc = Math.max(0, Number(Number(newBalanceUsdc).toFixed(7)));
+    } else if (amountDeductedUsdc !== null) {
+      wallet.usdcTracked = true;
+      wallet.balanceUsdc = Math.max(0, Number((wallet.balanceUsdc - Number(amountDeductedUsdc)).toFixed(7)));
+      wallet.disbursementsCount += 1;
+      wallet.totalDisbursedUsdc = Number((wallet.totalDisbursedUsdc + Number(amountDeductedUsdc)).toFixed(7));
+    }
+
     wallet.status = 'active';
 
     // Verify balance cap is respected
@@ -224,8 +479,24 @@ class HotWalletPool {
       });
     }
 
-    // Check if balance dipped below safety threshold
-    if (wallet.balanceXlm < this.minBalanceXlm) {
+    const lowXlm = wallet.balanceXlm < this.minBalanceXlm;
+    const lowUsdc = wallet.usdcTracked && wallet.balanceUsdc < this.minUsdcBalance;
+
+    if (lowXlm || lowUsdc) {
+      this._fireAlert('low_water_rebalance', {
+        walletId: wallet.id,
+        publicKey: wallet.publicKey,
+        balanceXlm: wallet.balanceXlm,
+        thresholdXlm: this.minBalanceXlm,
+        balanceUsdc: wallet.balanceUsdc,
+        thresholdUsdc: this.minUsdcBalance,
+        lowXlm,
+        lowUsdc,
+      });
+    }
+
+    // Check if XLM balance dipped below safety threshold
+    if (lowXlm) {
       this._fireAlert('low_liquidity', {
         walletId: wallet.id,
         publicKey: wallet.publicKey,
@@ -450,17 +721,24 @@ class HotWalletPool {
     const totalLiquidityXlm = this._wallets
       .filter((w) => w.status !== 'retired')
       .reduce((sum, w) => sum + w.balanceXlm, 0);
+    const totalLiquidityUsdc = this._wallets
+      .filter((w) => w.status !== 'retired')
+      .reduce((sum, w) => sum + w.balanceUsdc, 0);
 
     return {
       poolSize: this.poolSize,
       maxBalanceCapXlm: this.maxBalanceXlm,
       minBalanceThresholdXlm: this.minBalanceXlm,
+      minXlmReserve: this.minXlmReserve,
+      minUsdcThreshold: this.minUsdcBalance,
       targetReplenishXlm: this.targetReplenishXlm,
       totalLiquidityXlm: Number(totalLiquidityXlm.toFixed(7)),
+      totalLiquidityUsdc: Number(totalLiquidityUsdc.toFixed(7)),
       activeWallets: this._wallets.map((w) => ({
         id: w.id,
         publicKey: w.publicKey,
         balanceXlm: w.balanceXlm,
+        balanceUsdc: w.balanceUsdc,
         status: w.status,
         disbursementsCount: w.disbursementsCount,
         lastReplenishedAt: w.lastReplenishedAt,
@@ -480,4 +758,6 @@ module.exports = {
   DEFAULT_MAX_BALANCE_XLM,
   DEFAULT_MIN_BALANCE_XLM,
   DEFAULT_TARGET_REPLENISH_XLM,
+  DEFAULT_MIN_XLM_RESERVE,
+  DEFAULT_MIN_USDC_THRESHOLD,
 };

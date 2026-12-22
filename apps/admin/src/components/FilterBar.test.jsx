@@ -186,10 +186,10 @@ describe('FilterBar date presets', () => {
     vi.useRealTimers();
   });
 
-  it('shows the five quick ranges only when the bar has a from/to date pair', () => {
+  it('shows the six quick ranges only when the bar has a from/to date pair', () => {
     renderWithRange();
     const group = screen.getByRole('group', { name: 'Quick date ranges' });
-    for (const label of ['Today', 'Yesterday', 'Last 7 Days', 'Month to Date', 'Year to Date']) {
+    for (const label of ['Today', 'Yesterday', 'Last 7 Days', 'Last 30 Days', 'Month to Date', 'Year to Date']) {
       expect(within(group).getByRole('button', { name: label })).toBeInTheDocument();
     }
 
@@ -202,6 +202,7 @@ describe('FilterBar date presets', () => {
     ['Today', '2026-10-19', '2026-10-19'],
     ['Yesterday', '2026-10-18', '2026-10-18'],
     ['Last 7 Days', '2026-10-13', '2026-10-19'],
+    ['Last 30 Days', '2026-09-20', '2026-10-19'],
     ['Month to Date', '2026-10-01', '2026-10-19'],
     ['Year to Date', '2026-01-01', '2026-10-19'],
   ])('%s fills both ISO bounds in one click', async (label, start, end) => {

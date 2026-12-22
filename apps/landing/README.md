@@ -8,7 +8,13 @@ Part of the [SendAm](../../README.md) monorepo.
 
 ```text
 /                 Landing page
+/onboarding       Onboarding status
+/receipt/:id      Public receipt page, linked from every WhatsApp receipt (uses TrackTransfer when VITE_ENABLE_TRACK_PAGE=true)
 ```
+
+> **Note:** Before enabling `VITE_ENABLE_TRACK_PAGE=true` in production, add the
+> SendAm API origin to the `connect-src` directive in `apps/landing/vercel.json`
+> (and `apps/landing/vite.config.js` for local dev), and set `VITE_API_BASE_URL`.
 
 ## Environment Variables
 
@@ -16,7 +22,34 @@ Create `apps/landing/.env`:
 
 ```env
 VITE_ADMIN_URL=http://localhost:3001
+VITE_API_BASE_URL=http://localhost:3002/api
 ```
+
+### API vs Mock Mode
+
+- **Real API (default):** `VITE_USE_MSW` is unset or `false`. Production builds
+  fail `vite build` if an API-backed feature (such as `VITE_ENABLE_TRACK_PAGE=true`)
+  is enabled without `VITE_API_BASE_URL`.
+- **Mock mode (dev only):** run `VITE_USE_MSW=true npm run dev:landing`. MSW is
+  never started in production builds, `mockServiceWorker.js` is excluded from
+  both `dist/` and the service-worker precache manifest, and a non-dismissible
+  demo-data banner is displayed at the top of the page.
+
+## Receipt page
+
+`/receipt/:id` reads the masked receipt from `GET /api/receipts/:id`. For the
+deployed page to load receipts:
+
+1. Set `VITE_API_BASE_URL` to the API's HTTPS URL at build time.
+2. Add the API origin to `connect-src` in `vercel.json`
+   (see [Allowing another origin](#allowing-another-origin)).
+3. Add the landing origin to `CORS_ORIGINS` on the API.
+
+Until then the page shows its "Unable to load this receipt" state.
+
+To work on it without an API, set `VITE_USE_MSW=true` and
+`VITE_API_BASE_URL=/api`, then open `/receipt/SDA-demo`, `/receipt/SDA-pending`
+or `/receipt/SDA-missing`.
 
 ## Develop
 

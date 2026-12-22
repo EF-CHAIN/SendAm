@@ -113,7 +113,16 @@ describe('OnboardingWizard Component', () => {
     });
 
     expect(screen.getByText(/Simulated Onboarding & Transfer Complete!/i)).toBeInTheDocument();
-    expect(screen.getByText(/Start Real Wallet on WhatsApp/i)).toBeInTheDocument();
+    // The completion copy must not claim anything was created on Stellar.
+    expect(
+      screen.getByText(/This was a simulation in your browser\. Nothing was created on the Stellar network and no money moved\./)
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/active on the Stellar ledger/i)).not.toBeInTheDocument();
+    // No VITE_WHATSAPP_NUMBER in tests: the CTA points at How it works, not a bare wa.me link.
+    const completionCta = screen.getByRole('link', { name: /WhatsApp bot coming soon/i });
+    expect(completionCta).toHaveAttribute('href', '#how-it-works');
+    expect(completionCta).not.toHaveAttribute('target');
+    expect(screen.queryByText(/Start Real Wallet on WhatsApp/i)).not.toBeInTheDocument();
 
     // Test reset
     const resetBtn = screen.getByRole('button', { name: /Reset Simulation/i });

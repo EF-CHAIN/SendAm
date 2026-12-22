@@ -1,4 +1,4 @@
-//# Contributing to SendAm
+# Contributing to SendAm
 
 Thank you for your interest in contributing to SendAm. SendAm is an open-source WhatsApp-first payments MVP (Stellar, direct-custody wallets) focused on making blockchain payments easier for mobile-first users.
 
@@ -6,14 +6,15 @@ Contributions are welcome across product, engineering, documentation, testing, s
 
 By participating in this project you agree to abide by our [Code of Conduct](CODE_OF_CONDUCT.md).
 
-## Project Scope
+How to install, run and test each workspace, and which CI job covers it, is in [`AGENTS.md`](AGENTS.md).
+
 ## Project Scope
 
 SendAm currently focuses on:
 
 - WhatsApp-based wallet commands.
 - Direct-custody wallet creation on Stellar (testnet).
-- Native-asset balance checks and transfers (XLM).
+- Balance checks and transfers for Stellar assets (XLM, USDC, and EURC — see `apps/api/src/wallet/assetIdentity.js`).
 - Saved recipient aliases, with optional global-name resolution via the
   private naming service.
 - Confirmation-based payment flow (PIN + policy guardrails).
@@ -24,8 +25,7 @@ SendAm currently focuses on:
 Areas that are deliberately open and where contributions have the most
 leverage:
 
-- **Chain adapters** — new chains behind the `apps/api/src/wallet/`
-  adapter interface (validate/create/balance/send + explorer URLs).
+- **Asset & corridor support** — SendAm is intentionally Stellar-only (see `ARCHITECTURE.md`); adding new Stellar anchor-issued assets goes through `apps/api/src/wallet/assetIdentity.js`.
 - **Localization** — reply copy lives in `apps/api/src/services/agent/replies.js`;
   Pidgin/Yoruba/Igbo/Hausa copy and locale plumbing are wide open.
 - **WhatsApp UX** — richer command handling, better error copy, receipts,
@@ -193,9 +193,13 @@ Please keep pull requests focused. A good pull request should include:
 
 Every PR must include tests for any new or changed code. PRs without tests will be closed unreviewed.
 
-The test suite uses plain `node:test`. See `apps/api/test/` for example test files you can copy.
+Each workspace uses its own test runner:
 
-Also, the 2-implementation-files-per-PR scoping rule applies (see above).
+- `apps/api` (`npm test` or `npm test --workspace=apps/api`): built-in `node:test` (see `apps/api/test/`).
+- `apps/admin` (`npm run test:admin`): Vitest + Testing Library + MSW.
+- `apps/landing` (`npm run test:landing`): Vitest + Testing Library.
+- `packages/shared` (`npm run test:shared`): Vitest.
+- `apps/chat-sim` (`npm test --workspace=apps/chat-sim`): Jest (`jest-expo`).
 
 
 ## Code Style
@@ -252,7 +256,7 @@ npm run lint  --workspace=apps/admin
 npm run build --workspace=apps/admin
 ```
 
-These same checks run automatically in CI (`.github/workflows/ci.yml`) on every pull request.
+Lint runs automatically in `.github/workflows/ci.yml`; the frontend builds and test suites run in `.github/workflows/test.yml` (and `.github/workflows/chat-sim-e2e.yml` once enabled).
 
 ### Secret scanning
 
@@ -323,17 +327,18 @@ Every issue and pull request is tagged with one or more labels. The full set:
 
 | Label | Purpose |
 |---|---|
-| `core` | Core product work — wallet, payment, WhatsApp, compliance, voice flows. Requires deeper context. |
-| `docs` | Documentation-only changes — README, CONTRIBUTING, guides, inline comments. |
-| `ci` | CI/CD pipeline changes — GitHub Actions workflows, build scripts, lint, test runner config. |
+| `difficulty: easy` | Small, self-contained tasks suitable for quick contributions. |
+| `difficulty: medium` | Moderate scope spanning one or a few modules. |
+| `difficulty: hard` | Cross-cutting or deeper architectural/integration work. |
 | `good first issue` | Well-scoped, self-contained issues with clear done criteria. Ideal for first-time contributors. |
 | `help wanted` | Maintainers want outside input or are blocked on bandwidth. Open to anyone regardless of experience level. |
-| `M0` | Milestone 0 — project scaffolding and local dev baseline. |
-| `M1` | Milestone 1 — testnet wallet and WhatsApp send/receive flow. |
-| `M2` | Milestone 2 — compliance, KYC, PIN, limits, and audit logging. |
-| `M3` | Milestone 3 — community health, production hardening, and ecosystem integrations. |
-
-> **Maintainer action required:** The labels above must be created in the GitHub repository settings before they appear on issues. Go to **Issues → Labels → New label** for each entry in the table.
+| `bug` | Broken behavior or defect reports. |
+| `documentation` / `docs` | Documentation-only changes — README, CONTRIBUTING, guides, inline comments. |
+| `ci` | CI/CD pipeline changes — GitHub Actions workflows, build scripts, lint, test runner config. |
+| `testing` | Test coverage, harnesses, or flaky-test fixes. |
+| `accessibility` | WCAG / screen-reader / keyboard navigation improvements. |
+| `admin` / `landing` / `frontend` / `chat-sim` | Area labels for the admin dashboard, landing site, shared UI, and chat simulator. |
+| `backend` / `stellar` / `wallet` / `whatsapp` / `payments` / `compliance` | Area labels for API, Stellar network, custody/wallets, WhatsApp flows, payments, and compliance/KYC. |
 
 ### Triage Flow
 
