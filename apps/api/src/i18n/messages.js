@@ -35,6 +35,8 @@ const catalog = {
     request_expired: 'That request is no longer active. Please start again.',
     invalid_high_risk_reply: 'Invalid reply. Please reply "YES" to confirm the high-risk recipient, or "NO" to cancel.',
     pin_failed: 'PIN verification failed. Please try again or reply "no" to cancel.',
+    pin_reply_hint: 'Please reply with your 4-6 digit PIN to approve this payment, or reply "no" to cancel.',
+    pin_voice_not_accepted: 'For your safety, PINs are not accepted by voice note. Please type your 4-6 digit PIN, or reply "no" to cancel.',
     already_processed: 'That payment was already processed or cancelled.',
     payment_success: 'Payment {status}. Receipt: {receiptId}',
     // Why a payment failed after the PIN (whatsapp/paymentFailure.js), #1267.
@@ -175,6 +177,8 @@ const catalog = {
     request_expired: 'Cette demande n\'est plus active. Veuillez recommencer.',
     invalid_high_risk_reply: 'Réponse non valide. Veuillez répondre par "OUI" pour confirmer le destinataire à haut risque, ou "NON" pour annuler.',
     pin_failed: 'Échec de vérification du code PIN. Veuillez réessayer ou répondre "non" pour annuler.',
+    pin_reply_hint: 'Veuillez répondre avec votre code PIN à 4-6 chiffres pour approuver ce paiement, ou répondre "non" pour annuler.',
+    pin_voice_not_accepted: 'Pour votre sécurité, le code PIN n\'est pas accepté par message vocal. Veuillez saisir votre code PIN à 4-6 chiffres, ou répondre "non" pour annuler.',
     already_processed: 'Ce paiement a déjà été traité ou annulé.',
     payment_success: 'Paiement {status}. Reçu : {receiptId}',
     // Why a payment failed after the PIN (whatsapp/paymentFailure.js), #1267.
@@ -315,6 +319,8 @@ const catalog = {
     request_expired: 'Esa solicitud ya no está activa. Por favor comience de nuevo.',
     invalid_high_risk_reply: 'Respuesta no válida. Responda "SI" para confirmar el destinatario de alto riesgo, o "NO" para cancelar.',
     pin_failed: 'Error de verificación de PIN. Inténtelo de nuevo o responda "no" para cancelar.',
+    pin_reply_hint: 'Responda con su PIN de 4-6 dígitos para aprobar este pago, o responda "cancelar" para cancelar.',
+    pin_voice_not_accepted: 'Por su seguridad, no se aceptan PIN por nota de voz. Escriba su PIN de 4-6 dígitos, o responda "cancelar" para cancelar.',
     already_processed: 'Ese pago ya fue procesado o cancelado.',
     payment_success: 'Pago {status}. Recibo: {receiptId}',
     // Why a payment failed after the PIN (whatsapp/paymentFailure.js), #1267.

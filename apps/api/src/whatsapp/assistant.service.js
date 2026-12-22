@@ -30,6 +30,7 @@ const {
   generateEphemeralPinToken,
   getWebPinEntryUrl,
 } = require('./pinFlow');
+const { isCancelReply, isConfirmReply, looksLikePin } = require('./replyWords');
 const {
   detectAmbiguousIntent,
   sendDisambiguationPrompt,
@@ -505,7 +506,7 @@ const replyPaymentFailed = async ({ phoneNumber, user, error, transactionId, not
   await notify(phoneNumber, t(messageKey, { reference }, locale));
 };
 
-const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultPrisma }) => {
+const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultPrisma, source }) => {
   // Steps that legitimately have no destination yet (#980 disambiguation and
   // recipient prompts, contact pick). Anything else without a destination
   // falls back to the FSM session (#975).
@@ -525,7 +526,7 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
   const lowered = String(text).trim().toLowerCase();
   if (lowered.startsWith('contact:') && pendingState.step !== 'AWAITING_CONTACT') return true;
 
-  if (lowered === 'no' || lowered === 'cancel' || lowered === 'cancel_payment') {
+  if (isCancelReply(text)) {
     await db.user.update({ where: { id: user.id }, data: { pendingSend: Prisma.DbNull } });
     await conversationFsm.clearSession(phoneNumber).catch(() => null);
     await notify(phoneNumber, t('payment_cancelled', {}, locale));
@@ -572,7 +573,7 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
   if (pendingState.step === 'AWAITING_CONTACT') {
     const { candidates, token, intent } = pendingState;
     let index = 0;
-    if (candidates.length === 1 && ['yes', 'oui', 'si'].includes(lowered)) index = 1;
+    if (candidates.length === 1 && isConfirmReply(text)) index = 1;
     if (candidates.length > 1 && /^([1-9]|10)$/.test(lowered)) index = Number(lowered);
     if (lowered.startsWith(`contact:${token}:`)) index = Number(lowered.split(':')[2]);
     const selectedContact = Number.isInteger(index) && candidates[index - 1];
@@ -588,7 +589,7 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
   const isHighRiskStep = pendingState.step === 'AWAITING_HIGH_RISK_CONFIRMATION' || (pendingState.isHighRisk && !pendingState.highRiskConfirmed);
 
   if (isHighRiskStep) {
-    if (['yes', 'oui', 'si', 'confirm_payment', 'confirm'].includes(lowered)) {
+    if (isConfirmReply(text, ['confirm'])) {
       const now = new Date();
       const updatedPending = {
         ...pendingState,
@@ -630,10 +631,23 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
     }
   }
 
+  // A voice note never verifies a PIN: saying it aloud is not a safe way to enter it.
+  if (source === 'voice') {
+    await notify(phoneNumber, t('pin_voice_not_accepted', {}, locale));
+    return true;
+  }
+
+  // Only a 4-6 digit reply is a PIN attempt. "balance", a question or a stale
+  // button tap gets a hint and never counts toward the lockout.
+  if (!looksLikePin(text)) {
+    await notify(phoneNumber, t('pin_reply_hint', {}, locale));
+    return true;
+  }
+
   const pinVerification = await processPinVerification({
     prisma: db,
     user,
-    rawPin: text,
+    rawPin: String(text).trim(),
     notify,
     phoneNumber,
   });
@@ -729,6 +743,7 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
 const processMessage = async (phoneNumber, whatsappName, text, options = {}) => {
   const notify = typeof options === 'function' ? options : (options.notify || sendTextMessage);
   const db = options.prisma || defaultPrisma;
+  const source = typeof options === 'object' && options ? options.source : undefined;
 
   const user = await resolveUser(phoneNumber, whatsappName, db);
   const locale = user.locale || 'en';
@@ -815,7 +830,7 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
     return;
   }
 
-  if (await handlePendingPin({ phoneNumber, user, text, notify, db })) {
+  if (await handlePendingPin({ phoneNumber, user, text, notify, db, source })) {
     await resetUnrecognizedCount({ prisma: db, user });
     return;
   }

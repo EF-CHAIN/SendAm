@@ -17,6 +17,7 @@ const { getRedisConnection } = require('../config/redis');
 const config = require('../config/env');
 const logger = require('../utils/logger');
 const { t } = require('../i18n/messages');
+const { isCancelReply, isConfirmReply } = require('./replyWords');
 
 // ── Constants & States ────────────────────────────────────────────────────────
 
@@ -471,7 +472,7 @@ const handleFsmMessage = async (
 
   // 1. Check for expired session needing a resume prompt
   if (session.expired && session.previousSession) {
-    if (['yes', 'oui', 'si', 'resume', 'y'].includes(lower)) {
+    if (isConfirmReply(lower, ['resume', 'y'])) {
       const resumed = await resumeSession(phoneNumber, { redis });
       if (resumed) {
         const ctx = resumed.context || {};
@@ -490,7 +491,7 @@ const handleFsmMessage = async (
           return { handled: true, state: resumed.state, session: resumed };
         }
       }
-    } else if (['no', 'non', 'cancel', 'annuler', 'n'].includes(lower)) {
+    } else if (isCancelReply(lower, ['n'])) {
       await clearExpiredArchive(phoneNumber, { redis });
       await notify(phoneNumber, t('fsm_resume_declined', {}, locale));
       return { handled: true, escaped: true, escapeKeyword: lower, state: STATES.IDLE, session: null };
@@ -502,7 +503,7 @@ const handleFsmMessage = async (
   }
 
   // 2. Cancellation at any active state
-  if (session.state !== STATES.IDLE && ['cancel', 'no', 'stop', 'annuler'].includes(lower)) {
+  if (session.state !== STATES.IDLE && isCancelReply(lower, ['stop'])) {
     await clearSession(phoneNumber, { redis });
     await clearExpiredArchive(phoneNumber, { redis });
     if (typeof onCancel === 'function') {
@@ -552,7 +553,7 @@ const handleFsmMessage = async (
     }
 
     case STATES.AWAITING_CONFIRMATION: {
-      if (['yes', 'oui', 'si', 'confirm', 'y'].includes(lower)) {
+      if (isConfirmReply(lower, ['confirm', 'y'])) {
         const nextSession = await transition(
           phoneNumber,
           STATES.AWAITING_PIN,

@@ -7,6 +7,7 @@ const { canonicalizePhoneNumber } = require('../utils/validators');
 const { ProviderSkippedError } = require('../compliance/providerErrors');
 const { outboundHeaders } = require('../observability/context');
 const { t } = require('../i18n/messages');
+const { looksLikePin } = require('../whatsapp/replyWords');
 const { verifyVoiceCommand, enrollVoiceProfile } = require('./speakerVerification');
 const {
   DEFAULT_MIN_CONFIDENCE,
@@ -145,6 +146,8 @@ const VERIFICATION_FAILURE_KEYS = {
   embedding_mismatch: 'voice_failed_profile',
 };
 
+const REDACTED_PIN_TRANSCRIPT = '[redacted: PIN-like]';
+
 const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsappMessageId }) => {
   const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
   let user = await prisma.user.findUnique({ where: { phoneNumber: canonicalPhone } });
@@ -222,17 +225,22 @@ const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsap
       return;
     }
 
+    // A transcript that looks like a PIN is never stored or echoed back (#1268).
+    const pinLike = looksLikePin(guard.transcript);
     await prisma.voiceCommand.update({
       where: { id: record.id },
-      data: { transcript: guard.transcript, status: 'transcribed' },
+      data: { transcript: pinLike ? REDACTED_PIN_TRANSCRIPT : guard.transcript, status: 'transcribed' },
     });
 
     // Always echo exact heard amount + recipient for explicit PIN confirmation
-    await sendTextMessage(canonicalPhone, guard.readback, {
-      notification: notificationMeta,
-    });
+    if (!pinLike) {
+      await sendTextMessage(canonicalPhone, guard.readback, {
+        notification: notificationMeta,
+      });
+    }
 
-    await processMessage(canonicalPhone, whatsappName, guard.transcript);
+    // source: 'voice' tells the PIN step not to verify a spoken PIN.
+    await processMessage(canonicalPhone, whatsappName, guard.transcript, { source: 'voice' });
   } catch (error) {
     await prisma.voiceCommand.update({
       where: { id: record.id },
@@ -256,6 +264,7 @@ const deleteUserData = async (userId) => {
 
 module.exports = {
   DEFAULT_MIN_CONFIDENCE,
+  REDACTED_PIN_TRANSCRIPT,
   LOW_CONFIDENCE_RETRY_PROMPT,
   extractPaymentSummary,
   formatTranscriptReadback,

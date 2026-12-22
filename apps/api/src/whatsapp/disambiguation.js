@@ -3,6 +3,7 @@ const config = require('../config/env');
 const logger = require('../utils/logger');
 const { t } = require('../i18n/messages');
 const { rankContactCandidates } = require('../services/contactMatcher');
+const { isCancelReply } = require('./replyWords');
 
 const KNOWN_CURRENCIES = [
   'usd', 'dollar', 'dollars', 'bucks', 'buck',
@@ -190,7 +191,7 @@ async function handleDisambiguationReply({
   const locale = user.locale || 'en';
   const lowered = String(text || '').trim().toLowerCase();
 
-  if (lowered === 'no' || lowered === 'cancel') {
+  if (isCancelReply(text)) {
     await db.user.update({
       where: { id: user.id },
       data: { pendingSend: null },
