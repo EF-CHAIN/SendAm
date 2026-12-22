@@ -41,6 +41,7 @@ const { captureException } = require('../observability/errors');
 const config = require('../config/env');
 const logger = require('../utils/logger');
 const conversationFsm = require('./conversationFsm');
+const { handleContactCommand } = require('./contactCommands');
 
 // Hand PDF rendering to the background worker (#1014). Never blocks or fails
 // the reply: the text receipt has already been sent.
@@ -811,6 +812,14 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
   if (await handleRecurringMessage({
     phoneNumber, user, text, notify, prisma: db, hasPendingSend: Boolean(user.pendingSend?.destination),
   })) {
+    await resetUnrecognizedCount({ prisma: db, user });
+    return;
+  }
+
+  // Saved contact nicknames (#1279). Checked before the pending-send step so
+  // "save mama +234..." during the PIN prompt is never read as a PIN; the
+  // pending send is left untouched.
+  if (await handleContactCommand({ phoneNumber, user, text, notify, db })) {
     await resetUnrecognizedCount({ prisma: db, user });
     return;
   }
