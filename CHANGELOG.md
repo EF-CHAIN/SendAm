@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Contracts: `sendam-contract-common` has a two-step admin handoff, `propose_admin` then `accept_admin`, with `cancel_admin_transfer`, `get_pending_admin` and typed events, so a mistyped address can no longer lock a contract's upgrades. `set_admin` now clears an open offer (#1093).
 - API worker purges completed and failed BullMQ job history older than `QUEUE_HISTORY_RETENTION_DAYS` (default 7) daily via `queue.clean()` in bounded batches, keeping Redis memory bounded (#1017).
 - API logger and HTTP access log redact Stellar secret keys, PINs and phone numbers through the shared `middlewares/redactPii` module (#1020).
 - API exports Prometheus metrics `stellar_tx_submission_duration_seconds`, `stellar_tx_result_total{result}`, `stellar_tx_failure_codes_total{code}`, `stellar_fee_charged_stroops_total` and `stellar_base_fee_stroops`, with a `SendAmStellarSubmissionFailureRateHigh` alert at more than 2% failures over 5 minutes (#1019).
