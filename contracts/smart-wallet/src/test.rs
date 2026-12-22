@@ -316,3 +316,831 @@ fn test_signer_management_and_edge_case_validations() {
         Err(Ok(SmartWalletError::InvalidSignature))
     );
 }
+
+// --- #1095: per-signer rolling 24h spend caps and the emergency freeze ---
+
+mod spend_caps {
+    use super::*;
+    use crate::wallet::{DailySpend, SpendCapConfig, WalletDataKey, WalletTransferEvent};
+    use soroban_sdk::{
+        testutils::{storage::Persistent as _, Events as _, Ledger as _},
+        token::{StellarAssetClient, TokenClient},
+        Event as _,
+    };
+
+    const START: u64 = 1_700_000_000;
+    const DAY: u64 = 86_400;
+    const FUNDS: i128 = 1_000_000;
+
+    /// A wallet holding `FUNDS` of a token, with one uncapped signer (the owner).
+    /// No authorization is mocked after setup: every call below stands on real signatures.
+    struct Fixture {
+        env: Env,
+        wallet_addr: Address,
+        token: Address,
+        owner_sk: Ed25519SigningKey,
+        owner: SignerKey,
+        recipient: Address,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let env = Env::default();
+            env.ledger().set_timestamp(START);
+            let wallet_addr = env.register(SmartWalletContract, ());
+            let (owner_sk, owner) = generate_ed25519_pair(&env, [41u8; 32]);
+            SmartWalletContractClient::new(&env, &wallet_addr).init(&owner);
+
+            let issuer = Address::generate(&env);
+            let token = env.register_stellar_asset_contract_v2(issuer).address();
+            env.mock_all_auths();
+            StellarAssetClient::new(&env, &token).mint(&wallet_addr, &FUNDS);
+            env.set_auths(&[]);
+
+            let recipient = Address::generate(&env);
+            Self {
+                env,
+                wallet_addr,
+                token,
+                owner_sk,
+                owner,
+                recipient,
+            }
+        }
+
+        fn wallet(&self) -> SmartWalletContractClient<'_> {
+            SmartWalletContractClient::new(&self.env, &self.wallet_addr)
+        }
+
+        fn balance(&self, of: &Address) -> i128 {
+            TokenClient::new(&self.env, &self.token).balance(of)
+        }
+
+        fn advance(&self, secs: u64) {
+            self.env
+                .ledger()
+                .set_timestamp(self.env.ledger().timestamp() + secs);
+        }
+
+        /// Sign a call from the wallet to `target` at the wallet's current nonce.
+        fn sign(
+            &self,
+            sk: &Ed25519SigningKey,
+            target: &Address,
+            function: &str,
+            args: &Vec<Val>,
+        ) -> SignaturePayload {
+            let payload = build_execution_payload(
+                &self.env,
+                &self.wallet_addr,
+                target,
+                &Symbol::new(&self.env, function),
+                args,
+                self.wallet().get_nonce(),
+            );
+            sign_ed25519(&self.env, sk, &payload)
+        }
+
+        fn transfer_sig(
+            &self,
+            sk: &Ed25519SigningKey,
+            token: &Address,
+            amount: i128,
+        ) -> SignaturePayload {
+            let mut args: Vec<Val> = Vec::new(&self.env);
+            args.push_back(self.wallet_addr.clone().into_val(&self.env));
+            args.push_back(self.recipient.clone().into_val(&self.env));
+            args.push_back(amount.into_val(&self.env));
+            self.sign(sk, token, "transfer", &args)
+        }
+
+        /// `signer` sends `amount` of the fixture's token to the recipient.
+        fn send(
+            &self,
+            sk: &Ed25519SigningKey,
+            signer: &SignerKey,
+            amount: i128,
+        ) -> Result<(), SmartWalletError> {
+            let sig = self.transfer_sig(sk, &self.token, amount);
+            match self
+                .wallet()
+                .try_transfer(signer, &sig, &self.token, &self.recipient, &amount)
+            {
+                Ok(Ok(())) => Ok(()),
+                Err(Ok(e)) => Err(e),
+                other => panic!("unexpected result: {:?}", other),
+            }
+        }
+
+        fn cap_args(&self, signer: &SignerKey, token: &Address, cap: i128) -> Vec<Val> {
+            let mut args: Vec<Val> = Vec::new(&self.env);
+            args.push_back(signer.clone().into_val(&self.env));
+            args.push_back(token.clone().into_val(&self.env));
+            args.push_back(cap.into_val(&self.env));
+            args
+        }
+
+        /// The owner adds a new signer capped at `cap` of the fixture's token.
+        fn add_capped(&self, seed: u8, cap: i128) -> (Ed25519SigningKey, SignerKey) {
+            let (sk, signer) = generate_ed25519_pair(&self.env, [seed; 32]);
+            let args = self.cap_args(&signer, &self.token, cap);
+            let sig = self.sign(
+                &self.owner_sk,
+                &self.wallet_addr,
+                "add_capped_signer",
+                &args,
+            );
+            self.wallet()
+                .add_capped_signer(&self.owner, &sig, &signer, &self.token, &cap);
+            (sk, signer)
+        }
+
+        fn set_cap(&self, signer: &SignerKey, cap: i128) {
+            let args = self.cap_args(signer, &self.token, cap);
+            let sig = self.sign(&self.owner_sk, &self.wallet_addr, "set_spend_cap", &args);
+            self.wallet()
+                .set_spend_cap(&self.owner, &sig, signer, &self.token, &cap);
+        }
+
+        fn set_guardian(&self) -> Address {
+            let guardian = Address::generate(&self.env);
+            let mut args: Vec<Val> = Vec::new(&self.env);
+            args.push_back(Some(guardian.clone()).into_val(&self.env));
+            let sig = self.sign(&self.owner_sk, &self.wallet_addr, "set_guardian", &args);
+            self.wallet()
+                .set_guardian(&self.owner, &sig, &Some(guardian.clone()));
+            guardian
+        }
+
+        fn empty_sig(&self, sk: &Ed25519SigningKey, function: &str) -> SignaturePayload {
+            self.sign(sk, &self.wallet_addr, function, &Vec::new(&self.env))
+        }
+
+        fn owner_freezes(&self) {
+            let sig = self.empty_sig(&self.owner_sk, "freeze");
+            self.wallet().freeze_signed(&self.owner, &sig);
+        }
+
+        fn owner_unfreezes(&self) {
+            let sig = self.empty_sig(&self.owner_sk, "unfreeze");
+            self.wallet().unfreeze(&self.owner, &sig);
+        }
+    }
+
+    #[test]
+    fn test_uncapped_signer_transfers_without_a_limit() {
+        let f = Fixture::new();
+        assert_eq!(f.send(&f.owner_sk, &f.owner, 600_000), Ok(()));
+        assert_eq!(f.send(&f.owner_sk, &f.owner, 400_000), Ok(()));
+
+        assert_eq!(f.balance(&f.recipient), FUNDS);
+        assert_eq!(f.balance(&f.wallet_addr), 0);
+        assert_eq!(f.wallet().get_nonce(), 2);
+        assert_eq!(f.wallet().get_spend_cap(&f.owner), None);
+        assert_eq!(f.wallet().get_remaining_allowance(&f.owner), None);
+    }
+
+    #[test]
+    fn test_transfer_emits_a_typed_event() {
+        let f = Fixture::new();
+        f.send(&f.owner_sk, &f.owner, 250).unwrap();
+        assert_eq!(
+            f.env.events().all().filter_by_contract(&f.wallet_addr),
+            [WalletTransferEvent {
+                token: f.token.clone(),
+                to: f.recipient.clone(),
+                amount: 250,
+                nonce: 0,
+            }
+            .to_xdr(&f.env, &f.wallet_addr)]
+        );
+    }
+
+    #[test]
+    fn test_capped_signer_spends_up_to_its_cap_and_no_further() {
+        let f = Fixture::new();
+        let (sk, signer) = f.add_capped(51, 100);
+        assert_eq!(
+            f.wallet().get_spend_cap(&signer),
+            Some(SpendCapConfig {
+                token: f.token.clone(),
+                daily_cap: 100
+            })
+        );
+        assert_eq!(f.wallet().get_remaining_allowance(&signer), Some(100));
+
+        assert_eq!(f.send(&sk, &signer, 40), Ok(()));
+        assert_eq!(f.wallet().get_remaining_allowance(&signer), Some(60));
+        // Exactly up to the cap is allowed.
+        assert_eq!(f.send(&sk, &signer, 60), Ok(()));
+        assert_eq!(f.wallet().get_remaining_allowance(&signer), Some(0));
+        assert_eq!(
+            f.wallet().get_daily_spend(&signer),
+            DailySpend {
+                window_start: START,
+                spent: 100
+            }
+        );
+
+        // One more unit is refused, and nothing moves.
+        let nonce = f.wallet().get_nonce();
+        assert_eq!(
+            f.send(&sk, &signer, 1),
+            Err(SmartWalletError::SpendCapExceeded)
+        );
+        assert_eq!(f.balance(&f.recipient), 100);
+        assert_eq!(f.wallet().get_nonce(), nonce);
+        assert_eq!(f.wallet().get_daily_spend(&signer).spent, 100);
+    }
+
+    #[test]
+    fn test_a_single_transfer_over_the_cap_is_refused() {
+        let f = Fixture::new();
+        let (sk, signer) = f.add_capped(51, 100);
+        assert_eq!(
+            f.send(&sk, &signer, 101),
+            Err(SmartWalletError::SpendCapExceeded)
+        );
+        assert_eq!(f.balance(&f.recipient), 0);
+        assert_eq!(f.wallet().get_daily_spend(&signer).spent, 0);
+    }
+
+    #[test]
+    fn test_window_rolls_over_after_24_hours() {
+        let f = Fixture::new();
+        let (sk, signer) = f.add_capped(51, 100);
+        assert_eq!(f.send(&sk, &signer, 100), Ok(()));
+
+        // One second before the window ends: still spent.
+        f.advance(DAY - 1);
+        assert_eq!(f.wallet().get_remaining_allowance(&signer), Some(0));
+        assert_eq!(
+            f.send(&sk, &signer, 1),
+            Err(SmartWalletError::SpendCapExceeded)
+        );
+
+        // At 24 hours the window has ended and the full cap is back.
+        f.advance(1);
+        assert_eq!(f.wallet().get_remaining_allowance(&signer), Some(100));
+        assert_eq!(f.send(&sk, &signer, 70), Ok(()));
+        assert_eq!(
+            f.wallet().get_daily_spend(&signer),
+            DailySpend {
+                window_start: START + DAY,
+                spent: 70
+            }
+        );
+        assert_eq!(f.balance(&f.recipient), 170);
+    }
+
+    #[test]
+    fn test_window_opens_at_the_first_transfer_not_when_the_cap_is_set() {
+        let f = Fixture::new();
+        let (sk, signer) = f.add_capped(51, 100);
+        f.advance(10 * 3_600);
+        assert_eq!(f.send(&sk, &signer, 100), Ok(()));
+        assert_eq!(
+            f.wallet().get_daily_spend(&signer).window_start,
+            START + 10 * 3_600
+        );
+
+        // 23 hours after the transfer (33 after the cap was set): still the same window.
+        f.advance(23 * 3_600);
+        assert_eq!(
+            f.send(&sk, &signer, 1),
+            Err(SmartWalletError::SpendCapExceeded)
+        );
+        f.advance(3_600);
+        assert_eq!(f.send(&sk, &signer, 1), Ok(()));
+    }
+
+    #[test]
+    fn test_caps_are_tracked_per_signer() {
+        let f = Fixture::new();
+        let (sk_a, a) = f.add_capped(51, 100);
+        let (sk_b, b) = f.add_capped(52, 30);
+
+        assert_eq!(f.send(&sk_a, &a, 100), Ok(()));
+        // A being spent out does not touch B, and B's smaller cap is its own.
+        assert_eq!(f.send(&sk_b, &b, 30), Ok(()));
+        assert_eq!(
+            f.send(&sk_b, &b, 1),
+            Err(SmartWalletError::SpendCapExceeded)
+        );
+        assert_eq!(
+            f.send(&sk_a, &a, 1),
+            Err(SmartWalletError::SpendCapExceeded)
+        );
+        // The owner is not limited by either.
+        assert_eq!(f.send(&f.owner_sk, &f.owner, 5_000), Ok(()));
+        assert_eq!(f.balance(&f.recipient), 5_130);
+    }
+
+    #[test]
+    fn test_capped_signer_cannot_use_execute() {
+        let f = Fixture::new();
+        let (sk, signer) = f.add_capped(51, 100);
+
+        // The same token transfer, attempted through the generic path.
+        let mut args: Vec<Val> = Vec::new(&f.env);
+        args.push_back(f.wallet_addr.clone().into_val(&f.env));
+        args.push_back(f.recipient.clone().into_val(&f.env));
+        args.push_back(500_000i128.into_val(&f.env));
+        let sig = f.sign(&sk, &f.token, "transfer", &args);
+        assert_eq!(
+            f.wallet()
+                .try_execute(
+                    &f.token,
+                    &Symbol::new(&f.env, "transfer"),
+                    &args,
+                    &signer,
+                    &sig
+                )
+                .err(),
+            Some(Ok(SmartWalletError::SignerRestricted))
+        );
+        assert_eq!(f.balance(&f.recipient), 0);
+    }
+
+    #[test]
+    fn test_capped_signer_cannot_change_the_wallets_settings() {
+        let f = Fixture::new();
+        let (sk, signer) = f.add_capped(51, 100);
+        let w = f.wallet();
+
+        // Raise its own cap.
+        let args = f.cap_args(&signer, &f.token, 1_000_000);
+        let sig = f.sign(&sk, &f.wallet_addr, "set_spend_cap", &args);
+        assert_eq!(
+            w.try_set_spend_cap(&signer, &sig, &signer, &f.token, &1_000_000),
+            Err(Ok(SmartWalletError::SignerRestricted))
+        );
+        // Lift its own cap.
+        let mut one: Vec<Val> = Vec::new(&f.env);
+        one.push_back(signer.clone().into_val(&f.env));
+        let sig = f.sign(&sk, &f.wallet_addr, "remove_spend_cap", &one);
+        assert_eq!(
+            w.try_remove_spend_cap(&signer, &sig, &signer),
+            Err(Ok(SmartWalletError::SignerRestricted))
+        );
+        // Add another signer.
+        let (_, other) = generate_ed25519_pair(&f.env, [77u8; 32]);
+        let args = f.cap_args(&other, &f.token, 1_000_000);
+        let sig = f.sign(&sk, &f.wallet_addr, "add_capped_signer", &args);
+        assert_eq!(
+            w.try_add_capped_signer(&signer, &sig, &other, &f.token, &1_000_000),
+            Err(Ok(SmartWalletError::SignerRestricted))
+        );
+        // Replace the guardian, freeze, unfreeze.
+        let mut none: Vec<Val> = Vec::new(&f.env);
+        none.push_back(Option::<Address>::None.into_val(&f.env));
+        let sig = f.sign(&sk, &f.wallet_addr, "set_guardian", &none);
+        assert_eq!(
+            w.try_set_guardian(&signer, &sig, &None),
+            Err(Ok(SmartWalletError::SignerRestricted))
+        );
+        let sig = f.empty_sig(&sk, "freeze");
+        assert_eq!(
+            w.try_freeze_signed(&signer, &sig),
+            Err(Ok(SmartWalletError::SignerRestricted))
+        );
+        f.owner_freezes();
+        let sig = f.empty_sig(&sk, "unfreeze");
+        assert_eq!(
+            w.try_unfreeze(&signer, &sig),
+            Err(Ok(SmartWalletError::SignerRestricted))
+        );
+        assert!(w.is_frozen());
+        assert_eq!(w.get_spend_cap(&signer).unwrap().daily_cap, 100);
+    }
+
+    #[test]
+    fn test_cap_is_for_one_token() {
+        let f = Fixture::new();
+        let (sk, signer) = f.add_capped(51, 100);
+
+        let other_token = f
+            .env
+            .register_stellar_asset_contract_v2(Address::generate(&f.env))
+            .address();
+        f.env.mock_all_auths();
+        StellarAssetClient::new(&f.env, &other_token).mint(&f.wallet_addr, &FUNDS);
+        f.env.set_auths(&[]);
+
+        let sig = f.transfer_sig(&sk, &other_token, 10);
+        assert_eq!(
+            f.wallet()
+                .try_transfer(&signer, &sig, &other_token, &f.recipient, &10),
+            Err(Ok(SmartWalletError::TokenNotAllowed))
+        );
+        assert_eq!(
+            TokenClient::new(&f.env, &other_token).balance(&f.recipient),
+            0
+        );
+
+        // The owner can send any token.
+        let sig = f.transfer_sig(&f.owner_sk, &other_token, 10);
+        f.wallet()
+            .transfer(&f.owner, &sig, &other_token, &f.recipient, &10);
+        assert_eq!(
+            TokenClient::new(&f.env, &other_token).balance(&f.recipient),
+            10
+        );
+    }
+
+    #[test]
+    fn test_changing_a_cap_keeps_what_was_spent() {
+        let f = Fixture::new();
+        let (sk, signer) = f.add_capped(51, 100);
+        assert_eq!(f.send(&sk, &signer, 60), Ok(()));
+
+        // Lowered below what was already spent: nothing more today.
+        f.set_cap(&signer, 50);
+        assert_eq!(f.wallet().get_remaining_allowance(&signer), Some(0));
+        assert_eq!(
+            f.send(&sk, &signer, 1),
+            Err(SmartWalletError::SpendCapExceeded)
+        );
+
+        // Raised: the difference becomes available, not a fresh cap.
+        f.set_cap(&signer, 80);
+        assert_eq!(f.wallet().get_remaining_allowance(&signer), Some(20));
+        assert_eq!(
+            f.send(&sk, &signer, 21),
+            Err(SmartWalletError::SpendCapExceeded)
+        );
+        assert_eq!(f.send(&sk, &signer, 20), Ok(()));
+    }
+
+    #[test]
+    fn test_removing_a_cap_gives_full_authority() {
+        let f = Fixture::new();
+        let (sk, signer) = f.add_capped(51, 100);
+        assert_eq!(f.send(&sk, &signer, 100), Ok(()));
+
+        let mut args: Vec<Val> = Vec::new(&f.env);
+        args.push_back(signer.clone().into_val(&f.env));
+        let sig = f.sign(&f.owner_sk, &f.wallet_addr, "remove_spend_cap", &args);
+        f.wallet().remove_spend_cap(&f.owner, &sig, &signer);
+
+        assert_eq!(f.wallet().get_spend_cap(&signer), None);
+        assert_eq!(f.wallet().get_daily_spend(&signer).spent, 0);
+        assert_eq!(f.send(&sk, &signer, 50_000), Ok(()));
+
+        // Nothing left to remove.
+        let sig = f.sign(&f.owner_sk, &f.wallet_addr, "remove_spend_cap", &args);
+        assert_eq!(
+            f.wallet().try_remove_spend_cap(&f.owner, &sig, &signer),
+            Err(Ok(SmartWalletError::SignerNotFound))
+        );
+    }
+
+    #[test]
+    fn test_one_signer_must_stay_uncapped() {
+        let f = Fixture::new();
+        let args = f.cap_args(&f.owner, &f.token, 100);
+        let sig = f.sign(&f.owner_sk, &f.wallet_addr, "set_spend_cap", &args);
+        assert_eq!(
+            f.wallet()
+                .try_set_spend_cap(&f.owner, &sig, &f.owner, &f.token, &100),
+            Err(Ok(SmartWalletError::LastUnrestrictedSigner))
+        );
+        // Still true with a capped signer beside it.
+        f.add_capped(51, 100);
+        let sig = f.sign(&f.owner_sk, &f.wallet_addr, "set_spend_cap", &args);
+        assert_eq!(
+            f.wallet()
+                .try_set_spend_cap(&f.owner, &sig, &f.owner, &f.token, &100),
+            Err(Ok(SmartWalletError::LastUnrestrictedSigner))
+        );
+        assert_eq!(f.wallet().get_spend_cap(&f.owner), None);
+    }
+
+    #[test]
+    fn test_remove_signer_keeps_an_uncapped_signer_and_clears_the_cap() {
+        let f = Fixture::new();
+        let (sk, capped) = f.add_capped(51, 100);
+        assert_eq!(f.send(&sk, &capped, 30), Ok(()));
+
+        // remove_signer is authorized by the wallet address, as before this change.
+        f.env.mock_all_auths();
+        assert_eq!(
+            f.wallet().try_remove_signer(&f.owner),
+            Err(Ok(SmartWalletError::LastUnrestrictedSigner))
+        );
+        f.wallet().remove_signer(&capped);
+        f.env.set_auths(&[]);
+
+        assert_eq!(f.wallet().get_signers().len(), 1);
+        assert_eq!(f.wallet().get_spend_cap(&capped), None);
+        assert_eq!(f.wallet().get_daily_spend(&capped).spent, 0);
+        assert_eq!(
+            f.send(&sk, &capped, 1),
+            Err(SmartWalletError::SignerNotFound)
+        );
+    }
+
+    #[test]
+    fn test_add_capped_signer_validation() {
+        let f = Fixture::new();
+        let (_, existing) = f.add_capped(51, 100);
+        let w = f.wallet();
+
+        let args = f.cap_args(&existing, &f.token, 100);
+        let sig = f.sign(&f.owner_sk, &f.wallet_addr, "add_capped_signer", &args);
+        assert_eq!(
+            w.try_add_capped_signer(&f.owner, &sig, &existing, &f.token, &100),
+            Err(Ok(SmartWalletError::SignerAlreadyExists))
+        );
+
+        let (_, fresh) = generate_ed25519_pair(&f.env, [53u8; 32]);
+        for cap in [0i128, -5] {
+            let args = f.cap_args(&fresh, &f.token, cap);
+            let sig = f.sign(&f.owner_sk, &f.wallet_addr, "add_capped_signer", &args);
+            assert_eq!(
+                w.try_add_capped_signer(&f.owner, &sig, &fresh, &f.token, &cap),
+                Err(Ok(SmartWalletError::InvalidAmount))
+            );
+            let args = f.cap_args(&existing, &f.token, cap);
+            let sig = f.sign(&f.owner_sk, &f.wallet_addr, "set_spend_cap", &args);
+            assert_eq!(
+                w.try_set_spend_cap(&f.owner, &sig, &existing, &f.token, &cap),
+                Err(Ok(SmartWalletError::InvalidAmount))
+            );
+        }
+        // A cap for a key that is not a signer.
+        let args = f.cap_args(&fresh, &f.token, 100);
+        let sig = f.sign(&f.owner_sk, &f.wallet_addr, "set_spend_cap", &args);
+        assert_eq!(
+            w.try_set_spend_cap(&f.owner, &sig, &fresh, &f.token, &100),
+            Err(Ok(SmartWalletError::SignerNotFound))
+        );
+        assert_eq!(w.get_signers().len(), 2);
+    }
+
+    #[test]
+    fn test_transfer_amount_must_be_positive() {
+        let f = Fixture::new();
+        for amount in [0i128, -1] {
+            assert_eq!(
+                f.send(&f.owner_sk, &f.owner, amount),
+                Err(SmartWalletError::InvalidAmount)
+            );
+        }
+    }
+
+    #[test]
+    fn test_signatures_cannot_be_replayed_or_reused_for_other_calls() {
+        let f = Fixture::new();
+        let (sk, signer) = f.add_capped(51, 100);
+        let w = f.wallet();
+
+        let sig = f.transfer_sig(&sk, &f.token, 10);
+        w.transfer(&signer, &sig, &f.token, &f.recipient, &10);
+        // The same signature again: the nonce has moved on.
+        assert!(w
+            .try_transfer(&signer, &sig, &f.token, &f.recipient, &10)
+            .is_err());
+
+        // A signature for 10 does not authorize 90, or another recipient.
+        let sig = f.transfer_sig(&sk, &f.token, 10);
+        assert!(w
+            .try_transfer(&signer, &sig, &f.token, &f.recipient, &90)
+            .is_err());
+        let thief = Address::generate(&f.env);
+        assert!(w
+            .try_transfer(&signer, &sig, &f.token, &thief, &10)
+            .is_err());
+
+        // Somebody who is not a signer.
+        let (outsider_sk, outsider) = generate_ed25519_pair(&f.env, [99u8; 32]);
+        let sig = f.transfer_sig(&outsider_sk, &f.token, 10);
+        assert_eq!(
+            w.try_transfer(&outsider, &sig, &f.token, &f.recipient, &10),
+            Err(Ok(SmartWalletError::SignerNotFound))
+        );
+        // An outsider's signature presented under the owner's key.
+        assert!(w
+            .try_transfer(&f.owner, &sig, &f.token, &f.recipient, &10)
+            .is_err());
+
+        // An admin signature is used up too: the owner's cap change cannot be replayed later.
+        let args = f.cap_args(&signer, &f.token, 500);
+        let raise = f.sign(&f.owner_sk, &f.wallet_addr, "set_spend_cap", &args);
+        w.set_spend_cap(&f.owner, &raise, &signer, &f.token, &500);
+        f.set_cap(&signer, 20);
+        assert!(w
+            .try_set_spend_cap(&f.owner, &raise, &signer, &f.token, &500)
+            .is_err());
+        assert_eq!(w.get_spend_cap(&signer).unwrap().daily_cap, 20);
+
+        assert_eq!(f.balance(&f.recipient), 10);
+        assert_eq!(f.balance(&thief), 0);
+    }
+
+    #[test]
+    fn test_a_failed_token_transfer_does_not_use_up_the_cap() {
+        let f = Fixture::new();
+        let (sk, signer) = f.add_capped(51, 5_000_000);
+        // Within the cap, but more than the wallet holds: the token refuses.
+        let sig = f.transfer_sig(&sk, &f.token, FUNDS + 1);
+        assert!(f
+            .wallet()
+            .try_transfer(&signer, &sig, &f.token, &f.recipient, &(FUNDS + 1))
+            .is_err());
+        assert_eq!(f.wallet().get_daily_spend(&signer).spent, 0);
+        assert_eq!(f.wallet().get_remaining_allowance(&signer), Some(5_000_000));
+        assert_eq!(f.balance(&f.wallet_addr), FUNDS);
+    }
+
+    #[test]
+    fn test_guardian_freeze_stops_every_signer() {
+        let f = Fixture::new();
+        let (sk, capped) = f.add_capped(51, 100);
+        let guardian = f.set_guardian();
+        assert_eq!(f.wallet().get_guardian(), Some(guardian.clone()));
+        assert!(!f.wallet().is_frozen());
+
+        f.env.mock_all_auths();
+        f.wallet().freeze(&guardian);
+        f.env.set_auths(&[]);
+        assert!(f.wallet().is_frozen());
+
+        // Capped and uncapped signers alike, through transfer and through execute.
+        assert_eq!(f.send(&sk, &capped, 1), Err(SmartWalletError::WalletFrozen));
+        assert_eq!(
+            f.send(&f.owner_sk, &f.owner, 1),
+            Err(SmartWalletError::WalletFrozen)
+        );
+        let mut args: Vec<Val> = Vec::new(&f.env);
+        args.push_back(f.wallet_addr.clone().into_val(&f.env));
+        args.push_back(f.recipient.clone().into_val(&f.env));
+        args.push_back(1i128.into_val(&f.env));
+        let sig = f.sign(&f.owner_sk, &f.token, "transfer", &args);
+        assert_eq!(
+            f.wallet()
+                .try_execute(
+                    &f.token,
+                    &Symbol::new(&f.env, "transfer"),
+                    &args,
+                    &f.owner,
+                    &sig
+                )
+                .err(),
+            Some(Ok(SmartWalletError::WalletFrozen))
+        );
+        assert_eq!(f.balance(&f.recipient), 0);
+        assert_eq!(f.balance(&f.wallet_addr), FUNDS);
+
+        // An uncapped signer lifts it, and the wallet works again.
+        f.owner_unfreezes();
+        assert!(!f.wallet().is_frozen());
+        assert_eq!(f.send(&sk, &capped, 1), Ok(()));
+        assert_eq!(f.send(&f.owner_sk, &f.owner, 1), Ok(()));
+    }
+
+    #[test]
+    fn test_only_the_guardian_can_call_freeze() {
+        let f = Fixture::new();
+        let stranger = Address::generate(&f.env);
+
+        // No guardian set: nobody can use `freeze`.
+        f.env.mock_all_auths();
+        assert_eq!(
+            f.wallet().try_freeze(&stranger),
+            Err(Ok(SmartWalletError::NotGuardian))
+        );
+        f.env.set_auths(&[]);
+
+        let guardian = f.set_guardian();
+        f.env.mock_all_auths();
+        assert_eq!(
+            f.wallet().try_freeze(&stranger),
+            Err(Ok(SmartWalletError::NotGuardian))
+        );
+        // The wallet's own address is not a guardian either.
+        assert_eq!(
+            f.wallet().try_freeze(&f.wallet_addr),
+            Err(Ok(SmartWalletError::NotGuardian))
+        );
+        f.env.set_auths(&[]);
+        assert!(!f.wallet().is_frozen());
+
+        // Naming the guardian without its authorization is not enough.
+        assert!(f.wallet().try_freeze(&guardian).is_err());
+        assert!(!f.wallet().is_frozen());
+    }
+
+    #[test]
+    fn test_guardian_can_be_cleared() {
+        let f = Fixture::new();
+        let guardian = f.set_guardian();
+        let mut none: Vec<Val> = Vec::new(&f.env);
+        none.push_back(Option::<Address>::None.into_val(&f.env));
+        let sig = f.sign(&f.owner_sk, &f.wallet_addr, "set_guardian", &none);
+        f.wallet().set_guardian(&f.owner, &sig, &None);
+        assert_eq!(f.wallet().get_guardian(), None);
+
+        f.env.mock_all_auths();
+        assert_eq!(
+            f.wallet().try_freeze(&guardian),
+            Err(Ok(SmartWalletError::NotGuardian))
+        );
+    }
+
+    #[test]
+    fn test_signer_freeze_and_unfreeze() {
+        let f = Fixture::new();
+        f.owner_freezes();
+        assert!(f.wallet().is_frozen());
+        // Freezing again is harmless.
+        f.owner_freezes();
+        assert!(f.wallet().is_frozen());
+        assert_eq!(
+            f.send(&f.owner_sk, &f.owner, 1),
+            Err(SmartWalletError::WalletFrozen)
+        );
+
+        f.owner_unfreezes();
+        assert!(!f.wallet().is_frozen());
+        // Unfreezing a wallet that is not frozen is harmless too.
+        f.owner_unfreezes();
+        assert_eq!(f.send(&f.owner_sk, &f.owner, 1), Ok(()));
+
+        // A freeze signature does not unfreeze, and somebody else's signature does nothing.
+        f.owner_freezes();
+        let sig = f.empty_sig(&f.owner_sk, "freeze");
+        assert!(f.wallet().try_unfreeze(&f.owner, &sig).is_err());
+        let (outsider_sk, outsider) = generate_ed25519_pair(&f.env, [99u8; 32]);
+        let sig = f.empty_sig(&outsider_sk, "unfreeze");
+        assert_eq!(
+            f.wallet().try_unfreeze(&outsider, &sig),
+            Err(Ok(SmartWalletError::SignerNotFound))
+        );
+        assert!(f.wallet().try_unfreeze(&f.owner, &sig).is_err());
+        assert!(f.wallet().is_frozen());
+    }
+
+    #[test]
+    fn test_freeze_does_not_reset_the_spend_window() {
+        let f = Fixture::new();
+        let (sk, signer) = f.add_capped(51, 100);
+        assert_eq!(f.send(&sk, &signer, 100), Ok(()));
+        f.owner_freezes();
+        f.advance(3_600);
+        f.owner_unfreezes();
+        assert_eq!(
+            f.send(&sk, &signer, 1),
+            Err(SmartWalletError::SpendCapExceeded)
+        );
+    }
+
+    #[test]
+    fn test_cap_and_spend_entries_are_persistent_and_kept_alive() {
+        let f = Fixture::new();
+        let (sk, signer) = f.add_capped(51, 100);
+        let ttl = |key: WalletDataKey| {
+            f.env.as_contract(&f.wallet_addr, || {
+                f.env.storage().persistent().get_ttl(&key)
+            })
+        };
+        // About thirty days of ledgers, from the moment the cap is written.
+        assert_eq!(ttl(WalletDataKey::SpendCap(signer.clone())), 518_400);
+
+        f.send(&sk, &signer, 10).unwrap();
+        assert_eq!(ttl(WalletDataKey::DailySpend(signer.clone())), 518_400);
+
+        // Much later, with the entries close to expiring, a transfer extends both again.
+        f.env.ledger().with_mut(|l| l.sequence_number += 510_000);
+        assert!(ttl(WalletDataKey::SpendCap(signer.clone())) < 17_280);
+        f.advance(DAY);
+        f.send(&sk, &signer, 10).unwrap();
+        assert_eq!(ttl(WalletDataKey::SpendCap(signer.clone())), 518_400);
+        assert_eq!(ttl(WalletDataKey::DailySpend(signer.clone())), 518_400);
+    }
+
+    #[test]
+    fn test_calls_on_an_uninitialized_wallet_fail() {
+        let env = Env::default();
+        let wallet_addr = env.register(SmartWalletContract, ());
+        let w = SmartWalletContractClient::new(&env, &wallet_addr);
+        let (sk, signer) = generate_ed25519_pair(&env, [41u8; 32]);
+        let sig = sign_ed25519(&env, &sk, &Bytes::from_slice(&env, b"x"));
+        let token = Address::generate(&env);
+
+        assert_eq!(
+            w.try_transfer(&signer, &sig, &token, &token, &1),
+            Err(Ok(SmartWalletError::NotInitialized))
+        );
+        assert_eq!(
+            w.try_freeze_signed(&signer, &sig),
+            Err(Ok(SmartWalletError::NotInitialized))
+        );
+        env.mock_all_auths();
+        assert_eq!(
+            w.try_freeze(&token),
+            Err(Ok(SmartWalletError::NotInitialized))
+        );
+        assert!(!w.is_frozen());
+    }
+}

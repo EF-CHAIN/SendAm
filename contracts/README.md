@@ -84,3 +84,16 @@ use sendam_contract_oracle::{RateOracleClient, RateUpdate};
 // Querying on-chain rate
 let rate = oracle_client.get_rate(&Symbol::new(&env, "NGN"), &Symbol::new(&env, "XLM"));
 ```
+
+## Smart Wallet: Spend Caps and Freeze (`contracts/smart-wallet/src/wallet.rs`)
+
+A wallet signer is either uncapped, with full authority, or capped: limited to `daily_cap` of one token per rolling 24-hour window.
+
+- `add_capped_signer` adds a signer that is capped from the start (a session key, a second device). `set_spend_cap` caps or re-caps an existing signer, `remove_spend_cap` lifts a cap.
+- A capped signer can only call `transfer(signer, signature, token, to, amount)`. `execute` and every settings call refuse it with `SignerRestricted`, so it cannot raise its own cap, add a signer or unfreeze.
+- The window opens with the signer's first transfer and lasts 86,400 ledger seconds. Spend is tracked per signer in persistent storage (`DailySpend`), and the entries' TTL is extended on every write.
+- At least one signer must stay uncapped.
+
+`freeze(guardian)` (the guardian's own authorization) or `freeze_signed` (an uncapped signer's signature) stops `transfer` and `execute` for every signer. Only an uncapped signer can `unfreeze`; the guardian can stop the wallet but not start it.
+
+Settings calls carry a signature over `(wallet, wallet, "<function>", [args], nonce)`, the same payload format `execute` uses, and use up the nonce. `transfer` checks the freeze, the signature, the nonce and the cap before it calls the token.
