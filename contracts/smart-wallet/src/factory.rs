@@ -3,7 +3,10 @@ use soroban_sdk::{
     Val, Vec,
 };
 
-use crate::wallet::{validate_signer_key, SignerKey, SmartWalletError};
+use crate::wallet::{
+    bump_instance_ttl, validate_signer_key, SignerKey, SmartWalletError, PERSISTENT_BUMP_AMOUNT,
+    PERSISTENT_LIFETIME_THRESHOLD,
+};
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,6 +66,8 @@ impl SmartWalletFactory {
                 .set(&FactoryDataKey::WalletWasmHash, &hash);
         }
 
+        bump_instance_ttl(&env);
+
         FactoryInitializedEvent { admin }.publish(&env);
         Ok(())
     }
@@ -80,6 +85,8 @@ impl SmartWalletFactory {
         env.storage()
             .instance()
             .set(&FactoryDataKey::WalletWasmHash, &wasm_hash);
+
+        bump_instance_ttl(&env);
 
         FactoryWasmUpdatedEvent { wasm_hash }.publish(&env);
         Ok(())
@@ -140,15 +147,20 @@ impl SmartWalletFactory {
         init_args.push_back(initial_signer.clone().into_val(&env));
         let _: () = env.invoke_contract(&wallet_address, &Symbol::new(&env, "init"), init_args);
 
-        env.storage().persistent().set(
-            &FactoryDataKey::DeployedWallet(salt.clone()),
-            &wallet_address,
+        let wallet_key = FactoryDataKey::DeployedWallet(salt.clone());
+        env.storage().persistent().set(&wallet_key, &wallet_address);
+        // The record is what stops a salt being deployed twice, so it must not be archived.
+        env.storage().persistent().extend_ttl(
+            &wallet_key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
         );
 
         let count = Self::get_wallet_count(env.clone()) + 1;
         env.storage()
             .instance()
             .set(&FactoryDataKey::WalletCount, &count);
+        bump_instance_ttl(&env);
 
         WalletDeployedEvent {
             wallet_address: wallet_address.clone(),

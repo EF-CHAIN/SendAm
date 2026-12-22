@@ -3,6 +3,24 @@ use soroban_sdk::{
     BytesN, Env, IntoVal, Symbol, Val, Vec,
 };
 
+/// When an entry's remaining TTL falls below this many ledgers (about one day), the next write
+/// extends it.
+pub const INSTANCE_LIFETIME_THRESHOLD: u32 = 17_280;
+/// What the instance TTL is extended to: about thirty days of ledgers.
+pub const INSTANCE_BUMP_AMOUNT: u32 = 518_400;
+/// The same pair for persistent entries.
+pub const PERSISTENT_LIFETIME_THRESHOLD: u32 = 17_280;
+pub const PERSISTENT_BUMP_AMOUNT: u32 = 518_400;
+
+/// Keep the contract instance, and with it the signer set and the nonce, from being archived.
+/// Called on every write: a wallet in use never runs out, and one that sat idle is extended
+/// by the first call that changes it.
+pub fn bump_instance_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+}
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -217,6 +235,7 @@ impl SmartWalletContract {
             .instance()
             .set(&WalletDataKey::Signers, &signers);
         env.storage().instance().set(&WalletDataKey::Nonce, &0u64);
+        bump_instance_ttl(&env);
 
         WalletInitializedEvent {
             signer: initial_signer,
@@ -246,6 +265,8 @@ impl SmartWalletContract {
         env.storage()
             .instance()
             .set(&WalletDataKey::Signers, &signers);
+
+        bump_instance_ttl(&env);
 
         SignerAddedEvent { signer }.publish(&env);
         Ok(())
@@ -283,6 +304,8 @@ impl SmartWalletContract {
         env.storage()
             .instance()
             .set(&WalletDataKey::Signers, &updated);
+
+        bump_instance_ttl(&env);
 
         SignerRemovedEvent { signer }.publish(&env);
         Ok(())
@@ -372,6 +395,7 @@ impl SmartWalletContract {
         env.storage()
             .instance()
             .set(&WalletDataKey::Nonce, &next_nonce);
+        bump_instance_ttl(&env);
 
         let result: Val = env.invoke_contract(&target, &function, args);
 

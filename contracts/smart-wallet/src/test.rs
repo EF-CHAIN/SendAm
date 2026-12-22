@@ -316,3 +316,249 @@ fn test_signer_management_and_edge_case_validations() {
         Err(Ok(SmartWalletError::InvalidSignature))
     );
 }
+
+// --- #1092: instance and persistent storage TTLs are extended on writes ---
+
+mod storage_ttl {
+    use super::*;
+    use crate::factory::FactoryDataKey;
+    use crate::wallet::{
+        INSTANCE_BUMP_AMOUNT, INSTANCE_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT,
+        PERSISTENT_LIFETIME_THRESHOLD,
+    };
+    use soroban_sdk::testutils::{
+        storage::{Instance as _, Persistent as _},
+        Ledger as _,
+    };
+
+    fn instance_ttl(env: &Env, contract: &Address) -> u32 {
+        env.as_contract(contract, || env.storage().instance().get_ttl())
+    }
+
+    fn advance_ledgers(env: &Env, ledgers: u32) {
+        env.ledger().with_mut(|l| l.sequence_number += ledgers);
+    }
+
+    /// Let the instance run down until less than the threshold is left.
+    fn run_down_below_threshold(env: &Env, contract: &Address) {
+        let ttl = instance_ttl(env, contract);
+        advance_ledgers(env, ttl - INSTANCE_LIFETIME_THRESHOLD + 1);
+        assert!(instance_ttl(env, contract) < INSTANCE_LIFETIME_THRESHOLD);
+    }
+
+    fn new_wallet(env: &Env) -> (Address, Ed25519SigningKey, SignerKey) {
+        let wallet_addr = env.register(SmartWalletContract, ());
+        let (sk, signer) = generate_ed25519_pair(env, [61u8; 32]);
+        SmartWalletContractClient::new(env, &wallet_addr).init(&signer);
+        (wallet_addr, sk, signer)
+    }
+
+    #[test]
+    fn test_thresholds_are_about_a_day_and_bumps_about_thirty() {
+        // 5-second ledgers: 17,280 a day.
+        assert_eq!(INSTANCE_LIFETIME_THRESHOLD, 17_280);
+        assert_eq!(INSTANCE_BUMP_AMOUNT, 30 * 17_280);
+        assert_eq!(PERSISTENT_LIFETIME_THRESHOLD, 17_280);
+        assert_eq!(PERSISTENT_BUMP_AMOUNT, 30 * 17_280);
+    }
+
+    #[test]
+    fn test_init_extends_the_instance_ttl() {
+        let env = Env::default();
+        let (wallet_addr, _, _) = new_wallet(&env);
+        let ttl = instance_ttl(&env, &wallet_addr);
+        assert!(ttl > INSTANCE_LIFETIME_THRESHOLD);
+        assert_eq!(ttl, INSTANCE_BUMP_AMOUNT);
+    }
+
+    #[test]
+    fn test_add_signer_extends_the_instance_ttl() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (wallet_addr, _, _) = new_wallet(&env);
+        let wallet = SmartWalletContractClient::new(&env, &wallet_addr);
+        run_down_below_threshold(&env, &wallet_addr);
+
+        let (_, second) = generate_ed25519_pair(&env, [62u8; 32]);
+        wallet.add_signer(&second);
+
+        assert!(instance_ttl(&env, &wallet_addr) > INSTANCE_LIFETIME_THRESHOLD);
+        assert_eq!(instance_ttl(&env, &wallet_addr), INSTANCE_BUMP_AMOUNT);
+        assert_eq!(wallet.get_signers().len(), 2);
+    }
+
+    #[test]
+    fn test_remove_signer_extends_the_instance_ttl() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (wallet_addr, _, _) = new_wallet(&env);
+        let wallet = SmartWalletContractClient::new(&env, &wallet_addr);
+        let (_, second) = generate_ed25519_pair(&env, [62u8; 32]);
+        wallet.add_signer(&second);
+        run_down_below_threshold(&env, &wallet_addr);
+
+        wallet.remove_signer(&second);
+
+        assert!(instance_ttl(&env, &wallet_addr) > INSTANCE_LIFETIME_THRESHOLD);
+        assert_eq!(instance_ttl(&env, &wallet_addr), INSTANCE_BUMP_AMOUNT);
+    }
+
+    #[test]
+    fn test_execute_extends_the_instance_ttl() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (wallet_addr, sk, signer) = new_wallet(&env);
+        let wallet = SmartWalletContractClient::new(&env, &wallet_addr);
+        let target_id = env.register(MockTargetContract, ());
+        run_down_below_threshold(&env, &wallet_addr);
+
+        let fn_name = Symbol::new(&env, "increment");
+        let mut args: Vec<Val> = Vec::new(&env);
+        args.push_back(wallet_addr.clone().into_val(&env));
+        args.push_back(1u32.into_val(&env));
+        let payload = build_execution_payload(&env, &wallet_addr, &target_id, &fn_name, &args, 0);
+        wallet.execute(
+            &target_id,
+            &fn_name,
+            &args,
+            &signer,
+            &sign_ed25519(&env, &sk, &payload),
+        );
+
+        // The nonce write is what keeps a wallet that only ever transacts alive.
+        assert_eq!(wallet.get_nonce(), 1);
+        assert_eq!(instance_ttl(&env, &wallet_addr), INSTANCE_BUMP_AMOUNT);
+    }
+
+    #[test]
+    fn test_a_write_above_the_threshold_leaves_the_ttl_alone() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (wallet_addr, _, _) = new_wallet(&env);
+        let wallet = SmartWalletContractClient::new(&env, &wallet_addr);
+        advance_ledgers(&env, 1_000);
+
+        let (_, second) = generate_ed25519_pair(&env, [62u8; 32]);
+        wallet.add_signer(&second);
+
+        // Still far above the threshold, so nothing is paid for.
+        assert_eq!(
+            instance_ttl(&env, &wallet_addr),
+            INSTANCE_BUMP_AMOUNT - 1_000
+        );
+        assert!(instance_ttl(&env, &wallet_addr) > INSTANCE_LIFETIME_THRESHOLD);
+    }
+
+    #[test]
+    fn test_reads_do_not_extend_the_ttl() {
+        let env = Env::default();
+        let (wallet_addr, _, _) = new_wallet(&env);
+        let wallet = SmartWalletContractClient::new(&env, &wallet_addr);
+        run_down_below_threshold(&env, &wallet_addr);
+        let before = instance_ttl(&env, &wallet_addr);
+
+        wallet.get_signers();
+        wallet.get_nonce();
+
+        assert_eq!(instance_ttl(&env, &wallet_addr), before);
+    }
+
+    #[test]
+    fn test_a_wallet_in_use_stays_alive_past_its_first_lifetime() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (wallet_addr, _, first) = new_wallet(&env);
+        let wallet = SmartWalletContractClient::new(&env, &wallet_addr);
+
+        // A signer update roughly every 29 days, for four periods: well past the first bump.
+        for round in 0..4u8 {
+            advance_ledgers(&env, INSTANCE_BUMP_AMOUNT - INSTANCE_LIFETIME_THRESHOLD + 1);
+            let (_, extra) = generate_ed25519_pair(&env, [70 + round; 32]);
+            wallet.add_signer(&extra);
+            assert_eq!(instance_ttl(&env, &wallet_addr), INSTANCE_BUMP_AMOUNT);
+        }
+        let signers = wallet.get_signers();
+        assert_eq!(signers.len(), 5);
+        assert_eq!(signers.get(0), Some(first));
+    }
+
+    fn new_factory(env: &Env) -> (Address, SmartWalletFactoryClient<'_>) {
+        let admin = Address::generate(env);
+        let wasm_hash = env.deployer().upload_contract_wasm(smart_wallet_wasm::WASM);
+        let factory_id = env.register(SmartWalletFactory, ());
+        let factory = SmartWalletFactoryClient::new(env, &factory_id);
+        factory.init_factory(&admin, &Some(wasm_hash));
+        (factory_id, factory)
+    }
+
+    fn deployed_wallet_ttl(env: &Env, factory_id: &Address, salt: &BytesN<32>) -> u32 {
+        env.as_contract(factory_id, || {
+            env.storage()
+                .persistent()
+                .get_ttl(&FactoryDataKey::DeployedWallet(salt.clone()))
+        })
+    }
+
+    #[test]
+    fn test_factory_init_extends_the_instance_ttl() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (factory_id, _) = new_factory(&env);
+        assert_eq!(instance_ttl(&env, &factory_id), INSTANCE_BUMP_AMOUNT);
+    }
+
+    #[test]
+    fn test_deploy_wallet_extends_the_persistent_record_and_both_instances() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (factory_id, factory) = new_factory(&env);
+        run_down_below_threshold(&env, &factory_id);
+
+        let salt = BytesN::from_array(&env, &[9u8; 32]);
+        let (_, signer) = generate_secp256r1_pair(&env, [12u8; 32]);
+        let wallet_addr = factory.deploy_wallet(&salt, &signer);
+
+        // The persistent record of the deployment.
+        let record_ttl = deployed_wallet_ttl(&env, &factory_id, &salt);
+        assert!(record_ttl > PERSISTENT_LIFETIME_THRESHOLD);
+        assert_eq!(record_ttl, PERSISTENT_BUMP_AMOUNT);
+        // The factory's instance, which had run down.
+        assert_eq!(instance_ttl(&env, &factory_id), INSTANCE_BUMP_AMOUNT);
+        // The deployed wallet's instance: this is the built wasm, not the native contract.
+        assert_eq!(instance_ttl(&env, &wallet_addr), INSTANCE_BUMP_AMOUNT);
+    }
+
+    #[test]
+    fn test_set_wallet_wasm_hash_extends_the_instance_ttl() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (factory_id, factory) = new_factory(&env);
+        run_down_below_threshold(&env, &factory_id);
+
+        factory.set_wallet_wasm_hash(&BytesN::from_array(&env, &[3u8; 32]));
+
+        assert_eq!(instance_ttl(&env, &factory_id), INSTANCE_BUMP_AMOUNT);
+    }
+
+    #[test]
+    fn test_deployment_record_outlives_the_default_persistent_ttl() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (factory_id, factory) = new_factory(&env);
+        let salt = BytesN::from_array(&env, &[9u8; 32]);
+        let (_, signer) = generate_secp256r1_pair(&env, [12u8; 32]);
+        let wallet_addr = factory.deploy_wallet(&salt, &signer);
+
+        // Without an extension a new persistent entry lives for the network minimum, a few
+        // thousand ledgers. Twenty days later the record and both contracts are still there.
+        advance_ledgers(&env, 20 * 17_280);
+        assert!(deployed_wallet_ttl(&env, &factory_id, &salt) > PERSISTENT_LIFETIME_THRESHOLD);
+        assert_eq!(factory.get_wallet(&salt), Some(wallet_addr.clone()));
+        assert_eq!(
+            factory.try_deploy_wallet(&salt, &signer),
+            Err(Ok(SmartWalletError::WalletAlreadyDeployed))
+        );
+        let wallet = SmartWalletContractClient::new(&env, &wallet_addr);
+        assert_eq!(wallet.get_signers().len(), 1);
+    }
+}
