@@ -4,8 +4,8 @@ import { act, create } from 'react-test-renderer';
 import ChatScreen, { MessageStatus } from '../ChatScreen';
 
 jest.mock('../api', () => ({
+  ...jest.requireActual('../api'),
   fetchMessages: jest.fn().mockResolvedValue([]),
-  sendMessage: jest.fn().mockResolvedValue([]),
 }));
 
 describe('ChatScreen message receipt lifecycle & edge cases', () => {
@@ -190,10 +190,12 @@ describe('ChatScreen message receipt lifecycle & edge cases', () => {
     });
 
     const json = renderer.toJSON();
-    // Message reached delivered, but NEVER read
+    // Marked failed, and the delivery timers do not add ticks afterwards
+    expect(findOneByTestId(json, 'status-failed')).toBeTruthy();
+    expect(findOneByTestId(json, 'status-delivered')).toBeNull();
     expect(findOneByTestId(json, 'status-read')).toBeNull();
-    // Error bubble rendered for bot
-    expect(findOneByTestId(json, 'bubble-bot')).toBeTruthy();
+    // The error is shown on the message, not as a bot reply
+    expect(findOneByTestId(json, 'bubble-bot')).toBeNull();
   });
 
   it('8. handles multiple messages with independent status states and timers', async () => {

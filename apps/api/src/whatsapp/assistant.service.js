@@ -3,7 +3,7 @@ const crypto = require('crypto');
 const walletService = require('../wallet/wallet.service');
 const { validateAddress } = require('../wallet/stellar.adapter');
 const { executePayment } = require('../payment/payment.orchestrator');
-const { sendTextMessage } = require('../services/whatsapp.service');
+const { sendTextMessage, sendInteractiveMessage } = require('../services/whatsapp.service');
 const { claimPendingSend } = require('./pendingClaim');
 const { createRecipientResolver, findExistingWalletByPhone } = require('./recipientResolver');
 const { createQuote, isConfiguredCurrency, assertConfiguredCurrency } = require('../pricing/pricing.service');
@@ -13,7 +13,7 @@ const { parseConsentCommand, applyConsentKeyword, isMessageAllowed } = require('
 const { t, SUPPORTED_LOCALES } = require('../i18n/messages');
 const { formatAmountByLocale, formatDateByLocale, getTimeZoneForPhone } = require('../i18n/formatters');
 const { handleRecurringMessage } = require('../payment/recurringPayments');
-const { buildStandardReceipt, formatChannelReceiptMessage } = require('../services/receipt.service');
+const { buildStandardReceipt, describeTransaction, formatChannelReceiptMessage } = require('../services/receipt.service');
 const {
   findOpenHandoff,
   handoffUnrecognizedMessage,
@@ -30,17 +30,24 @@ const {
   generateEphemeralPinToken,
   getWebPinEntryUrl,
 } = require('./pinFlow');
+const { isCancelReply, isConfirmReply, looksLikePin } = require('./replyWords');
 const {
   detectAmbiguousIntent,
   sendDisambiguationPrompt,
   handleDisambiguationReply,
 } = require('./disambiguation');
-const { buildCorridorSelectionMenu } = require('./interactivePayloads');
+const {
+  LIMITS,
+  buildCorridorSelectionMenu,
+  buildPaymentConfirmationButtons,
+  buildQuickReplyButtons,
+} = require('./interactivePayloads');
 const { FAILURE_KEYS, paymentFailureKey } = require('./paymentFailure');
 const { captureException } = require('../observability/errors');
 const config = require('../config/env');
 const logger = require('../utils/logger');
 const conversationFsm = require('./conversationFsm');
+const { handleContactCommand } = require('./contactCommands');
 
 // Hand PDF rendering to the background worker (#1014). Never blocks or fails
 // the reply: the text receipt has already been sent.
@@ -218,6 +225,35 @@ const parsePaymentIntent = (text) => {
     recipient: sendMatch[3].trim(),
     ...(memo ? { memo, memoType } : {}),
   };
+};
+
+// Sends a confirmation prompt with reply buttons over Meta, or as plain text
+// in sim mode, for other channels, and when the interactive send fails. The
+// prompt always works by typing too, so the buttons are only a shortcut.
+const sendConfirmationPrompt = async ({ phoneNumber, user, text, notify, db, locale, withConfirm = false }) => {
+  if (notify === sendTextMessage && config.messageTransport === 'meta'
+    // The builders cut long bodies; a payment prompt must arrive whole.
+    && text.length <= LIMITS.BODY_TEXT_MAX_LENGTH) {
+    try {
+      const cancelTitle = t('button_cancel', {}, locale);
+      const payload = withConfirm
+        ? buildPaymentConfirmationButtons({
+          bodyText: text, confirmTitle: t('button_confirm', {}, locale), cancelTitle, footer: null,
+        })
+        : buildQuickReplyButtons(text, [{ id: 'cancel_payment', title: cancelTitle }]);
+      const result = await sendInteractiveMessage(phoneNumber, payload, {
+        prisma: db,
+        // No referenceType: that would opt in to delivery retries, which
+        // resend the recorded "[Interactive: button]" body as text.
+        notification: { userId: user.id, type: 'payment_confirmation' },
+      });
+      if (result?.outcome === 'accepted') return;
+      logger.warn('whatsapp_confirmation_buttons_failed', { outcome: result?.outcome });
+    } catch (error) {
+      logger.warn('whatsapp_confirmation_buttons_failed', { message: error.message });
+    }
+  }
+  await notify(phoneNumber, text);
 };
 
 const requestConfirmation = async ({ phoneNumber, user, intent, notify, selectedContact, db = defaultPrisma }) => {
@@ -453,7 +489,9 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
 
   if (isHighRisk) {
     const warnMsg = t('high_risk_warning', { fingerprint }, locale);
-    await notify(phoneNumber, warnMsg);
+    await sendConfirmationPrompt({
+      phoneNumber, user, text: warnMsg, notify, db, locale, withConfirm: true,
+    });
   } else {
     const formattedAmount = formatAmountByLocale(intent.amount, intent.asset, locale);
     const memoLine = intent.memo ? `\n${formatMemo(intent, locale)}` : '';
@@ -476,7 +514,7 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
       memoLine,
       quoteLine,
     }, locale);
-    await notify(phoneNumber, confirmMsg);
+    await sendConfirmationPrompt({ phoneNumber, user, text: confirmMsg, notify, db, locale });
   }
 };
 
@@ -505,7 +543,12 @@ const replyPaymentFailed = async ({ phoneNumber, user, error, transactionId, not
   await notify(phoneNumber, t(messageKey, { reference }, locale));
 };
 
-const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultPrisma }) => {
+// pendingSend.alias is a contact name, or the phone number or address the
+// customer typed. Only a name is shown as is; the receipt masks the others.
+const contactName = (label) =>
+  (label && !isValidPhoneNumber(label) && !validateAddress(label) ? label : undefined);
+
+const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultPrisma, source }) => {
   // Steps that legitimately have no destination yet (#980 disambiguation and
   // recipient prompts, contact pick). Anything else without a destination
   // falls back to the FSM session (#975).
@@ -527,7 +570,7 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
   const lowered = String(text).trim().toLowerCase();
   if (lowered.startsWith('contact:') && pendingState.step !== 'AWAITING_CONTACT') return true;
 
-  if (lowered === 'no' || lowered === 'cancel' || lowered === 'cancel_payment') {
+  if (isCancelReply(text)) {
     await db.user.update({ where: { id: user.id }, data: { pendingSend: Prisma.DbNull } });
     await conversationFsm.clearSession(phoneNumber).catch(() => null);
     await notify(phoneNumber, t('payment_cancelled', {}, locale));
@@ -574,7 +617,7 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
   if (pendingState.step === 'AWAITING_CONTACT') {
     const { candidates, token, intent } = pendingState;
     let index = 0;
-    if (candidates.length === 1 && ['yes', 'oui', 'si'].includes(lowered)) index = 1;
+    if (candidates.length === 1 && isConfirmReply(text)) index = 1;
     if (candidates.length > 1 && /^([1-9]|10)$/.test(lowered)) index = Number(lowered);
     if (lowered.startsWith(`contact:${token}:`)) index = Number(lowered.split(':')[2]);
     const selectedContact = Number.isInteger(index) && candidates[index - 1];
@@ -590,7 +633,7 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
   const isHighRiskStep = pendingState.step === 'AWAITING_HIGH_RISK_CONFIRMATION' || (pendingState.isHighRisk && !pendingState.highRiskConfirmed);
 
   if (isHighRiskStep) {
-    if (['yes', 'oui', 'si', 'confirm_payment', 'confirm'].includes(lowered)) {
+    if (isConfirmReply(text, ['confirm'])) {
       const now = new Date();
       const updatedPending = {
         ...pendingState,
@@ -624,7 +667,7 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
         memoLine,
         quoteLine,
       }, locale);
-      await notify(phoneNumber, confirmMsg);
+      await sendConfirmationPrompt({ phoneNumber, user, text: confirmMsg, notify, db, locale });
       return true;
     } else {
       await notify(phoneNumber, t('invalid_high_risk_reply', {}, locale));
@@ -632,10 +675,29 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
     }
   }
 
+  // A second tap on the high-risk Confirm button is not a PIN attempt.
+  if (lowered === 'confirm_payment') {
+    await notify(phoneNumber, t('payment_pin_needed', {}, locale));
+    return true;
+  }
+
+  // A voice note never verifies a PIN: saying it aloud is not a safe way to enter it.
+  if (source === 'voice') {
+    await notify(phoneNumber, t('pin_voice_not_accepted', {}, locale));
+    return true;
+  }
+
+  // Only a 4-6 digit reply is a PIN attempt. "balance", a question or a stale
+  // button tap gets a hint and never counts toward the lockout.
+  if (!looksLikePin(text)) {
+    await notify(phoneNumber, t('pin_reply_hint', {}, locale));
+    return true;
+  }
+
   const pinVerification = await processPinVerification({
     prisma: db,
     user,
-    rawPin: text,
+    rawPin: String(text).trim(),
     notify,
     phoneNumber,
   });
@@ -701,9 +763,13 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
 
   const standardReceipt = buildStandardReceipt(result.transaction, { mask: true });
   const receiptMsg = `${t('payment_success', {
-    status: result.transaction.status,
-    receiptId: result.receipt?.transactionId || standardReceipt.transactionId,
-  }, locale)}\n\n${formatChannelReceiptMessage(standardReceipt)}`;
+    status: describeTransaction({ status: result.transaction.status }, locale).status,
+    receiptId: standardReceipt.receiptId,
+  }, locale)}\n\n${formatChannelReceiptMessage(standardReceipt, {
+    locale,
+    phoneNumber,
+    recipientLabel: contactName(pending.alias),
+  })}`;
 
   const voiceReceipt = notify === sendTextMessage
     ? sendVoiceReceipt({
@@ -731,6 +797,7 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
 const processMessage = async (phoneNumber, whatsappName, text, options = {}) => {
   const notify = typeof options === 'function' ? options : (options.notify || sendTextMessage);
   const db = options.prisma || defaultPrisma;
+  const source = typeof options === 'object' && options ? options.source : undefined;
 
   const user = await resolveUser(phoneNumber, whatsappName, db);
   const locale = user.locale || 'en';
@@ -817,7 +884,15 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
     return;
   }
 
-  if (await handlePendingPin({ phoneNumber, user, text, notify, db })) {
+  // Saved contact nicknames (#1279). Checked before the pending-send step so
+  // "save mama +234..." during the PIN prompt is never read as a PIN; the
+  // pending send is left untouched.
+  if (await handleContactCommand({ phoneNumber, user, text, notify, db })) {
+    await resetUnrecognizedCount({ prisma: db, user });
+    return;
+  }
+
+  if (await handlePendingPin({ phoneNumber, user, text, notify, db, source })) {
     await resetUnrecognizedCount({ prisma: db, user });
     return;
   }
@@ -937,7 +1012,10 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
       orderBy: { createdAt: 'desc' },
       take: 5,
     }) : [];
-    const lines = transactions.map((tx) => `${tx.type}: ${formatAmountByLocale(tx.amount, tx.asset, locale)} - ${tx.status}`);
+    const lines = transactions.map((tx) => {
+      const { type, status } = describeTransaction(tx, locale);
+      return `${type}: ${formatAmountByLocale(tx.amount, tx.asset, locale)} - ${status}`;
+    });
     const historyText = lines.length ? lines.join('\n') : t('history_empty', {}, locale);
     await notify(phoneNumber, historyText);
     return;

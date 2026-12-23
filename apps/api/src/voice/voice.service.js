@@ -7,6 +7,7 @@ const { canonicalizePhoneNumber } = require('../utils/validators');
 const { ProviderSkippedError } = require('../compliance/providerErrors');
 const { outboundHeaders } = require('../observability/context');
 const { t } = require('../i18n/messages');
+const { looksLikePin } = require('../whatsapp/replyWords');
 const { verifyVoiceCommand, enrollVoiceProfile } = require('./speakerVerification');
 const {
   DEFAULT_MIN_CONFIDENCE,
@@ -145,6 +146,113 @@ const VERIFICATION_FAILURE_KEYS = {
   embedding_mismatch: 'voice_failed_profile',
 };
 
+const REDACTED_PIN_TRANSCRIPT = '[redacted: PIN-like]';
+/**
+ * Everything that happens to a voice note once it has a transcript: the
+ * confidence guard, the VoiceCommand update, the readback and the hand-off to
+ * the assistant pipeline. Shared by the WhatsApp path (after download, speaker
+ * verification and transcription) and the chat simulator (#1281), which
+ * supplies the transcript directly.
+ *
+ * `transcription` is `{ transcript, confidence, belowThreshold }` as returned
+ * by `transcribeVoiceWithFallback`; a bare `transcript` string is accepted too.
+ * `notify(phoneNumber, text)` sends a reply. `pipelineOptions` is passed to
+ * `processMessage` as its options argument when given (the simulator passes
+ * its own `notify` so replies come back inline).
+ *
+ * Returns `{ status, transcript, reason }` where status is `transcribed` or
+ * `low_confidence`.
+ */
+const processVoiceTranscript = async ({
+  phoneNumber,
+  whatsappName,
+  transcript,
+  transcription,
+  voiceCommandId,
+  notify,
+  pipelineOptions,
+  minConfidence = config.voice?.minTranscriptConfidence ?? DEFAULT_MIN_CONFIDENCE,
+  deps = {},
+}) => {
+  const db = deps.prisma || prisma;
+  const pipeline = deps.processMessage || processMessage;
+  const heard = transcription || { transcript };
+
+  const guard = evaluateTranscriptGuard(heard, { minConfidence });
+  if (!guard.accepted) {
+    await db.voiceCommand.update({
+      where: { id: voiceCommandId },
+      data: {
+        transcript: heard.transcript || null,
+        status: 'low_confidence',
+        error: `Transcription rejected (${guard.reason}; confidence=${guard.confidence ?? 'unknown'}, min=${minConfidence})`,
+      },
+    });
+    await notify(phoneNumber, guard.retryPrompt);
+    return { status: 'low_confidence', transcript: heard.transcript || '', reason: guard.reason };
+  }
+
+  await db.voiceCommand.update({
+    where: { id: voiceCommandId },
+    data: { transcript: guard.transcript, status: 'transcribed' },
+  });
+
+  // Always echo exact heard amount + recipient for explicit PIN confirmation
+  await notify(phoneNumber, guard.readback);
+
+  if (pipelineOptions) {
+    await pipeline(phoneNumber, whatsappName, guard.transcript, pipelineOptions);
+  } else {
+    await pipeline(phoneNumber, whatsappName, guard.transcript);
+  }
+  return { status: 'transcribed', transcript: guard.transcript, reason: null };
+};
+
+// Steps the simulator skips: it has no audio to download or verify.
+const SIM_SKIPPED_STEPS = Object.freeze(['media_download', 'speaker_verification']);
+
+/**
+ * Chat-simulator entry point (#1281): records a VoiceCommand with
+ * `metadata.source = 'sim'`, skips media download and speaker verification,
+ * then runs the transcript through `processVoiceTranscript`.
+ */
+const processSimVoiceNote = async ({ phoneNumber, whatsappName, transcript, notify, pipelineOptions, deps = {} }) => {
+  const db = deps.prisma || prisma;
+  const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
+  let user = await db.user.findUnique({ where: { phoneNumber: canonicalPhone } });
+  if (!user) user = await db.user.create({ data: { phoneNumber: canonicalPhone, whatsappName } });
+  const locale = user.locale || 'en';
+
+  const record = await db.voiceCommand.create({
+    data: {
+      userId: user.id,
+      phoneNumber: canonicalPhone,
+      status: 'queued',
+      metadata: { source: 'sim', skipped: [...SIM_SKIPPED_STEPS] },
+    },
+  });
+
+  await notify(canonicalPhone, t('voice_received', {}, locale));
+  try {
+    const result = await processVoiceTranscript({
+      phoneNumber: canonicalPhone,
+      whatsappName,
+      transcript,
+      voiceCommandId: record.id,
+      notify,
+      pipelineOptions,
+      deps,
+    });
+    return { voiceCommandId: record.id, source: 'sim', skipped: [...SIM_SKIPPED_STEPS], ...result };
+  } catch (error) {
+    await db.voiceCommand.update({
+      where: { id: record.id },
+      data: { status: 'failed', error: error.message },
+    });
+    throw error;
+  }
+};
+
 const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsappMessageId }) => {
   const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
   let user = await prisma.user.findUnique({ where: { phoneNumber: canonicalPhone } });
@@ -222,17 +330,30 @@ const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsap
       return;
     }
 
+    // A transcript that looks like a PIN is never stored or echoed back (#1268).
+    const pinLike = looksLikePin(guard.transcript);
     await prisma.voiceCommand.update({
       where: { id: record.id },
-      data: { transcript: guard.transcript, status: 'transcribed' },
+      data: { transcript: pinLike ? REDACTED_PIN_TRANSCRIPT : guard.transcript, status: 'transcribed' },
     });
 
     // Always echo exact heard amount + recipient for explicit PIN confirmation
-    await sendTextMessage(canonicalPhone, guard.readback, {
-      notification: notificationMeta,
-    });
+    if (!pinLike) {
+      await sendTextMessage(canonicalPhone, guard.readback, {
+        notification: notificationMeta,
+      });
+    }
 
-    await processMessage(canonicalPhone, whatsappName, guard.transcript);
+    // source: 'voice' tells the PIN step not to verify a spoken PIN.
+    await processMessage(canonicalPhone, whatsappName, guard.transcript, { source: 'voice' });
+    await processVoiceTranscript({
+      phoneNumber: canonicalPhone,
+      whatsappName,
+      transcription,
+      voiceCommandId: record.id,
+      minConfidence,
+      notify: (to, text) => sendTextMessage(to, text, { notification: notificationMeta }),
+    });
   } catch (error) {
     await prisma.voiceCommand.update({
       where: { id: record.id },
@@ -256,11 +377,15 @@ const deleteUserData = async (userId) => {
 
 module.exports = {
   DEFAULT_MIN_CONFIDENCE,
+  REDACTED_PIN_TRANSCRIPT,
   LOW_CONFIDENCE_RETRY_PROMPT,
   extractPaymentSummary,
   formatTranscriptReadback,
   evaluateTranscriptGuard,
   processVoiceMessage,
+  processVoiceTranscript,
+  processSimVoiceNote,
+  SIM_SKIPPED_STEPS,
   deleteUserData,
   transcribeWithDeepgram,
   transcribeVoiceWithFallback,

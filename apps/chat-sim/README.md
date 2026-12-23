@@ -125,8 +125,8 @@ dismissing without inserting anything. Simulator messages use the existing
 
 **Inbound.** There is no webhook and no signature verification. `src/api.js#sendMessage()` posts
 `{ phoneNumber, name, text }`; the API validates the body, records the message as direction `in`,
-and calls the real `processMessage`. (The composer in `src/ChatScreen.js` posts
-`{ phoneNumber, text }` and omits `name`.)
+and calls the real `processMessage`. (The composer in `src/ChatScreen.js` uses
+this helper with its default `name`.)
 
 **Outbound.** `handleMessage` passes a `notify` callback into the pipeline. Every reply the bot
 produces — including async pushes, because they all route through the same callback — is appended
@@ -146,6 +146,8 @@ simulator reads the session's latest transfer, polls every 2 seconds while it is
 once it is settled or failed. A wrong PIN therefore never shows "settled", and the explorer link
 appears only when the backend has a transaction hash (`src/useTransferStatus.js`,
 `src/transferStatus.js`, `src/TransferStatusCard.js`).
+**Failed sends.** The message gets a red mark, the API's error message (and correlation id, when there
+is one) appears under it, and **Retry** sends the same text again.
 
 Validation behaviour, verified against `apps/api/src/controllers/sim.controller.js`:
 

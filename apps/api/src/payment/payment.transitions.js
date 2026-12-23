@@ -219,6 +219,13 @@ async function transitionPaymentState({
     // Event emission is best-effort; the state transition already committed.
   }
 
+  // Live admin feed (#1284). Fire-and-forget; never affects the transition.
+  try {
+    require('../realtime/transactionFeed').notifyTransactionStatus(updatedTx);
+  } catch {
+    // The feed is best-effort.
+  }
+
   return updatedTx;
 }
 
