@@ -107,17 +107,44 @@ transcribed (Deepgram, when configured) and fed through the same parser.
 | `send 5 xlm <recipient>` | Prepares a transfer and asks for PIN confirmation |
 | `<your PIN>` | Confirms the pending transfer |
 | `no` / `cancel` | Cancels the pending transfer |
+| `save <name> <phone or G-address>` | Saves a contact nickname (see [Saved contacts](#saved-contacts)) |
+| `contacts` | Lists up to 10 saved contacts, with masked numbers and addresses |
+| `remove <name>` | Deletes a saved contact |
 
 `pay` and `transfer` work as synonyms for `send`. The asset code is optional
 (`send 5 <recipient>`) — the orchestrator falls back to the default asset.
+
+### Saved contacts
+
+Nicknames are stored per customer (one name per customer, lowercased) and are
+what `send 5000 naira to mama` resolves first.
+
+| You type | What happens |
+|---|---|
+| `save mama +2348012345678` | Saves `mama` → that phone (canonicalized to E.164; spaces are fine) |
+| `save ada GABC...` | Saves `ada` → that Stellar address |
+| `save mama <new target> replace` | Overwrites an existing name. Saving a taken name without `replace` only asks you to confirm this way |
+| `contacts` | Up to 10 contacts, alphabetical, targets masked (`+234****5678`, `GABC…WXYZ`) |
+| `remove mama` | Deletes `mama` |
+
+French and Spanish verbs work too: `enregistrer` / `guardar` (save),
+`supprimer` / `eliminar` (remove), `contacts` / `contactos` (list), and
+`remplacer` / `reemplazar` (replace). Replies follow your `lang` setting.
+
+Names use letters, digits and spaces, up to 24 characters. They cannot be only
+digits (they would read as a PIN) or a command word such as `send`, `balance`
+or `no`. These commands work while a send is waiting for its PIN: the pending
+send is kept, and the message is never checked as a PIN.
 
 ### Recipients
 
 A recipient in `send` can be, in resolution order:
 
 1. **A saved contact name** — e.g. `send 5 xlm mama`. Saved contacts always
-   win over everything else.
-2. **A raw Stellar address** — a `G...` public key.
+   win over everything else. A contact saved with a phone number pays that
+   number's SendAm wallet.
+2. **A phone number** — paid to that number's SendAm wallet.
+3. **A raw Stellar address** — a `G...` public key.
 
 Anything that resolves to something other than a valid Stellar address is
 rejected with a clear error before any money moves.
@@ -142,9 +169,6 @@ send 5 xlm GABC...
 
 ### Known gaps (honest list)
 
-- `save <name> <address>` and `contacts` appear in `services/agent/replies.js`
-  copy but are **not wired** into the live pipeline yet — saved-contact
-  resolution works only for aliases already present in the database.
 - `fund` (retry Friendbot funding) is likewise copy-only right now.
 - No PIN-setup command in chat (see above).
 

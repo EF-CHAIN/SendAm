@@ -23,12 +23,13 @@ export function calculateNextInterval({
 }
 
 export default function usePolling(phoneNumber, setMessages) {
-  const sinceRef = useRef(null);
+  // Isolate the incremental `since` cursor per persona so switching phoneNumber
+  // never leaks another persona's polling watermark (#1187).
+  const sinceByPhoneRef = useRef(new Map());
   const isPollingRef = useRef(false);
 
   useEffect(() => {
     if (!phoneNumber) {
-      sinceRef.current = null;
       return;
     }
 
@@ -51,7 +52,8 @@ export default function usePolling(phoneNumber, setMessages) {
       isPollingRef.current = true;
 
       try {
-        const newMsgs = await fetchMessages(phoneNumber, sinceRef.current);
+        const cursor = sinceByPhoneRef.current.get(phoneNumber) || null;
+        const newMsgs = await fetchMessages(phoneNumber, cursor);
         if (!active) return;
 
         consecutiveErrors = 0;
@@ -59,7 +61,7 @@ export default function usePolling(phoneNumber, setMessages) {
         if (newMsgs && newMsgs.length > 0) {
           // Sort messages by createdAt to find the latest
           const sorted = [...newMsgs].sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
-          sinceRef.current = sorted[sorted.length - 1].createdAt;
+          sinceByPhoneRef.current.set(phoneNumber, sorted[sorted.length - 1].createdAt);
 
           setMessages((prev) => {
             const updatedList = [...prev];
