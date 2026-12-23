@@ -49,8 +49,73 @@ export const NETWORK_PROFILES = [
 
 export { WHATSAPP_THEMES };
 
-export function formatTranscriptText(messages, phoneNumber) {
+export function sanitizeTranscriptText(text) {
+  if (typeof text !== 'string') return '';
+  if (/^\s*\d{4,6}\s*$/.test(text)) {
+    return '[REDACTED PIN]';
+  }
+  return text.replace(
+    /(\bpin\b(?:\s*(?:code|number|is|:|=|-))*\s*)(\d{4,6})\b/gi,
+    '$1[REDACTED PIN]',
+  );
+}
 
+export const DEMO_SCENARIOS = [
+  {
+    id: 'happy-path-send',
+    title: 'Happy Path Send',
+    badge: 'Remittance',
+    description: 'User sends 10 USDC, authorizes with PIN, and receives Stellar confirmation.',
+    steps: [
+      { sender: 'user', text: 'Send 10 USDC to +2348000000002' },
+      { sender: 'bot', text: 'Quote ready: 10.00 USDC to +2348000000002 (Fee: 0.01 USDC). Reply with your 4-digit PIN to confirm.' },
+      { sender: 'user', text: '1234' },
+      { sender: 'bot', text: 'Payment confirmed! 10.00 USDC sent to +2348000000002. Stellar Tx: 9f8a42b1c73e5d0a.' },
+    ],
+  },
+  {
+    id: 'wrong-pin-lockout',
+    title: 'Wrong PIN Lockout',
+    badge: 'Security',
+    description: 'Three consecutive incorrect PIN attempts trigger temporary account lockout.',
+    steps: [
+      { sender: 'user', text: 'Send 25 USDC to +2348000000003' },
+      { sender: 'bot', text: 'Enter your 4-digit PIN to authorize 25.00 USDC to +2348000000003.' },
+      { sender: 'user', text: '0000' },
+      { sender: 'bot', text: 'Incorrect PIN. 2 attempts remaining.' },
+      { sender: 'user', text: '9999' },
+      { sender: 'bot', text: 'Incorrect PIN. 1 attempt remaining.' },
+      { sender: 'user', text: '1111' },
+      { sender: 'bot', text: 'Account temporarily locked for 15 minutes due to 3 failed PIN attempts.' },
+    ],
+  },
+  {
+    id: 'low-balance',
+    title: 'Low Balance',
+    badge: 'Validation',
+    description: 'User attempts to transfer more than their available wallet balance.',
+    steps: [
+      { sender: 'user', text: 'Send 5000 USDC to +2348000000004' },
+      { sender: 'bot', text: 'Insufficient balance. Requested: 5000.00 USDC, Available: 42.50 USDC. Top up your wallet to continue.' },
+    ],
+  },
+];
+
+export function buildScenarioMessages(scenarioId, baseTimestamp = Date.now()) {
+  const scenario = DEMO_SCENARIOS.find((s) => s.id === scenarioId);
+  if (!scenario) return [];
+  return scenario.steps.map((step, index) => ({
+    id: `scenario-${scenario.id}-${baseTimestamp}-${index}`,
+    sender: step.sender,
+    text: step.text,
+    timestamp: new Date(baseTimestamp + index * 1000).toISOString(),
+    ...(step.sender === 'user' ? { status: MessageStatus.READ } : {}),
+    isScenarioReplay: true,
+    scenarioId: scenario.id,
+  }));
+}
+
+export function formatTranscriptText(messages, phoneNumber) {
   const lines = [
     '=== SendAm Chat Transcript ===',
     `Phone Number: ${phoneNumber || 'Unknown'}`,
@@ -62,20 +127,23 @@ export function formatTranscriptText(messages, phoneNumber) {
   messages.forEach((msg) => {
     const time = msg.timestamp || msg.createdAt || new Date().toISOString();
     const sender = msg.sender === 'user' ? 'User' : 'SendAm';
-    lines.push(`[${time}] [${sender}]: ${msg.text}`);
+    lines.push(`[${time}] [${sender}]: ${sanitizeTranscriptText(msg.text)}`);
   });
   return lines.join('\n');
 }
 
 export function formatTranscriptJson(messages, phoneNumber) {
   const data = {
+    schemaVersion: '1.0',
+    sanitized: true,
     phoneNumber: phoneNumber || null,
     exportedAt: new Date().toISOString(),
     messageCount: messages.length,
     messages: messages.map((m) => ({
       id: m.id,
       sender: m.sender,
-      text: m.text,
+      text: sanitizeTranscriptText(m.text),
+      ...(m.transcript ? { transcript: sanitizeTranscriptText(m.transcript) } : {}),
       timestamp: m.timestamp || m.createdAt || new Date().toISOString(),
     })),
   };
@@ -606,6 +674,12 @@ export default function ChatScreen() {
     }
   }
 
+  function handleReplayScenario(scenarioId) {
+    const scenarioMessages = buildScenarioMessages(scenarioId);
+    if (scenarioMessages.length === 0) return;
+    setMessages((prev) => [...prev, ...scenarioMessages]);
+  }
+
   function handleInjectSyntheticEvent(eventItem) {
     const syntheticMsg = {
       id: `synth-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -694,6 +768,7 @@ export default function ChatScreen() {
       'Pay 2500 NGN to +2348000000004 for fuel',
     ];
     const transcript = inputText.trim() || sampleVoiceIntents[messages.length % sampleVoiceIntents.length];
+    const parsedIntent = stateMachine.parsePaymentIntent(transcript);
 
     const voiceId = `v-${Date.now()}`;
     const formatted = `0:${duration < 10 ? '0' : ''}${duration}`;
@@ -705,6 +780,7 @@ export default function ChatScreen() {
       isVoice: true,
       duration,
       transcript,
+      ...(parsedIntent ? { parsedIntent } : {}),
       status: MessageStatus.PENDING,
       text: `🎤 Voice note (${formatted}): ${transcript}`,
     };
@@ -1027,6 +1103,33 @@ export default function ChatScreen() {
           </Pressable>
         ))}
       </ScrollView>
+      <View className="mt-2 pt-2 border-t border-amber-200">
+        <Text className="text-xs font-bold text-amber-900 mb-1">
+          SCENARIO REPLAY LOADER:
+        </Text>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} className="flex-row py-1">
+          {DEMO_SCENARIOS.map((scenario) => (
+            <Pressable
+              key={scenario.id}
+              testID={`scenario-replay-${scenario.id}`}
+              accessibilityRole="button"
+              accessibilityLabel={`Replay ${scenario.title} scenario`}
+              onPress={() => handleReplayScenario(scenario.id)}
+              className="bg-white border border-amber-300 rounded-lg p-2.5 mr-2.5 w-60 shadow-sm"
+            >
+              <Text className="text-xs font-bold text-gray-900 mb-0.5" numberOfLines={1}>
+                {scenario.title}
+              </Text>
+              <Text className="text-[11px] text-emerald-700 font-semibold mb-1">
+                {scenario.badge}
+              </Text>
+              <Text className="text-[11px] text-gray-500" numberOfLines={2}>
+                {scenario.description}
+              </Text>
+            </Pressable>
+          ))}
+        </ScrollView>
+      </View>
     </View>
   );
 
