@@ -344,3 +344,89 @@ test('stale and unavailable FX fail closed before a send is approved', async () 
     },
   );
 });
+
+test('KYC failover router trips circuit on primary outage, fails over to secondary with vendor attribution, and recovers (#1150)', async () => {
+  const { createKycFailoverRouter, CIRCUIT_STATES } = require('../src/compliance/providers/monitoring');
+  const { verifyBvnNinWithFailover } = require('../src/compliance/providers/kycProvider');
+
+  let fakeNow = 1_700_000_000_000;
+  const router = createKycFailoverRouter({
+    minSamples: 2,
+    errorRateThreshold: 0.5,
+    cooldownMs: 60_000,
+    clock: () => fakeNow,
+  });
+
+  const recordedAttempts = [];
+  let smileIdOnline = false;
+  let smileCalls = 0;
+  let dojahCalls = 0;
+
+  const baseDeps = {
+    failoverRouter: router,
+    primaryProvider: 'smileid',
+    hashSecret: Buffer.from(['kyc', 'failover', 'test', 'hmac'].join('-')).toString('hex'),
+    getOrCreateKycProfile: async () => ({ id: 'prof-1', userId: 'u-1', status: 'pending', tier: 0, metadata: {} }),
+    recordAttempt: async (data) => {
+      recordedAttempts.push(data);
+      return data;
+    },
+    syncKycAndRiskState: async () => ({}),
+    audit: async () => ({}),
+    startKycVerification: async ({ idempotencyKey }) => {
+      smileCalls += 1;
+      if (!smileIdOnline) throw new Error('SmileID 503 service unavailable');
+      return { providerReference: `smile-${idempotencyKey}` };
+    },
+    dojahLookup: async () => {
+      dojahCalls += 1;
+      return {
+        firstName: 'Ada',
+        lastName: 'Okafor',
+        dob: '1994-05-12',
+        reference: `dojah-ref-${dojahCalls}`,
+      };
+    },
+  };
+
+  const payload = {
+    user: { id: 'u-1', phoneNumber: '+2348011112222' },
+    idType: 'BVN',
+    idNumber: '12345678901',
+    firstName: 'Ada',
+    lastName: 'Okafor',
+    dob: '1994-05-12',
+  };
+
+  // 1st & 2nd calls: SmileID down -> automatic failover to Dojah; 2nd failure opens SmileID circuit
+  const r1 = await verifyBvnNinWithFailover({ ...payload, idempotencyKey: 'idem-kyc-1' }, baseDeps);
+  assert.equal(r1.status, 'verified');
+  assert.equal(r1.provider, 'dojah');
+  assert.equal(r1.usedFallback, true);
+  assert.equal(r1.idempotencyKey, 'idem-kyc-1');
+  assert.equal(recordedAttempts[0].provider, 'dojah');
+  assert.equal(recordedAttempts[0].metadata.idempotencyKey, 'idem-kyc-1');
+  assert.equal(recordedAttempts[0].metadata.usedFallback, true);
+
+  const r2 = await verifyBvnNinWithFailover({ ...payload, idempotencyKey: 'idem-kyc-2' }, baseDeps);
+  assert.equal(r2.provider, 'dojah');
+  assert.equal(router.getHealth('smileid').state, CIRCUIT_STATES.OPEN);
+  assert.equal(smileCalls, 2);
+
+  // 3rd call while circuit is OPEN: routes straight to Dojah without calling SmileID
+  const r3 = await verifyBvnNinWithFailover({ ...payload, idempotencyKey: 'idem-kyc-3' }, baseDeps);
+  assert.equal(r3.provider, 'dojah');
+  assert.equal(r3.usedFallback, true);
+  assert.equal(smileCalls, 2, 'must bypass open primary circuit');
+
+  // After cooldown, SmileID comes back online -> half-open probe succeeds and closes circuit
+  fakeNow += 65_000;
+  smileIdOnline = true;
+  const r4 = await verifyBvnNinWithFailover({ ...payload, idempotencyKey: 'idem-kyc-4' }, baseDeps);
+  assert.equal(r4.provider, 'smileid');
+  assert.equal(r4.usedFallback, false);
+  assert.equal(r4.status, 'pending');
+  assert.equal(router.getHealth('smileid').state, CIRCUIT_STATES.CLOSED);
+  assert.equal(recordedAttempts[3].provider, 'smileid');
+  assert.equal(recordedAttempts[3].metadata.idempotencyKey, 'idem-kyc-4');
+});
