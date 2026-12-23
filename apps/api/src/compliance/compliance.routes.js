@@ -8,10 +8,11 @@ const requireRestApiEnabled = require('../middlewares/requireRestApiEnabled');
 const requireRestSession = require('../middlewares/requireRestSession');
 const { validateRequest } = require('../middlewares/validateRequest');
 
-// Admin single-user lookup
+// Admin single-user lookup. requireAdmin is a factory: it must be called with a
+// permission. Passed bare, Express runs it as a middleware that never answers.
 router.get(
   '/kyc/:phone',
-  requireAdmin,
+  requireAdmin('compliance.read'),
   validateRequest({
     params: {
       allowedKeys: ['phone'],
