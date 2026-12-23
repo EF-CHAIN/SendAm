@@ -3,7 +3,7 @@ const crypto = require('crypto');
 const walletService = require('../wallet/wallet.service');
 const { validateAddress } = require('../wallet/stellar.adapter');
 const { executePayment } = require('../payment/payment.orchestrator');
-const { sendTextMessage } = require('../services/whatsapp.service');
+const { sendTextMessage, sendInteractiveMessage } = require('../services/whatsapp.service');
 const { claimPendingSend } = require('./pendingClaim');
 const { createRecipientResolver, findExistingWalletByPhone } = require('./recipientResolver');
 const { createQuote, isConfiguredCurrency, assertConfiguredCurrency } = require('../pricing/pricing.service');
@@ -35,7 +35,12 @@ const {
   sendDisambiguationPrompt,
   handleDisambiguationReply,
 } = require('./disambiguation');
-const { buildCorridorSelectionMenu } = require('./interactivePayloads');
+const {
+  LIMITS,
+  buildCorridorSelectionMenu,
+  buildPaymentConfirmationButtons,
+  buildQuickReplyButtons,
+} = require('./interactivePayloads');
 const { FAILURE_KEYS, paymentFailureKey } = require('./paymentFailure');
 const { captureException } = require('../observability/errors');
 const config = require('../config/env');
@@ -219,6 +224,35 @@ const parsePaymentIntent = (text) => {
     recipient: sendMatch[3].trim(),
     ...(memo ? { memo, memoType } : {}),
   };
+};
+
+// Sends a confirmation prompt with reply buttons over Meta, or as plain text
+// in sim mode, for other channels, and when the interactive send fails. The
+// prompt always works by typing too, so the buttons are only a shortcut.
+const sendConfirmationPrompt = async ({ phoneNumber, user, text, notify, db, locale, withConfirm = false }) => {
+  if (notify === sendTextMessage && config.messageTransport === 'meta'
+    // The builders cut long bodies; a payment prompt must arrive whole.
+    && text.length <= LIMITS.BODY_TEXT_MAX_LENGTH) {
+    try {
+      const cancelTitle = t('button_cancel', {}, locale);
+      const payload = withConfirm
+        ? buildPaymentConfirmationButtons({
+          bodyText: text, confirmTitle: t('button_confirm', {}, locale), cancelTitle, footer: null,
+        })
+        : buildQuickReplyButtons(text, [{ id: 'cancel_payment', title: cancelTitle }]);
+      const result = await sendInteractiveMessage(phoneNumber, payload, {
+        prisma: db,
+        // No referenceType: that would opt in to delivery retries, which
+        // resend the recorded "[Interactive: button]" body as text.
+        notification: { userId: user.id, type: 'payment_confirmation' },
+      });
+      if (result?.outcome === 'accepted') return;
+      logger.warn('whatsapp_confirmation_buttons_failed', { outcome: result?.outcome });
+    } catch (error) {
+      logger.warn('whatsapp_confirmation_buttons_failed', { message: error.message });
+    }
+  }
+  await notify(phoneNumber, text);
 };
 
 const requestConfirmation = async ({ phoneNumber, user, intent, notify, selectedContact, db = defaultPrisma }) => {
@@ -454,7 +488,9 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
 
   if (isHighRisk) {
     const warnMsg = t('high_risk_warning', { fingerprint }, locale);
-    await notify(phoneNumber, warnMsg);
+    await sendConfirmationPrompt({
+      phoneNumber, user, text: warnMsg, notify, db, locale, withConfirm: true,
+    });
   } else {
     const formattedAmount = formatAmountByLocale(intent.amount, intent.asset, locale);
     const memoLine = intent.memo ? `\n${formatMemo(intent, locale)}` : '';
@@ -477,7 +513,7 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
       memoLine,
       quoteLine,
     }, locale);
-    await notify(phoneNumber, confirmMsg);
+    await sendConfirmationPrompt({ phoneNumber, user, text: confirmMsg, notify, db, locale });
   }
 };
 
@@ -630,12 +666,18 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
         memoLine,
         quoteLine,
       }, locale);
-      await notify(phoneNumber, confirmMsg);
+      await sendConfirmationPrompt({ phoneNumber, user, text: confirmMsg, notify, db, locale });
       return true;
     } else {
       await notify(phoneNumber, t('invalid_high_risk_reply', {}, locale));
       return true;
     }
+  }
+
+  // A second tap on the high-risk Confirm button is not a PIN attempt.
+  if (lowered === 'confirm_payment') {
+    await notify(phoneNumber, t('payment_pin_needed', {}, locale));
+    return true;
   }
 
   const pinVerification = await processPinVerification({
