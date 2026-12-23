@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Smart wallet contract: per-signer spend caps over a rolling 24-hour window (`add_capped_signer`, `set_spend_cap`, `transfer`), tracked in persistent storage, and an emergency `freeze()` by a guardian or an uncapped signer that stops all outgoing calls until an uncapped signer unfreezes (#1095).
 - Oracle contract: up to five publishers per asset pair post their own quotes with `submit_quote`, and `get_median_rate` returns their median after leaving out quotes older than `max_age_secs` (by the ledger clock) and quotes further than `max_deviation_bps` from the rest; it gives no price when too few are fresh or they disagree (#1094).
 - Contracts: `sendam-contract-common` has a two-step admin handoff, `propose_admin` then `accept_admin`, with `cancel_admin_transfer`, `get_pending_admin` and typed events, so a mistyped address can no longer lock a contract's upgrades. `set_admin` now clears an open offer (#1093).
 - API channel account pool reclaims a lease held past `leaseTtlMs` (default 120 s) and locks its lost holder out, reports queue wait times in `getStats()`, and warns on pool starvation (`channel_pool_starved`) and on a channel running low on XLM (`channel_low_balance`) (#1105).
