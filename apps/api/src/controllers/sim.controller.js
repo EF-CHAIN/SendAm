@@ -17,12 +17,30 @@ const serializeMessage = (message) => ({
 // SimMessage table + simMessage.service.js (see issue #9, not merged yet) so
 // these endpoints (#10) can ship independently. It resets on process restart
 // and isn't shared across instances — swap for the real store once #9 lands.
+// The latest transfers for a phone (#1278), so chat-sim can show a transfer's
+// real status instead of simulated timers. Same fields the receipt shows.
+const SIM_TRANSFER_LIMIT = 10;
+const serializeTransfer = (tx) => ({
+  id: tx.id,
+  receiptId: `SDA-${tx.id}`,
+  amount: tx.amount,
+  asset: tx.asset,
+  status: tx.status,
+  txHash: tx.txHash || null,
+  explorerUrl: tx.explorerUrl || null,
+  createdAt: tx.createdAt instanceof Date ? tx.createdAt.toISOString() : tx.createdAt,
+  updatedAt: tx.updatedAt instanceof Date ? tx.updatedAt.toISOString() : tx.updatedAt,
+});
+
 // `processSimVoiceNote` likewise defaults to voice.service.js, required on
 // first use of /api/sim/voice only.
-const createSimController = ({ processMessage, processSimVoiceNote } = {}) => {
+const createSimController = ({ processMessage, processSimVoiceNote, prisma } = {}) => {
   const pipeline = processMessage || require('../whatsapp/assistant.service').processMessage;
   const voiceNote = (...args) =>
     (processSimVoiceNote || require('../voice/voice.service').processSimVoiceNote)(...args);
+  // Lazily required, like the pipeline, so tests that never read transfers
+  // don't load the Prisma client.
+  const db = () => prisma || require('../common/prisma');
   const conversations = new Map();
 
   const appendMessage = (phoneNumber, direction, text, interactive, extra) => {
@@ -157,7 +175,37 @@ const createSimController = ({ processMessage, processSimVoiceNote } = {}) => {
     return res.status(200).json({ messages: history.map(serializeMessage) });
   };
 
-  return { handleMessage, handleVoice, listMessages };
+  // GET /api/sim/transfers/:phone — that phone's latest transfers, newest
+  // first. An unknown phone has no transfers, not an error.
+  const listTransfers = async (req, res, next) => {
+    try {
+      const { phone } = req.params;
+      if (!isValidPhoneNumber(phone)) {
+        return sendError(res, 'A valid phone number is required');
+      }
+      const client = db();
+      const user = await client.user.findUnique({
+        where: { phoneNumber: canonicalizePhoneNumber(phone) },
+        select: { id: true },
+      });
+      if (!user) return res.status(200).json({ transfers: [] });
+
+      const transactions = await client.transaction.findMany({
+        where: { userId: user.id },
+        orderBy: { createdAt: 'desc' },
+        take: SIM_TRANSFER_LIMIT,
+        select: {
+          id: true, amount: true, asset: true, status: true, txHash: true,
+          explorerUrl: true, createdAt: true, updatedAt: true,
+        },
+      });
+      return res.status(200).json({ transfers: transactions.map(serializeTransfer) });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  return { handleMessage, handleVoice, listMessages, listTransfers };
 };
 
 module.exports = createSimController;

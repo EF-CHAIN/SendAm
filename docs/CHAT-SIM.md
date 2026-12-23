@@ -79,6 +79,11 @@ GET /api/sim/messages/:phone?since=<ISO date or message id>
   → the conversation held by the interim in-memory store; poll this to render it
     (async pushes written to `SimMessage` are not included yet — see the status
     note at the top)
+
+GET /api/sim/transfers/:phone
+  → 200 { "transfers": [ { id, receiptId, amount, asset, status, txHash, explorerUrl, createdAt, updatedAt }, ... ] }
+  → the phone's latest 10 transactions, newest first; an unknown phone gets []
+  → chat-sim polls this while a transfer is pending to show its real status
 ```
 
 The phone number in the body is the identity — deliberately identical to how
