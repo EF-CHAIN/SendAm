@@ -24,10 +24,13 @@ router.post('/session/renew', requireAdmin('admin.read'), adminController.renewA
 router.get('/me', typeof requireAdmin.authenticate === 'function' ? requireAdmin.authenticate : requireAdmin('admin.read'), adminController.me);
 // Self-serve password rotation. Explicitly exempt from the PASSWORD_CHANGE_REQUIRED
 // gate so a bootstrap/temporary credential can be replaced with a private one.
-const passwordRotationAuth = typeof requireAdmin.permission === 'function'
-  ? [requireAdmin.authenticate, requireAdmin.permission('admin.read', { allowPasswordChangePending: true })]
-  : requireAdmin('admin.read');
-router.post('/password', passwordRotationAuth, adminController.changePassword);
+router.post(
+  '/password',
+  typeof requireAdmin.permission === 'function'
+    ? [requireAdmin.authenticate, requireAdmin.permission('admin.read', { allowPasswordChangePending: true })]
+    : requireAdmin('admin.read'),
+  adminController.changePassword
+);
 router.post('/change-password', requireAdmin('admin.read'), adminController.changePassword);
 router.get('/wallets/summary', requireAdmin('compliance.read'), adminController.getWalletSummary);
 router.post('/wallets/:id/recover', requireAdmin('operations.write'), adminController.recoverWallet);
