@@ -1,10 +1,16 @@
-import { render, screen } from "@testing-library/react";
+import { useState } from "react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { describe, it, expect, vi } from "vitest";
 import GlobalSearchModal from "./GlobalSearchModal";
 import HighlightMatch from "./HighlightMatch";
 import { getRecordCategory } from "@/lib/searchUtils";
+
+function LocationDisplay() {
+  const location = useLocation();
+  return <div data-testid="current-path">{location.pathname}</div>;
+}
 
 describe("GlobalSearchModal Component", () => {
   const sampleResults = [
@@ -140,6 +146,141 @@ describe("GlobalSearchModal Component", () => {
     const marks = screen.getAllByText("Alice");
     expect(marks.length).toBeGreaterThan(0);
     expect(marks[0].tagName.toLowerCase()).toBe("mark");
+  });
+
+  it("updates aria-activedescendant on ArrowDown and ArrowUp with wrap-around", async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <GlobalSearchModal
+          isOpen={true}
+          onClose={vi.fn()}
+          initialResults={sampleResults}
+        />
+      </MemoryRouter>,
+    );
+
+    const input = screen.getByTestId("global-search-input");
+    expect(input).toHaveAttribute("role", "combobox");
+    expect(input).toHaveAttribute("aria-controls", "global-search-listbox");
+    expect(input).toHaveAttribute("aria-activedescendant", "global-search-option-0");
+    expect(screen.getByTestId("search-result-item-0")).toHaveAttribute("aria-selected", "true");
+
+    await user.type(input, "{ArrowDown}");
+    expect(input).toHaveAttribute("aria-activedescendant", "global-search-option-1");
+    expect(screen.getByTestId("search-result-item-1")).toHaveAttribute("aria-selected", "true");
+
+    await user.type(input, "{ArrowDown}");
+    expect(input).toHaveAttribute("aria-activedescendant", "global-search-option-2");
+
+    // Wrap around to 0
+    await user.type(input, "{ArrowDown}");
+    expect(input).toHaveAttribute("aria-activedescendant", "global-search-option-0");
+
+    // ArrowUp wraps to last
+    await user.type(input, "{ArrowUp}");
+    expect(input).toHaveAttribute("aria-activedescendant", "global-search-option-2");
+  });
+
+  it("navigates to selected result on Enter and closes the modal", async () => {
+    const user = userEvent.setup();
+    const handleClose = vi.fn();
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <GlobalSearchModal
+          isOpen={true}
+          onClose={handleClose}
+          initialResults={sampleResults}
+        />
+        <LocationDisplay />
+      </MemoryRouter>,
+    );
+
+    const input = screen.getByTestId("global-search-input");
+    // Move to index 1 (Transaction tx-456)
+    await user.type(input, "{ArrowDown}{Enter}");
+
+    expect(handleClose).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("current-path")).toHaveTextContent("/transactions/tx-456");
+  });
+
+  it("closes on Escape and restores focus to the trigger element", async () => {
+    const user = userEvent.setup();
+
+    function ModalHarness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <MemoryRouter>
+          <button type="button" onClick={() => setOpen(true)}>
+            Open Search
+          </button>
+          <GlobalSearchModal
+            isOpen={open}
+            onClose={() => setOpen(false)}
+            initialResults={sampleResults}
+          />
+        </MemoryRouter>
+      );
+    }
+
+    render(<ModalHarness />);
+
+    const trigger = screen.getByRole("button", { name: "Open Search" });
+    await user.click(trigger);
+
+    const input = screen.getByTestId("global-search-input");
+    await waitFor(() => expect(input).toHaveFocus());
+
+    await user.keyboard("{Escape}");
+
+    expect(screen.queryByTestId("global-search-modal")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
+  it("traps focus within the modal on Tab and Shift+Tab", async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <GlobalSearchModal
+          isOpen={true}
+          onClose={vi.fn()}
+          initialResults={sampleResults}
+        />
+      </MemoryRouter>,
+    );
+
+    const input = screen.getByTestId("global-search-input");
+    await waitFor(() => expect(input).toHaveFocus());
+
+    // With no query, input is the only focusable element; Tab keeps focus on it
+    await user.tab();
+    expect(input).toHaveFocus();
+
+    // Typing a query reveals the Clear search button; Tab cycles between input and clear button
+    await user.type(input, "Alice");
+    const clearButton = screen.getByRole("button", { name: "Clear search" });
+    await user.tab();
+    expect(clearButton).toHaveFocus();
+
+    await user.tab();
+    expect(input).toHaveFocus();
+
+    await user.tab({ shift: true });
+    expect(clearButton).toHaveFocus();
+  });
+
+  it("renders keyboard shortcut hints in the footer", () => {
+    render(
+      <MemoryRouter>
+        <GlobalSearchModal isOpen={true} onClose={vi.fn()} />
+      </MemoryRouter>,
+    );
+
+    const shortcuts = screen.getByTestId("global-search-shortcuts");
+    expect(shortcuts).toHaveTextContent("Navigate");
+    expect(shortcuts).toHaveTextContent("Select");
+    expect(shortcuts).toHaveTextContent("Close");
+    expect(shortcuts).toHaveTextContent("Ctrl+K");
   });
 
   describe("Helper units", () => {

@@ -20,6 +20,17 @@ function sanitizeDiagnostic(value, fallback = 'Not available') {
     .slice(0, 6000);
 }
 
+function isProductionMode() {
+  if (typeof process !== 'undefined' && process.env?.NODE_ENV === 'production') {
+    return true;
+  }
+  return Boolean(
+    typeof import.meta !== 'undefined' &&
+      import.meta.env?.PROD === true &&
+      import.meta.env?.MODE === 'production',
+  );
+}
+
 function buildDiagnostics(error, componentStack) {
   // Accessors on arbitrary thrown values may themselves throw.
   const read = (key) => {
@@ -80,7 +91,11 @@ export default class ErrorBoundary extends Component {
 
   componentDidCatch(error, errorInfo) {
     const normalized = normalizeError(error);
-    this.setState({ diagnostics: buildDiagnostics(error, errorInfo?.componentStack) });
+    this.setState({
+      diagnostics: isProductionMode()
+        ? ''
+        : buildDiagnostics(error, errorInfo?.componentStack),
+    });
 
     // Logging remains separate from the explicitly sanitized support report.
     logger.error('ErrorBoundary caught a render error', {

@@ -90,7 +90,7 @@ class VoiceService {
   /**
    * Speak a text response aloud via browser SpeechSynthesis.
    */
-  speak(text, { onEnd, onError } = {}) {
+  speak(text, { rate = 1.0, onEnd, onError } = {}) {
     if (!this.isSpeechSynthesisSupported() || !text) {
       return false;
     }
@@ -98,7 +98,7 @@ class VoiceService {
     try {
       window.speechSynthesis.cancel(); // Stop prior speech
       const utterance = new window.SpeechSynthesisUtterance(text);
-      utterance.rate = 1.0;
+      utterance.rate = rate;
       utterance.pitch = 1.0;
       utterance.lang = "en-US";
 
@@ -113,9 +113,22 @@ class VoiceService {
     }
   }
 
+  /**
+   * Play simulated voice-note audio safely; returns false in headless environments
+   * where Web Speech / Audio playback APIs are unavailable.
+   */
+  playSimulatedAudio(text, options = {}) {
+    if (!this.isSpeechSynthesisSupported() || !text) {
+      return false;
+    }
+    return this.speak(text, options);
+  }
+
   stopSpeaking() {
     if (this.isSpeechSynthesisSupported()) {
-      window.speechSynthesis.cancel();
+      try {
+        window.speechSynthesis.cancel();
+      } catch (_) {}
     }
   }
 }

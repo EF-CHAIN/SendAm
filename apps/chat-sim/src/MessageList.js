@@ -9,6 +9,7 @@ import {
   View,
 } from 'react-native';
 import MessageCopyButton from './MessageCopyButton';
+import { voiceService } from './engine/voiceService';
 
 /**
  * Widget state for assistive tech. React Native reads accessibilityState;
@@ -50,15 +51,35 @@ function VectorDoubleCheckmark({ color, size = 11 }) {
 
 const WAVEFORM_BARS = [8, 14, 20, 12, 24, 18, 10, 22, 26, 16, 20, 14, 18, 10, 16, 12, 22, 14, 8];
 
+function formatParsedIntentBadge(parsedIntent) {
+  if (!parsedIntent) return null;
+  if (typeof parsedIntent === 'string') return parsedIntent;
+  const parts = [];
+  if (parsedIntent.action) parts.push(String(parsedIntent.action).toUpperCase());
+  if (parsedIntent.amount != null) {
+    parts.push(`${parsedIntent.amount}${parsedIntent.currency ? ` ${parsedIntent.currency}` : ''}`);
+  }
+  if (parsedIntent.recipient) parts.push(`→ ${parsedIntent.recipient}`);
+  return parts.length > 0 ? parts.join(' · ') : 'Parsed Intent';
+}
+
 function VoiceBubble({ item, isUser }) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [speed, setSpeed] = useState(1);
+  const [transcriptExpanded, setTranscriptExpanded] = useState(false);
   const totalDuration = item.duration || 3;
   const timerRef = useRef(null);
+  const transcript = typeof item.transcript === 'string' && item.transcript.trim() ? item.transcript.trim() : null;
+  const intentLabel = formatParsedIntentBadge(item.parsedIntent);
 
   useEffect(() => {
     if (isPlaying) {
+      try {
+        voiceService?.playSimulatedAudio?.(transcript, { rate: speed });
+      } catch {
+        // Gracefully ignore missing audio playback APIs in headless environments
+      }
       const stepSeconds = 0.1 * speed;
       timerRef.current = setInterval(() => {
         setCurrentTime((prev) => {
@@ -72,9 +93,21 @@ function VoiceBubble({ item, isUser }) {
       }, 100);
     } else {
       clearInterval(timerRef.current);
+      try {
+        voiceService?.stopSpeaking?.();
+      } catch {
+        // Ignore in headless environments
+      }
     }
-    return () => clearInterval(timerRef.current);
-  }, [isPlaying, speed, totalDuration]);
+    return () => {
+      clearInterval(timerRef.current);
+      try {
+        voiceService?.stopSpeaking?.();
+      } catch {
+        // Ignore in headless environments
+      }
+    };
+  }, [isPlaying, speed, totalDuration, transcript]);
 
   function togglePlay() {
     setIsPlaying((prev) => !prev);
@@ -165,6 +198,47 @@ function VoiceBubble({ item, isUser }) {
           WhatsApp Audio Note
         </Text>
       </View>
+
+      {(transcript || intentLabel) && (
+        <View className="mt-1 pt-1 border-t border-white/20">
+          <View className="flex-row items-center justify-between gap-2 flex-wrap">
+            {intentLabel && (
+              <View
+                testID="voice-intent-badge"
+                className={`px-2 py-0.5 rounded-full ${isUser ? 'bg-green-700/70' : 'bg-emerald-100'}`}
+              >
+                <Text className={`text-[10px] font-semibold ${isUser ? 'text-white' : 'text-emerald-800'}`}>
+                  {intentLabel}
+                </Text>
+              </View>
+            )}
+            {transcript && (
+              <Pressable
+                testID="voice-transcript-toggle"
+                accessibilityRole="button"
+                accessibilityLabel={transcriptExpanded ? 'Hide ASR transcript' : 'Show ASR transcript'}
+                {...a11yState({ expanded: transcriptExpanded })}
+                onPress={() => setTranscriptExpanded((prev) => !prev)}
+                className="px-1.5 py-0.5 rounded"
+              >
+                <Text className={`text-[10px] font-semibold underline ${isUser ? 'text-green-100' : 'text-emerald-700'}`}>
+                  {transcriptExpanded ? 'Hide transcript' : 'Transcript'}
+                </Text>
+              </Pressable>
+            )}
+          </View>
+          {transcript && transcriptExpanded && (
+            <View
+              testID="voice-transcript-panel"
+              className={`mt-1.5 p-2 rounded-lg ${isUser ? 'bg-green-600/60' : 'bg-white/80'}`}
+            >
+              <Text className={`text-[11px] leading-4 ${isUser ? 'text-white' : 'text-gray-800'}`}>
+                {transcript}
+              </Text>
+            </View>
+          )}
+        </View>
+      )}
     </View>
   );
 }
