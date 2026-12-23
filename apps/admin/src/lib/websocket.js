@@ -56,23 +56,14 @@ export class WebSocketManager {
     this.updateState(this.reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
 
     try {
-      const token = getToken();
-      let wsUrlString = this.url;
-      try {
-        const base = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'http://localhost:3000';
-        const wsUrl = new URL(this.url, base);
-        if (token) {
-          wsUrl.searchParams.set('token', token);
-        }
-        wsUrlString = wsUrl.toString();
-      } catch {
-        // Fallback if URL parsing fails
-      }
-
-      this.ws = new WebSocket(wsUrlString);
+      // The token is never put in the URL (#1284): URLs end up in proxy and
+      // server logs. The socket authenticates with its first message instead.
+      this.ws = new WebSocket(this.url);
 
       this.ws.onopen = () => {
         this.reconnectAttempts = 0;
+        const token = getToken();
+        if (token) this.send({ type: 'auth', token });
         this.updateState('connected');
         this.startHeartbeat();
         this.emit('open');

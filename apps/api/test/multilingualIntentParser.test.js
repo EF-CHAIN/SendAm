@@ -96,3 +96,230 @@ describe('Multilingual African Intent Parser (#973)', () => {
     assert.equal(parseVernacularAmount(['egberun', 'meji']), 2000);
   });
 });
+
+describe('Multilingual Currency, Slang & Edge-Case Intent Parsing (#1112)', () => {
+  const multilingualEdgeCases = [
+    // Nigerian Pidgin & conversational prefixes/suffixes
+    { input: 'abeg send 5k to Chidi', expected: { action: 'SEND', amount: 5000, currency: 'NGN', recipient: 'Chidi', language: 'english_pidgin' } },
+    { input: 'abeg dash Emeka 2.5k', expected: { action: 'SEND', amount: 2500, currency: 'NGN', recipient: 'Emeka', language: 'english_pidgin' } },
+    { input: 'make you send 10k give Ada', expected: { action: 'SEND', amount: 10000, currency: 'NGN', recipient: 'Ada', language: 'english_pidgin' } },
+    { input: 'oya drop 2.5k for Mama', expected: { action: 'SEND', amount: 2500, currency: 'NGN', recipient: 'Mama', language: 'english_pidgin' } },
+    { input: 'biko send 5k to Chidi', expected: { action: 'SEND', amount: 5000, currency: 'NGN', recipient: 'Chidi', language: 'english_pidgin' } },
+    { input: 'send 5k to Chidi abeg', expected: { action: 'SEND', amount: 5000, currency: 'NGN', recipient: 'Chidi', language: 'english_pidgin' } },
+    { input: 'please, credit Chidi 15k', expected: { action: 'SEND', amount: 15000, currency: 'NGN', recipient: 'Chidi', language: 'english_pidgin' } },
+    { input: 'abeg bro, transfer 1.5k to Tunde', expected: { action: 'SEND', amount: 1500, currency: 'NGN', recipient: 'Tunde', language: 'english_pidgin' } },
+
+    // Currency symbols & comma-formatted numbers
+    { input: 'abeg send ₦5k to Chidi', expected: { action: 'SEND', amount: 5000, currency: 'NGN', recipient: 'Chidi', language: 'english_pidgin' } },
+    { input: 'send ₦5,000 to Ada', expected: { action: 'SEND', amount: 5000, currency: 'NGN', recipient: 'Ada', language: 'english_pidgin' } },
+    { input: 'pay ₦2.5k to Emeka', expected: { action: 'SEND', amount: 2500, currency: 'NGN', recipient: 'Emeka', language: 'english_pidgin' } },
+    { input: 'send $20 to Alice', expected: { action: 'SEND', amount: 20, currency: 'USD', recipient: 'Alice', language: 'english_pidgin' } },
+    { input: 'transfer US$25.50 to Grace', expected: { action: 'SEND', amount: 25.5, currency: 'USD', recipient: 'Grace', language: 'english_pidgin' } },
+    { input: 'send €30 to Pierre', expected: { action: 'SEND', amount: 30, currency: 'EUR', recipient: 'Pierre', language: 'english_pidgin' } },
+    { input: 'pay £50 to John', expected: { action: 'SEND', amount: 50, currency: 'GBP', recipient: 'John', language: 'english_pidgin' } },
+    { input: 'send ₵100 to Kofi', expected: { action: 'SEND', amount: 100, currency: 'GHS', recipient: 'Kofi', language: 'english_pidgin' } },
+    { input: 'transfer GH₵75 to Ama', expected: { action: 'SEND', amount: 75, currency: 'GHS', recipient: 'Ama', language: 'english_pidgin' } },
+    { input: 'send 1.5m naira to Chidi', expected: { action: 'SEND', amount: 1500000, currency: 'NGN', recipient: 'Chidi', language: 'english_pidgin' } },
+
+    // Igbo phrasing
+    { input: 'Zipu 5k nye Chidi', expected: { action: 'SEND', amount: 5000, currency: 'NGN', recipient: 'Chidi', language: 'igbo' } },
+    { input: 'Biko zipu puku ise nye Ada', expected: { action: 'SEND', amount: 5000, currency: 'NGN', recipient: 'Ada', language: 'igbo' } },
+    { input: 'Ziga puku abuo nye Emeka', expected: { action: 'SEND', amount: 2000, currency: 'NGN', recipient: 'Emeka', language: 'igbo' } },
+    { input: 'Nye Ngozi 3k', expected: { action: 'SEND', amount: 3000, currency: 'NGN', recipient: 'Ngozi', language: 'igbo' } },
+    { input: 'Kwuo ₦2,500 nye Obi', expected: { action: 'SEND', amount: 2500, currency: 'NGN', recipient: 'Obi', language: 'igbo' } },
+    { input: 'Zipu 2.5k maka Ngozi', expected: { action: 'SEND', amount: 2500, currency: 'NGN', recipient: 'Ngozi', language: 'igbo' } },
+
+    // French phrasing
+    { input: 'envoyer 20 USDC à Amadou', expected: { action: 'SEND', amount: 20, currency: 'USDC', recipient: 'Amadou', language: 'french' } },
+    { input: 'envoie 5000 FCFA a Fatou', expected: { action: 'SEND', amount: 5000, currency: 'XOF', recipient: 'Fatou', language: 'french' } },
+    { input: 'transférer €30 pour Jean', expected: { action: 'SEND', amount: 30, currency: 'EUR', recipient: 'Jean', language: 'french' } },
+    { input: 'payer 2.5k XOF à Moussa', expected: { action: 'SEND', amount: 2500, currency: 'XOF', recipient: 'Moussa', language: 'french' } },
+    { input: 'svp envoyer deux mille FCFA à Aïssatou', expected: { action: 'SEND', amount: 2000, currency: 'XOF', recipient: 'Aïssatou', language: 'french' } },
+    { input: 'envoyer 50 dollars à Marie', expected: { action: 'SEND', amount: 50, currency: 'USD', recipient: 'Marie', language: 'french' } },
+    { input: 'vire 100 EUR vers Paul', expected: { action: 'SEND', amount: 100, currency: 'EUR', recipient: 'Paul', language: 'french' } },
+
+    // Yoruba, Hausa, Swahili with polite prefixes & currency symbols
+    { input: 'Jowo fi ₦5k ranse si Tayo', expected: { action: 'SEND', amount: 5000, currency: 'NGN', recipient: 'Tayo', language: 'yoruba' } },
+    { input: 'Ba Aminu ₦2.5k', expected: { action: 'SEND', amount: 2500, currency: 'NGN', recipient: 'Aminu', language: 'hausa' } },
+    { input: 'Tura 5,000 naira ga Musa', expected: { action: 'SEND', amount: 5000, currency: 'NGN', recipient: 'Musa', language: 'hausa' } },
+    { input: 'Tafadhali tuma KSh 500 kwa Wanjiku', expected: { action: 'SEND', amount: 500, currency: 'KES', recipient: 'Wanjiku', language: 'swahili' } },
+    { input: 'Lipa KSh500 kwa Juma', expected: { action: 'SEND', amount: 500, currency: 'KES', recipient: 'Juma', language: 'swahili' } },
+  ];
+
+  test('parses 35+ mixed multilingual, slang, and currency-symbol phrases accurately', () => {
+    assert.ok(multilingualEdgeCases.length >= 25, 'Must evaluate at least 25 multilingual edge cases');
+
+    multilingualEdgeCases.forEach(({ input, expected }, idx) => {
+      const parsed = parseRegionalIntent(input);
+      assert.ok(parsed, `Failed to parse case #${idx + 1}: "${input}"`);
+      assert.equal(parsed.action, expected.action, `Case #${idx + 1} "${input}": action mismatch`);
+      assert.equal(parsed.amount, expected.amount, `Case #${idx + 1} "${input}": amount mismatch`);
+      assert.equal(parsed.currency, expected.currency, `Case #${idx + 1} "${input}": currency mismatch`);
+      assert.equal(parsed.recipient, expected.recipient, `Case #${idx + 1} "${input}": recipient mismatch`);
+      assert.equal(parsed.language, expected.language, `Case #${idx + 1} "${input}": language mismatch`);
+    });
+  });
+
+  test('normalizes 5k and valid numeric k/m suffixes without false positives', () => {
+    // Valid numeric suffixes
+    assert.equal(parseVernacularAmount(['5k']), 5000);
+    assert.equal(parseVernacularAmount(['5K']), 5000);
+    assert.equal(parseVernacularAmount(['2.5k']), 2500);
+    assert.equal(parseVernacularAmount(['0.5k']), 500);
+    assert.equal(parseVernacularAmount(['1.15k']), 1150);
+    assert.equal(parseVernacularAmount(['5', 'k']), 5000);
+    assert.equal(parseVernacularAmount(['2.5', 'k']), 2500);
+    assert.equal(parseVernacularAmount(['1.5m']), 1500000);
+    assert.equal(parseVernacularAmount(['5,000']), 5000);
+
+    // Invalid / false-positive suffixes must return null
+    const falsePositives = [
+      ['k'],
+      ['m'],
+      ['.k'],
+      ['.5k'],
+      ['5.k'],
+      ['2.5.5k'],
+      ['5kilo'],
+      ['5kg'],
+      ['5km'],
+      ['5kobo'],
+      ['5kk'],
+      ['5k5'],
+      ['a5k'],
+      ['k5'],
+      ['5ml'],
+      ['5,0'],
+      ['-5k'],
+      ['5k', '10k'],
+      ['5k', 'or', '10k'],
+      ['5k', 'apples'],
+    ];
+
+    falsePositives.forEach((tokens) => {
+      assert.equal(
+        parseVernacularAmount(tokens),
+        null,
+        `Expected false-positive tokens ${JSON.stringify(tokens)} to return null`,
+      );
+    });
+  });
+
+  test('rejects false-positive k suffixes in full phrases with clarification intents', () => {
+    const falsePositivePhrases = [
+      'send 5kilo to Chidi',
+      'send 5km to Chidi',
+      'send 5kobo to Chidi',
+      'send 5kk to Chidi',
+      'send 2.5.5k to Chidi',
+      'send .k to Chidi',
+      'send k to Chidi',
+      'abeg send 5k5 to Ada',
+    ];
+
+    falsePositivePhrases.forEach((input) => {
+      const parsed = parseRegionalIntent(input);
+      assert.ok(parsed, `Expected clarification intent for "${input}"`);
+      assert.equal(parsed.action, 'CLARIFY', `"${input}" must return CLARIFY`);
+      assert.equal(parsed.needsClarification, true);
+      assert.equal(parsed.reason, 'AMBIGUOUS_AMOUNT', `"${input}" reason mismatch`);
+    });
+  });
+
+  test('returns explicit clarification intents for negative and zero amounts', () => {
+    const negativeCases = [
+      'send -5k to Chidi',
+      'abeg send -2.5k to Ada',
+      'pay -$50 to John',
+      'pay $-50 to John',
+      'dash Emeka -1000',
+      'envoyer -20 USDC à Amadou',
+      'send minus 500 to Chidi',
+      'Ba Aminu -5k',
+      'Fi -2k ranse si Bola',
+    ];
+
+    negativeCases.forEach((input) => {
+      const parsed = parseRegionalIntent(input);
+      assert.ok(parsed, `Expected clarification intent for "${input}"`);
+      assert.equal(parsed.action, 'CLARIFY', `"${input}" must return CLARIFY`);
+      assert.equal(parsed.needsClarification, true);
+      assert.equal(parsed.reason, 'NEGATIVE_AMOUNT', `"${input}" reason mismatch`);
+      assert.ok(typeof parsed.message === 'string' && parsed.message.length > 0);
+    });
+
+    const zeroCases = [
+      'send 0 to Chidi',
+      'send 0k to Emeka',
+      'pay $0 to Alice',
+      'envoyer 0 USDC à Jean',
+      'send zero to Chidi',
+    ];
+
+    zeroCases.forEach((input) => {
+      const parsed = parseRegionalIntent(input);
+      assert.ok(parsed, `Expected clarification intent for "${input}"`);
+      assert.equal(parsed.action, 'CLARIFY', `"${input}" must return CLARIFY`);
+      assert.equal(parsed.needsClarification, true);
+      assert.equal(parsed.reason, 'ZERO_AMOUNT', `"${input}" reason mismatch`);
+    });
+  });
+
+  test('returns explicit clarification intents for ambiguous amounts and conflicting currencies', () => {
+    const ambiguousCases = [
+      'send 5k or 10k to Chidi',
+      'send 5k-10k to Chidi',
+      'send 5k/10k to Chidi',
+      'send around 5k to Chidi',
+      'send ~5k to Chidi',
+      'send maybe 2.5k to Ada',
+      'send 5k to 10k to Chidi',
+      'abeg send some money to Chidi',
+      'send $50 naira to Chidi',
+      'send ₦5k USD to Emeka',
+      'envoyer 10 ou 20 USDC à Amadou',
+      'send to Chidi',
+    ];
+
+    ambiguousCases.forEach((input) => {
+      const parsed = parseRegionalIntent(input);
+      assert.ok(parsed, `Expected clarification intent for "${input}"`);
+      assert.equal(parsed.action, 'CLARIFY', `"${input}" must return CLARIFY`);
+      assert.equal(parsed.needsClarification, true);
+      assert.equal(parsed.reason, 'AMBIGUOUS_AMOUNT', `"${input}" reason mismatch`);
+      assert.ok(typeof parsed.message === 'string' && parsed.message.length > 0);
+    });
+  });
+
+  test('returns explicit clarification intent when recipient is missing (e.g. "envoyer 20 USDC")', () => {
+    const frenchMissingRecipient = parseRegionalIntent('envoyer 20 USDC');
+    assert.ok(frenchMissingRecipient);
+    assert.equal(frenchMissingRecipient.action, 'CLARIFY');
+    assert.equal(frenchMissingRecipient.needsClarification, true);
+    assert.equal(frenchMissingRecipient.reason, 'MISSING_RECIPIENT');
+    assert.equal(frenchMissingRecipient.amount, 20);
+    assert.equal(frenchMissingRecipient.currency, 'USDC');
+    assert.equal(frenchMissingRecipient.language, 'french');
+
+    const pidginMissingRecipient = parseRegionalIntent('abeg send 5k');
+    assert.ok(pidginMissingRecipient);
+    assert.equal(pidginMissingRecipient.action, 'CLARIFY');
+    assert.equal(pidginMissingRecipient.reason, 'MISSING_RECIPIENT');
+    assert.equal(pidginMissingRecipient.amount, 5000);
+    assert.equal(pidginMissingRecipient.currency, 'NGN');
+
+    const igboMissingRecipient = parseRegionalIntent('zipu 2.5k');
+    assert.ok(igboMissingRecipient);
+    assert.equal(igboMissingRecipient.action, 'CLARIFY');
+    assert.equal(igboMissingRecipient.reason, 'MISSING_RECIPIENT');
+    assert.equal(igboMissingRecipient.amount, 2500);
+    assert.equal(igboMissingRecipient.currency, 'NGN');
+    assert.equal(igboMissingRecipient.language, 'igbo');
+  });
+
+  test('returns null for non-payment utterances and empty inputs', () => {
+    for (const input of ['hello', 'balance', 'how are you', '', '   ', null, undefined, 42]) {
+      assert.equal(parseRegionalIntent(input), null, `Expected null for non-payment input: ${String(input)}`);
+    }
+  });
+});

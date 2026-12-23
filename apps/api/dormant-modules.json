@@ -1,0 +1,200 @@
+{
+  "description": "Modules under apps/api/src that no API or worker entry point reaches. scripts/check-unused-modules.js fails CI when a module is unreachable but not listed here, or listed here but reachable. Wire or delete a module, then remove its entry. tracking names the issue or PR that should decide each one.",
+  "modules": [
+    {
+      "path": "admin/adminDtos.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/adminDtos.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "blockchain/eventListener.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/soroban.eventListener.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "blockchain/soroban.client.js",
+      "reason": "Not reached from any API or worker entry point; required only by other dormant modules (blockchain/eventListener.js) and by tests (test/soroban.client.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "blockchain/soroban.simulator.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/soroban.simulator.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "compliance/documentStorage.js",
+      "reason": "Not reached from any API or worker entry point; nothing requires it, not even a test.",
+      "tracking": "#1315"
+    },
+    {
+      "path": "compliance/sarDetection.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/sarDetection.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "config/soroban.js",
+      "reason": "Not reached from any API or worker entry point; required only by other dormant modules (blockchain/eventListener.js, blockchain/soroban.client.js, wallet/passkeyAdapter.js) and by tests (test/soroban.deploy.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "jobs/poller.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/pollerLifecycle.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "jobs/reconciliation.jobs.js",
+      "reason": "Not reached from any API or worker entry point; nothing requires it, not even a test.",
+      "tracking": "#1315"
+    },
+    {
+      "path": "jobs/resetLimits.job.js",
+      "reason": "Not reached from any API or worker entry point; nothing requires it, not even a test.",
+      "tracking": "#1315"
+    },
+    {
+      "path": "jobs/verification.expiry.jobs.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/verification.expiry.jobs.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "middlewares/requireChatSimEnabled.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/requireChatSimEnabled.test.js, test/sim.routes.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "middlewares/requirePartnerIsolation.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/requirePartnerIsolation.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "middlewares/verifyMetaWebhook.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/verifyMetaWebhook.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "observability/queueAlerting.service.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/queueAlerting.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "payment/reconciliation.controller.js",
+      "reason": "Not reached from any API or worker entry point; nothing requires it, not even a test.",
+      "tracking": "#1315"
+    },
+    {
+      "path": "services/anchorRegistry.service.js",
+      "reason": "Anchor registry; only its own test uses it.",
+      "tracking": "#1315"
+    },
+    {
+      "path": "services/kms/awsKms.provider.js",
+      "reason": "Not reached from any API or worker entry point; required only by other dormant modules (services/kms/index.js) and by tests (test/awsKms.provider.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "services/kms/index.js",
+      "reason": "Not reached from any API or worker entry point; nothing requires it, not even a test.",
+      "tracking": "#1315"
+    },
+    {
+      "path": "services/kms/vaultTransit.provider.js",
+      "reason": "Not reached from any API or worker entry point; required only by other dormant modules (services/kms/index.js) and by tests (test/vaultTransit.provider.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "services/pin.service.js",
+      "reason": "Not reached from any API or worker entry point; nothing requires it, not even a test.",
+      "tracking": "#1315"
+    },
+    {
+      "path": "services/sep12.client.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/sep12.client.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "services/sep30.client.js",
+      "reason": "SEP-30 account recovery client; only test/sep30.client.test.js uses it.",
+      "tracking": "#1315"
+    },
+    {
+      "path": "services/sep31.client.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/sep31.client.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "services/sep6.client.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/sep6.client.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "services/simMessage.service.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/simMessage.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "services/userErasure.service.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/legalHold.test.js, test/userErasure.service.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "support/privacy.service.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/support.privacy.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "support/support.controller.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/support.controller.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "support/walletTroubleshooting.service.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/wallet.troubleshooting.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "wallet/channelAccountPool.js",
+      "reason": "Channel account pool for parallel submissions; wallet/multisig.js mentions it only in a comment calling it dormant.",
+      "tracking": "#1315"
+    },
+    {
+      "path": "wallet/destinationPreflight.js",
+      "reason": "Not reached from any API or worker entry point; nothing requires it, not even a test.",
+      "tracking": "#1315"
+    },
+    {
+      "path": "wallet/hdWallet.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/hdWallet.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "wallet/hotWalletPool.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/hotWalletPool.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "wallet/metadataVerifier.js",
+      "reason": "Transaction metadata verifier; only test/metadata.verification.test.js uses it.",
+      "tracking": "#1315"
+    },
+    {
+      "path": "wallet/passkeyAdapter.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/passkeyAdapter.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "webhooks/idempotency.service.js",
+      "reason": "Not reached from any API or worker entry point; nothing requires it, not even a test.",
+      "tracking": "#1315"
+    },
+    {
+      "path": "whatsapp/paymentConfirmation.service.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/paymentConfirmation.test.js).",
+      "tracking": "#1315"
+    },
+    {
+      "path": "whatsapp/recipientWelcome.js",
+      "reason": "Not reached from any API or worker entry point; only its tests require it (test/recipientWelcome.test.js).",
+      "tracking": "#1315"
+    }
+  ]
+}

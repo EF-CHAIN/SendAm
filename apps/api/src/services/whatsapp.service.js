@@ -267,6 +267,28 @@ const buildFallbackTemplateComponents = (body) => {
   return text ? [{ type: 'body', parameters: [{ type: 'text', text }] }] : [];
 };
 
+// SendAm locale -> Meta template language code.
+const META_LANGUAGE_CODES = Object.freeze({ en: 'en', fr: 'fr', es: 'es' });
+
+/**
+ * Language for the configured fallback template: the customer's, when the
+ * template is approved in it, otherwise the default. `locale` skips the read.
+ * A failed read must not block the message, so it uses the default too.
+ */
+const resolveFallbackTemplateLanguage = async ({ db, userId, locale, approvedLocales, defaultLanguage }) => {
+  let customerLocale = locale;
+  if (!customerLocale && userId) {
+    try {
+      const user = await db.user.findUnique({ where: { id: userId }, select: { locale: true } });
+      customerLocale = user?.locale;
+    } catch (error) {
+      logger.warn('whatsapp_template_locale_lookup_failed', { userId, message: error.message });
+    }
+  }
+  const code = META_LANGUAGE_CODES[customerLocale];
+  return code && approvedLocales.includes(customerLocale) ? code : defaultLanguage;
+};
+
 const sendTemplateMessage = async (to, templateName, languageCode = 'en', components = [], options = {}) => {
   const {
     messageTransport = config.messageTransport,
@@ -276,6 +298,7 @@ const sendTemplateMessage = async (to, templateName, languageCode = 'en', compon
   } = options;
 
   const db = notification ? (prismaClient || prisma || require('../common/prisma')) : null;
+  const recordedText = `[Template: ${templateName} (${languageCode})]`;
 
   try {
     if (messageTransport === 'sim') {
@@ -284,11 +307,11 @@ const sendTemplateMessage = async (to, templateName, languageCode = 'en', compon
         data: {
           phoneNumber: to,
           direction: 'out',
-          text: `[Template: ${templateName}]`,
+          text: recordedText,
         },
       });
       if (db && notification) {
-        await recordNotificationCreated(db, notification, { to, body: `[Template: ${templateName}]`, providerMessageId: null, status: 'sent' });
+        await recordNotificationCreated(db, notification, { to, body: recordedText, providerMessageId: null, status: 'sent' });
       }
       return result;
     }
@@ -318,7 +341,7 @@ const sendTemplateMessage = async (to, templateName, languageCode = 'en', compon
       const providerMessageId = response.data?.messages?.[0]?.id || null;
       await recordNotificationCreated(db, notification, {
         to,
-        body: `[Template: ${templateName}]`,
+        body: recordedText,
         providerMessageId,
         status: providerMessageId ? 'sent' : 'queued',
       });
@@ -330,7 +353,7 @@ const sendTemplateMessage = async (to, templateName, languageCode = 'en', compon
     if (db && notification) {
       await recordNotificationCreated(db, notification, {
         to,
-        body: `[Template: ${templateName}]`,
+        body: recordedText,
         providerMessageId: null,
         status: 'failed',
         error: String(error.response?.data?.error?.message || error.message || 'template send failed').slice(0, 500),
@@ -430,6 +453,12 @@ const sendTextMessage = async (to, body, options = {}) => {
     templateComponents = [],
     fallbackTemplateName = config.whatsapp.fallbackTemplateName,
     fallbackTemplateLanguage = config.whatsapp.fallbackTemplateLanguage || 'en',
+    fallbackTemplateLocales = config.whatsapp.fallbackTemplateLocales || [],
+    // Sends that record themselves (resends) have no `notification`, so they
+    // ask for the configured template, and name its reader, explicitly.
+    useFallbackTemplate = Boolean(notification),
+    userId = notification?.userId,
+    locale = null,
     resolveLastInboundAt = windowTracker.resolveLastInboundAt,
     signal: callerSignal = null,
     correlationId: providedCorrelationId = null,
@@ -447,23 +476,39 @@ const sendTextMessage = async (to, body, options = {}) => {
   // the caller enforces it, or when a template is available to fall back to:
   // an explicit templateName, or — for outbound notifications — the configured
   // generic fallback template. The last inbound time comes from Redis (written
-  // on every inbound message) or the caller's lastCustomerInteractionAt,
-  // whichever is later.
+  // on every inbound message), the notified user's row, or the caller's
+  // lastCustomerInteractionAt, whichever is latest.
   const fallbackTemplate = templateName
     ? { name: templateName, language: templateLanguage, components: templateComponents }
-    : (notification && fallbackTemplateName
-      ? { name: fallbackTemplateName, language: fallbackTemplateLanguage, components: buildFallbackTemplateComponents(body) }
+    : (useFallbackTemplate && fallbackTemplateName
+      ? { name: fallbackTemplateName, components: buildFallbackTemplateComponents(body) }
       : null);
-  const lastInboundAt = enforceWindow || fallbackTemplate
-    ? await resolveLastInboundAt(to, lastCustomerInteractionAt)
+  const delivery = enforceWindow || fallbackTemplate
+    ? await windowTracker.selectDeliveryMode(notification?.userId, Date.now(), {
+      phoneNumber: to,
+      lastInboundAt: lastCustomerInteractionAt,
+      prisma: prismaClient || prisma,
+      resolveLastInboundAt,
+    })
     : null;
-  if ((enforceWindow || fallbackTemplate) && !isWithinConversationWindow(lastInboundAt)) {
+  if (delivery?.mode === windowTracker.DELIVERY_MODE.TEMPLATE_REQUIRED) {
+    const { lastInboundAt } = delivery;
     if (fallbackTemplate) {
-      const data = await sendTemplateMessage(to, fallbackTemplate.name, fallbackTemplate.language, fallbackTemplate.components, options);
+      // An explicit templateName keeps its caller's language: the approved
+      // locales are only known for the configured template.
+      const language = fallbackTemplate.language || await resolveFallbackTemplateLanguage({
+        db: prismaClient || prisma,
+        userId,
+        locale,
+        approvedLocales: fallbackTemplateLocales,
+        defaultLanguage: fallbackTemplateLanguage,
+      });
+      const data = await sendTemplateMessage(to, fallbackTemplate.name, language, fallbackTemplate.components, options);
       const providerMessageId = data?.messages?.[0]?.id || null;
       const outcome = data ? 'accepted' : 'unknown';
-      logger.info('whatsapp_template_fallback', {
+      logger.warn('whatsapp_template_fallback', {
         template: fallbackTemplate.name,
+        language,
         outcome,
         providerMessageId,
         lastInboundKnown: Boolean(lastInboundAt),
@@ -895,17 +940,12 @@ const resendFailedNotification = async ({
   // applies: with a configured fallback template a closed window sends the
   // template; without one the send is refused instead of being rejected by
   // Meta.
-  const fallbackTemplateName = config.whatsapp.fallbackTemplateName;
   const options = {
     prisma: db,
     correlationId: `${original.referenceType}:${original.referenceId || original.id}`,
-    ...(fallbackTemplateName
-      ? {
-        templateName: fallbackTemplateName,
-        templateLanguage: config.whatsapp.fallbackTemplateLanguage || 'en',
-        templateComponents: buildFallbackTemplateComponents(original.body),
-      }
-      : { enforceWindow: true }),
+    enforceWindow: true,
+    useFallbackTemplate: true,
+    userId: original.userId,
     ...sendOptions,
   };
 

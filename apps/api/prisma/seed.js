@@ -1,11 +1,11 @@
 /**
  * Prisma seed — demo data for local dev / admin dashboard.
  *
- * Run:  npx prisma db seed
- *       (or)  node prisma/seed.js
+ * Run:  npm run db:seed --workspace=apps/api
+ *       (or)  node prisma/seed.js — reads apps/api/.env
  *
  * Idempotent: every User is upserted on phoneNumber; Wallets are upserted on
- * (userId, chain); Transactions and KycProfiles are only created when the
+ * (userId, chain, network), the schema's unique key; Transactions and KycProfiles are only created when the
  * parent user was just inserted so that re-runs don't duplicate child rows.
  *
  * Keys / hashes are clearly fake ("G…DEMO…" Stellar-style public keys and
@@ -14,11 +14,15 @@
 
 'use strict';
 
+const path = require('node:path');
+
+require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
+
 const { PrismaClient } = require('@prisma/client');
 const { PrismaPg } = require('@prisma/adapter-pg');
 
 if (!process.env.DATABASE_URL) {
-  throw new Error('DATABASE_URL must be set. Use your Neon PostgreSQL connection string.');
+  throw new Error('DATABASE_URL must be set (apps/api/.env). `npm run setup:local` creates it for the local docker-compose database.');
 }
 
 const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL });
@@ -235,11 +239,13 @@ async function upsertUser(def) {
 }
 
 /**
- * Upsert a wallet on the (userId, chain) unique constraint.
+ * Upsert a wallet on the schema's (userId, chain, network) unique constraint.
+ * Seeded wallets are always testnet.
  */
 async function upsertWallet(userId, w) {
+  const network = w.network || 'testnet';
   await prisma.wallet.upsert({
-    where: { userId_chain: { userId, chain: w.chain } },
+    where: { userId_chain_network: { userId, chain: w.chain, network } },
     update: {}, // don't overwrite — keep any real keys that dev has set
     create: {
       userId,
@@ -247,7 +253,7 @@ async function upsertWallet(userId, w) {
       publicKey: w.publicKey,
       encryptedSecretKey: w.encryptedSecretKey,
       funded: w.funded,
-      network: w.network,
+      network,
     },
   });
 }

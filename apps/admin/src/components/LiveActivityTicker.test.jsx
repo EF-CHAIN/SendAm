@@ -5,24 +5,37 @@ import { getWebSocketManager } from '@/lib/websocket';
 
 vi.mock('@/lib/websocket', () => {
   const listeners = new Map();
+  const stateListeners = new Set();
+  let state = 'disconnected';
+  const manager = {
+    connect: vi.fn(),
+    on: vi.fn((event, cb) => {
+      if (!listeners.has(event)) listeners.set(event, new Set());
+      listeners.get(event).add(cb);
+      return () => listeners.get(event)?.delete(cb);
+    }),
+    onStateChange: vi.fn((cb) => {
+      stateListeners.add(cb);
+      cb(state);
+      return () => stateListeners.delete(cb);
+    }),
+    setState: (nextState) => {
+      state = nextState;
+      stateListeners.forEach((cb) => cb(state));
+    },
+    emit: (event, data) => {
+      listeners.get(event)?.forEach((cb) => cb(data));
+    },
+  };
   return {
-    getWebSocketManager: vi.fn(() => ({
-      connect: vi.fn(),
-      on: vi.fn((event, cb) => {
-        if (!listeners.has(event)) listeners.set(event, new Set());
-        listeners.get(event).add(cb);
-        return () => listeners.get(event)?.delete(cb);
-      }),
-      emit: (event, data) => {
-        listeners.get(event)?.forEach((cb) => cb(data));
-      },
-    })),
+    getWebSocketManager: vi.fn(() => manager),
   };
 });
 
 describe('LiveActivityTicker Component', () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    getWebSocketManager().setState('disconnected');
   });
 
   afterEach(() => {
@@ -30,15 +43,41 @@ describe('LiveActivityTicker Component', () => {
     vi.clearAllMocks();
   });
 
-  it('renders heading, initial items, and flashing pulse dot', () => {
-    render(<LiveActivityTicker simulateIntervalMs={0} />);
+  it('starts empty, shows Not connected by default, and adds no simulated entries over time', () => {
+    render(<LiveActivityTicker />);
 
     expect(screen.getByRole('heading', { level: 2, name: /live activity/i })).toBeInTheDocument();
-    expect(screen.getByTestId('ticker-status-live')).toHaveTextContent('Live');
+    expect(screen.getByTestId('ticker-status-disconnected')).toHaveTextContent('Not connected');
+    expect(screen.queryByTestId('ticker-status-live')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /pause live transaction stream/i })).toBeInTheDocument();
+    expect(screen.queryAllByTestId('live-activity-item')).toHaveLength(0);
+    expect(screen.getByText('No live activity yet')).toBeInTheDocument();
 
-    const items = screen.getAllByTestId('live-activity-item');
-    expect(items.length).toBeGreaterThan(0);
+    act(() => {
+      vi.advanceTimersByTime(12000);
+    });
+
+    expect(screen.queryAllByTestId('live-activity-item')).toHaveLength(0);
+  });
+
+  it('shows the Live badge only when WebSocket reports connected', () => {
+    const ws = getWebSocketManager();
+    render(<LiveActivityTicker />);
+
+    expect(screen.getByTestId('ticker-status-disconnected')).toHaveTextContent('Not connected');
+
+    act(() => {
+      ws.setState('connected');
+    });
+
+    expect(screen.getByTestId('ticker-status-live')).toHaveTextContent('Live');
+    expect(screen.queryByTestId('ticker-status-disconnected')).not.toBeInTheDocument();
+
+    act(() => {
+      ws.setState('reconnecting');
+    });
+
+    expect(screen.getByTestId('ticker-status-disconnected')).toHaveTextContent('Not connected');
   });
 
   it('renders with custom initialItems', () => {
@@ -145,7 +184,7 @@ describe('LiveActivityTicker Component', () => {
     const resumeBtn = screen.getByRole('button', { name: /resume live transaction stream/i });
     fireEvent.click(resumeBtn);
 
-    expect(screen.getByTestId('ticker-status-live')).toHaveTextContent('Live');
+    expect(screen.queryByTestId('ticker-status-paused')).not.toBeInTheDocument();
 
     // Advance time after resuming
     act(() => {

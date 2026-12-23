@@ -28,7 +28,35 @@ const STATES = Object.freeze({
 });
 
 const SESSION_TTL_SECONDS = 10 * 60; // 10 minutes
+const DEFAULT_INACTIVITY_TTL_SECONDS = 15 * 60; // 15 minutes configurable inactivity timeout
 const EXPIRED_ARCHIVE_TTL_SECONDS = 30 * 60; // 30 minutes archive for resume prompt
+
+const ESCAPE_KEYWORDS = Object.freeze(['cancel', 'menu', 'balance', 'help']);
+const CANCEL_ESCAPE_KEYWORDS = new Set(['cancel', 'annuler']);
+const PASSTHROUGH_ESCAPE_KEYWORDS = new Set(['menu', 'balance', 'help']);
+
+const resolveInactivityTtlSeconds = (override) => {
+  const raw = override ?? config.whatsapp?.fsmInactivityTtlSeconds ?? process.env.FSM_INACTIVITY_TTL_SECONDS;
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_INACTIVITY_TTL_SECONDS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_INACTIVITY_TTL_SECONDS;
+};
+
+const isEscapeKeyword = (text) => {
+  const lower = String(text || '').trim().toLowerCase();
+  return CANCEL_ESCAPE_KEYWORDS.has(lower) || PASSTHROUGH_ESCAPE_KEYWORDS.has(lower);
+};
+
+const isSessionInactive = (session, { now = Date.now(), inactivityTtlSeconds } = {}) => {
+  if (!session || session.state === STATES.IDLE) return false;
+  const ttlSec = resolveInactivityTtlSeconds(inactivityTtlSeconds);
+  const updatedMs = session.updatedAt ? new Date(session.updatedAt).getTime() : NaN;
+  if (Number.isFinite(updatedMs) && (now - updatedMs) > ttlSec * 1000) {
+    return true;
+  }
+  const expireMs = session.expiresAt ? new Date(session.expiresAt).getTime() : NaN;
+  return Number.isFinite(expireMs) && expireMs < now;
+};
 
 const KEY_PREFIX = 'whatsapp:fsm:session:';
 const EXPIRED_KEY_PREFIX = 'whatsapp:fsm:expired:';
@@ -120,7 +148,7 @@ const saveSession = async (phoneNumber, sessionData, { redis: injectedRedis, ttl
  * Retrieves the active session for a phone number.
  * Checks for expiration and archives expired sessions for informative resume prompts.
  */
-const getSession = async (phoneNumber, { redis: injectedRedis, now = Date.now() } = {}) => {
+const getSession = async (phoneNumber, { redis: injectedRedis, now = Date.now(), inactivityTtlSeconds } = {}) => {
   const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
   const key = getSessionKey(canonicalPhone);
   const redis = getActiveRedis(injectedRedis);
@@ -137,7 +165,9 @@ const getSession = async (phoneNumber, { redis: injectedRedis, now = Date.now() 
 
   if (!raw && memorySessionStore.has(key)) {
     const mem = memorySessionStore.get(key);
-    if (mem.expiresAtMs < now) {
+    const inactive = mem.expiresAtMs < now
+      || isSessionInactive(mem.data, { now, inactivityTtlSeconds });
+    if (inactive) {
       memorySessionStore.delete(key);
       // Archive expired session
       memoryExpiredStore.set(getExpiredKey(canonicalPhone), {
@@ -181,7 +211,7 @@ const getSession = async (phoneNumber, { redis: injectedRedis, now = Date.now() 
     const session = JSON.parse(raw);
     const expireTime = new Date(session.expiresAt).getTime();
 
-    if (expireTime < now) {
+    if (expireTime < now || isSessionInactive(session, { now, inactivityTtlSeconds })) {
       // Session has expired
       await clearSession(canonicalPhone, { redis, archiveExpired: true, expiredSession: session });
       return {
@@ -405,14 +435,39 @@ const handleFsmMessage = async (
     redis,
     user,
     locale = 'en',
+    now = Date.now(),
+    inactivityTtlSeconds,
     onComplete,
     onCancel,
+    onEscape,
     onRequestQuote,
   } = {}
 ) => {
   const trimmed = String(text || '').trim();
   const lower = trimmed.toLowerCase();
-  const session = await getSession(phoneNumber, { redis });
+  const session = await getSession(phoneNumber, { redis, now, inactivityTtlSeconds });
+
+  // 0. Global escape keywords (cancel, menu, balance, help) work from EVERY state
+  //    and cleanly wipe any partial draft or expired-session archive.
+  if (PASSTHROUGH_ESCAPE_KEYWORDS.has(lower)) {
+    const hadContext = session.state !== STATES.IDLE || Boolean(session.expired && session.previousSession);
+    if (hadContext) {
+      await clearSession(phoneNumber, { redis });
+      await clearExpiredArchive(phoneNumber, { redis });
+      if (typeof onEscape === 'function') {
+        await onEscape({ keyword: lower, session });
+      } else if (typeof onCancel === 'function') {
+        await onCancel(session);
+      }
+    }
+    return {
+      handled: false,
+      escaped: hadContext,
+      escapeKeyword: lower,
+      state: STATES.IDLE,
+      session: null,
+    };
+  }
 
   // 1. Check for expired session needing a resume prompt
   if (session.expired && session.previousSession) {
@@ -438,7 +493,7 @@ const handleFsmMessage = async (
     } else if (['no', 'non', 'cancel', 'annuler', 'n'].includes(lower)) {
       await clearExpiredArchive(phoneNumber, { redis });
       await notify(phoneNumber, t('fsm_resume_declined', {}, locale));
-      return { handled: true, state: STATES.IDLE, session: null };
+      return { handled: true, escaped: true, escapeKeyword: lower, state: STATES.IDLE, session: null };
     } else {
       // Informative resume prompt
       await notify(phoneNumber, getResumePrompt(session.previousSession, locale));
@@ -446,14 +501,15 @@ const handleFsmMessage = async (
     }
   }
 
-  // 2. Cancellation at any state
+  // 2. Cancellation at any active state
   if (session.state !== STATES.IDLE && ['cancel', 'no', 'stop', 'annuler'].includes(lower)) {
     await clearSession(phoneNumber, { redis });
+    await clearExpiredArchive(phoneNumber, { redis });
     if (typeof onCancel === 'function') {
       await onCancel(session);
     }
     await notify(phoneNumber, t('fsm_cancelled', {}, locale));
-    return { handled: true, state: STATES.IDLE, session: null };
+    return { handled: true, escaped: true, escapeKeyword: lower, state: STATES.IDLE, session: null };
   }
 
   // 3. State-specific processing
@@ -539,9 +595,14 @@ const handleFsmMessage = async (
 module.exports = {
   STATES,
   SESSION_TTL_SECONDS,
+  DEFAULT_INACTIVITY_TTL_SECONDS,
+  ESCAPE_KEYWORDS,
+  isEscapeKeyword,
+  isSessionInactive,
   saveSession,
   getSession,
   clearSession,
+  clearExpiredArchive,
   transition,
   resumeSession,
   getResumePrompt,

@@ -169,4 +169,67 @@ describe("PaymentStateMachine Engine", () => {
     sm.transition(PaymentEvent.RESET);
     expect(listener).toHaveBeenCalledTimes(1);
   });
+
+  it("populates structured fee & FX breakdown quotePreview with countdown and blocks confirmation after expiry (#1186)", () => {
+    let fakeNow = 1_700_000_000_000;
+    const timedSm = new PaymentStateMachine({}, { now: () => fakeNow, quoteTtlMs: 30_000 });
+
+    timedSm.transition(PaymentEvent.START_VOICE_COMMAND);
+    timedSm.transition(PaymentEvent.VOICE_PARSED, {
+      text: "Send 100 USD to Ada",
+      targetCurrency: "NGN",
+    });
+
+    expect(timedSm.getState()).toBe(PaymentState.RATE_QUOTED);
+    const ctx = timedSm.getContext();
+    expect(ctx.quotePreview).toMatchObject({
+      sendAmount: 100,
+      sendAsset: "USD",
+      fxRate: 1.0,
+      fee: 1,
+      receiveAmount: 99,
+      targetCurrency: "NGN",
+      recipient: "Ada",
+      expiresAtMs: fakeNow + 30_000,
+    });
+
+    const beforeExpiry = timedSm.getQuoteCountdown(fakeNow + 10_000);
+    expect(beforeExpiry).toEqual({
+      expired: false,
+      remainingSeconds: 20,
+      label: "Expires in 20s",
+      confirmDisabled: false,
+    });
+
+    // Advance past quote TTL: countdown locks Confirm and state machine refuses confirmation
+    fakeNow += 31_000;
+    expect(timedSm.isQuoteExpired()).toBe(true);
+    expect(timedSm.getQuoteCountdown().confirmDisabled).toBe(true);
+
+    timedSm.transition(PaymentEvent.SUBMIT_PIN);
+    expect(timedSm.getState()).toBe(PaymentState.ERROR);
+    expect(timedSm.getContext().quoteExpired).toBe(true);
+    expect(timedSm.getContext().errorMessage).toContain("Quote expired");
+  });
+
+  it("supports explicit expireQuoteIfNeeded transition when quote TTL elapses (#1186)", () => {
+    let fakeNow = 1_700_000_000_000;
+    const timedSm = new PaymentStateMachine({}, { now: () => fakeNow, quoteTtlMs: 15_000 });
+
+    timedSm.transition(PaymentEvent.QUOTE_GENERATED, {
+      amount: 50,
+      asset: "USDC",
+      estimatedRate: 1550,
+      targetCurrency: "NGN",
+      recipient: "Chinedu",
+    });
+
+    expect(timedSm.expireQuoteIfNeeded(fakeNow + 5_000)).toBeNull();
+    expect(timedSm.getState()).toBe(PaymentState.RATE_QUOTED);
+
+    const expiredTransition = timedSm.expireQuoteIfNeeded(fakeNow + 16_000);
+    expect(expiredTransition.event).toBe(PaymentEvent.QUOTE_EXPIRED);
+    expect(timedSm.getState()).toBe(PaymentState.ERROR);
+    expect(timedSm.getContext().quoteExpired).toBe(true);
+  });
 });

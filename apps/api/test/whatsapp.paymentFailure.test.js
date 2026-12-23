@@ -43,6 +43,10 @@ const PHONE = '+2348000001267';
 const DESTINATION = 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7';
 
 const PIN_NOTICE = /PIN entered|Code PIN saisi/;
+const PIN_NOTICE_PREFIXES = ['en', 'fr', 'es'].map(
+  (locale) => catalog[locale].pin_security_notice.split('{masked}')[0],
+);
+const isPinNotice = (body) => PIN_NOTICE_PREFIXES.some((prefix) => body.startsWith(prefix));
 
 const coded = (code, message = code) => Object.assign(new Error(message), { code });
 const horizon = (transaction, operations) => Object.assign(new Error('Request failed with status code 400'), {
@@ -113,7 +117,7 @@ beforeEach(async () => {
   };
   options = {
     // The security notice sent for every PIN is not the reply under test.
-    notify: async (_to, body) => { if (!PIN_NOTICE.test(body)) replies.push(body); },
+    notify: async (_to, body) => { if (!isPinNotice(body)) replies.push(body); },
     prisma: {
       user: {
         findUnique: async () => ({ ...user }),
@@ -180,7 +184,7 @@ describe('payment failure after the PIN (#1267)', () => {
     executePayment = async () => { throw EXPECTED_FAILURES[0][1]; };
     const { notify } = options;
     options.notify = async (_to, body) => {
-      if (!PIN_NOTICE.test(body)) throw new Error('Meta is down');
+      if (!isPinNotice(body)) throw new Error('Meta is down');
     };
     await assert.rejects(send('1234'), /Meta is down/);
     options.notify = notify;

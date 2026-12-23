@@ -99,6 +99,7 @@ reached from this registry.
 | [Customer Identity Migration & Rollback Plan](../IDENTITY_MIGRATION_PLAN.md) | Pre-migration validation, cutover, verification and rollback for canonical customer identity. |
 | [Tabletop Exercise: Payment Outage & Duplicate Payment](drills/2026-08-29-tabletop-payment.md) | Drill record exercising the payment outage and duplicate payment runbooks. |
 | [Tabletop Exercise: Key Management & Credential Compromise](drills/2026-08-29-tabletop-key-management.md) | Drill record exercising the key management and credential compromise runbooks. |
+| [Tabletop Exercise Template: Stellar Horizon Outage & KMS Throttling](drills/tabletop-horizon-outage-kms-throttling.md) | Tabletop drill template for coordinated Horizon settlement outage and KMS throttling response. |
 
 This index is checked by `apps/api/test/runbookRegistry.test.js`, which fails
 when a link target is missing or when a runbook/drill document is not listed
@@ -106,15 +107,16 @@ here.
 
 ## Drill schedule
 
-| Drill | Frequency | Owner | Last run | Next due |
-|-------|-----------|-------|----------|----------|
-| [Payment outage tabletop](drills/2026-08-29-tabletop-payment.md) | Quarterly | Payments lead | 2026-08-29 | 2026-11-29 |
-| [Key-management tabletop](drills/2026-08-29-tabletop-key-management.md) | Quarterly | Security lead | 2026-08-29 | 2026-11-29 |
-| Database restore drill | Monthly (automated) | Engineering lead | 2026-08-29 | 2026-09-29 |
-| Queue failure tabletop | Semi-annual | Engineering lead | 2026-08-29 | 2027-02-29 |
-| Provider outage tabletop | Semi-annual | Provider owner | 2026-08-29 | 2027-02-29 |
-| Credential compromise tabletop | Semi-annual | Security lead | 2026-08-29 | 2027-02-29 |
+| Drill | Frequency | Owner | Last run | Next due | Status |
+|-------|-----------|-------|----------|----------|--------|
+| [Payment outage tabletop](drills/2026-08-29-tabletop-payment.md) | Quarterly | Payments lead | 2026-08-29 | 2026-11-29 | Overdue |
+| [Key-management tabletop](drills/2026-08-29-tabletop-key-management.md) | Quarterly | Security lead | 2026-08-29 | 2026-11-29 | Overdue |
+| Database restore drill | Weekly (automated, cron `17 9 * * 1`) | Engineering lead | 2026-12-15 | 2026-12-21 | Failing ([latest run](https://github.com/EF-CHAIN/SendAm/actions/runs/49480558691)) |
+| Queue failure tabletop | Semi-annual | Engineering lead | 2026-08-29 | 2027-02-28 | Scheduled |
+| Provider outage tabletop | Semi-annual | Provider owner | 2026-08-29 | 2027-02-28 | Scheduled |
+| Credential compromise tabletop | Semi-annual | Security lead | 2026-08-29 | 2027-02-28 | Scheduled |
+| [Horizon outage & KMS throttling tabletop](drills/tabletop-horizon-outage-kms-throttling.md) | Quarterly | Payments lead / Security lead | Not yet run | To be scheduled | Template ready |
 
 ---
 
-*Last updated: 2026-09-30. Policy version: runbook-registry-v1.*
+*Last updated: 2026-12-20. Policy version: runbook-registry-v1.*

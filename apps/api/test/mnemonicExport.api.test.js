@@ -707,3 +707,124 @@ test('a mnemonic-derived wallet exports a phrase that really does derive it', ()
     'a phrase that does not derive the wallet must be refused',
   );
 });
+
+// ── Step-up expiry, device binding, cache headers & rejection audits (#1380) ──
+
+test('all mnemonic export endpoints enforce Cache-Control: no-store and Pragma: no-cache headers', async () => {
+  await withServer(async (base) => {
+    const reqRes = await post(base, '/api/wallet/export/request', {}, 'token-user-1');
+    assert.equal(reqRes.status, 201);
+    assert.match(reqRes.headers.get('cache-control') || '', /no-store/);
+    assert.equal(reqRes.headers.get('pragma'), 'no-cache');
+
+    const { data } = await reqRes.json();
+    const code = whatsappSends[whatsappSends.length - 1].body.match(/\b(\d{6})\b/)[1];
+
+    const verifyRes = await post(base, '/api/wallet/export/verify', { grantId: data.grantId, code, pin: '1234' }, 'token-user-1');
+    assert.equal(verifyRes.status, 200);
+    assert.match(verifyRes.headers.get('cache-control') || '', /no-store/);
+    assert.equal(verifyRes.headers.get('pragma'), 'no-cache');
+
+    const claimRes = await post(base, '/api/wallet/export/claim', { grantId: data.grantId }, 'token-user-1');
+    assert.equal(claimRes.status, 200);
+    assert.match(claimRes.headers.get('cache-control') || '', /no-store/);
+    assert.equal(claimRes.headers.get('pragma'), 'no-cache');
+
+    // Replay error response must also carry no-store + Pragma: no-cache and emit audit entry
+    const replayRes = await post(base, '/api/wallet/export/claim', { grantId: data.grantId }, 'token-user-1');
+    assert.equal(replayRes.status, 409);
+    assert.match(replayRes.headers.get('cache-control') || '', /no-store/);
+    assert.equal(replayRes.headers.get('pragma'), 'no-cache');
+
+    const replayAudit = auditLog.find(
+      (e) => e.action === 'wallet.export.rejected' && e.metadata?.reason === mnemonicService.EXPORT_ERROR_CODES.GRANT_CONSUMED,
+    );
+    assert.ok(replayAudit, 'replayed claim must emit an immutable rejection audit log');
+    assert.equal(replayAudit.metadata.grantId, data.grantId);
+  });
+});
+
+test('device binding rejects verify and claim attempts from a different device and audits the attempt', async () => {
+  const postWithDevice = (base, route, body, deviceId) => fetch(`${base}${route}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: 'Bearer token-user-1',
+      'x-device-id': deviceId,
+    },
+    body: JSON.stringify(body || {}),
+  });
+
+  await withServer(async (base) => {
+    const reqRes = await postWithDevice(base, '/api/wallet/export/request', {}, 'device-alpha');
+    assert.equal(reqRes.status, 201);
+    const { data } = await reqRes.json();
+    const code = whatsappSends[whatsappSends.length - 1].body.match(/\b(\d{6})\b/)[1];
+
+    // Different device cannot verify
+    const wrongVerify = await postWithDevice(
+      base,
+      '/api/wallet/export/verify',
+      { grantId: data.grantId, code, pin: '1234' },
+      'device-rogue',
+    );
+    assert.equal(wrongVerify.status, 403);
+    const wrongVerifyBody = await wrongVerify.json();
+    assert.equal(wrongVerifyBody.error?.details?.code, 'device_mismatch');
+
+    // Original device verifies cleanly
+    const okVerify = await postWithDevice(
+      base,
+      '/api/wallet/export/verify',
+      { grantId: data.grantId, code, pin: '1234' },
+      'device-alpha',
+    );
+    assert.equal(okVerify.status, 200);
+
+    // Different device cannot claim the authorized grant
+    const wrongClaim = await postWithDevice(
+      base,
+      '/api/wallet/export/claim',
+      { grantId: data.grantId },
+      'device-rogue',
+    );
+    assert.equal(wrongClaim.status, 403);
+    assert.equal(grants[0].status, mnemonicService.GRANT_STATUS.AUTHORIZED, 'grant remains unconsumed');
+
+    const deviceAudits = auditLog.filter(
+      (e) => e.action === 'wallet.export.rejected' && e.metadata?.reason === 'device_mismatch',
+    );
+    assert.equal(deviceAudits.length, 2);
+
+    // Original device claims once successfully
+    const okClaim = await postWithDevice(
+      base,
+      '/api/wallet/export/claim',
+      { grantId: data.grantId },
+      'device-alpha',
+    );
+    assert.equal(okClaim.status, 200);
+  });
+});
+
+test('short-lived step-up claim window expires independently of challengeExpiresAt and emits audit log', async () => {
+  await withServer(async (base) => {
+    const { grantId } = await authorizeGrant(base);
+
+    // Keep challengeExpiresAt well in the future, but age authorizedAt past the 2m step-up claim TTL
+    grants[0].challengeExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    grants[0].authorizedAt = new Date(Date.now() - 5 * 60 * 1000);
+
+    const res = await post(base, '/api/wallet/export/claim', { grantId }, 'token-user-1');
+    assert.equal(res.status, 410);
+    assert.match(res.headers.get('cache-control') || '', /no-store/);
+    assert.equal(res.headers.get('pragma'), 'no-cache');
+    assert.equal(grants[0].status, mnemonicService.GRANT_STATUS.EXPIRED);
+
+    const expiredAudit = auditLog.find(
+      (e) => e.action === 'wallet.export.rejected' && e.metadata?.reason === 'step_up_expired',
+    );
+    assert.ok(expiredAudit, 'step-up expiry must emit an immutable rejection audit log');
+    assert.equal(expiredAudit.metadata.grantId, grantId);
+  });
+});

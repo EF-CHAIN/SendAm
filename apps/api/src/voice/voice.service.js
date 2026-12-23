@@ -8,7 +8,91 @@ const { ProviderSkippedError } = require('../compliance/providerErrors');
 const { outboundHeaders } = require('../observability/context');
 const { t } = require('../i18n/messages');
 const { verifyVoiceCommand, enrollVoiceProfile } = require('./speakerVerification');
-const { transcribeVoiceWithFallback, transcribeWithWhisper } = require('./whisperFallback.service');
+const {
+  DEFAULT_MIN_CONFIDENCE,
+  transcribeVoiceWithFallback,
+  transcribeWithWhisper,
+} = require('./whisperFallback.service');
+
+const LOW_CONFIDENCE_RETRY_PROMPT = (
+  "I couldn't clearly understand your voice note because of background noise or low audio clarity. "
+  + 'Please record your message again in a quieter space or type it out so we do not misread the amount.'
+);
+
+/**
+ * Extracts amount, optional currency/asset, and recipient from a voice payment
+ * transcript for explicit confirmation readback before PIN entry.
+ */
+const extractPaymentSummary = (transcript) => {
+  const cleaned = String(transcript || '').trim();
+  if (!cleaned) return null;
+
+  const match = cleaned.match(
+    /^(?:please\s+)?(?:send|pay|transfer|dash)\s+([\d,]+(?:\.\d+)?)\s*(?:([a-zA-Z]{2,10})\s+)?(?:to\s+)?(.+?)[.!?]*$/i
+  );
+  if (!match) return null;
+
+  const amount = match[1].replace(/,/g, '');
+  const asset = match[2] ? match[2].toUpperCase() : null;
+  const recipient = match[3] ? match[3].trim() : null;
+  if (!amount || !recipient) return null;
+
+  return { amount, asset, recipient };
+};
+
+/**
+ * Formats an explicit confirmation readback echoing the heard transcript and
+ * parsed amount + recipient so the user can verify before entering their PIN.
+ */
+const formatTranscriptReadback = (transcript, parsed = extractPaymentSummary(transcript)) => {
+  const cleaned = String(transcript || '').trim();
+  if (parsed) {
+    const amountDisplay = parsed.asset ? `${parsed.amount} ${parsed.asset}` : parsed.amount;
+    return (
+      `I heard: "${cleaned}"\n`
+      + `Amount: ${amountDisplay}\n`
+      + `Recipient: ${parsed.recipient}\n`
+      + 'Please confirm these details with your PIN before sending, or reply "cancel" to abort.'
+    );
+  }
+  return `I heard: "${cleaned}". Please confirm before proceeding, or reply "cancel" to abort.`;
+};
+
+/**
+ * Guards voice transcription results against low-confidence / empty output.
+ * Returns a polite retry prompt when confidence falls below `minConfidence`,
+ * or an explicit confirmation readback when accepted.
+ */
+const evaluateTranscriptGuard = (
+  { transcript = '', confidence = null, belowThreshold = false } = {},
+  { minConfidence = config.voice?.minTranscriptConfidence ?? DEFAULT_MIN_CONFIDENCE } = {}
+) => {
+  const cleaned = String(transcript || '').trim();
+  const numericConf = confidence !== null && confidence !== undefined ? Number(confidence) : null;
+  const failsConfidence = belowThreshold
+    || !cleaned
+    || (numericConf !== null && Number.isFinite(numericConf) && numericConf < minConfidence);
+
+  if (failsConfidence) {
+    return {
+      accepted: false,
+      reason: !cleaned ? 'empty_transcript' : 'low_confidence',
+      confidence: numericConf,
+      minConfidence,
+      retryPrompt: LOW_CONFIDENCE_RETRY_PROMPT,
+    };
+  }
+
+  const parsed = extractPaymentSummary(cleaned);
+  return {
+    accepted: true,
+    transcript: cleaned,
+    confidence: numericConf,
+    minConfidence,
+    parsed,
+    readback: formatTranscriptReadback(cleaned, parsed),
+  };
+};
 
 const transcribeWithDeepgram = async (audioBuffer) => {
   if (!config.voice.deepgramApiKey) {
@@ -28,7 +112,11 @@ const transcribeWithDeepgram = async (audioBuffer) => {
     }
   );
 
-  return response.data?.results?.channels?.[0]?.alternatives?.[0]?.transcript || '';
+  const alt = response.data?.results?.channels?.[0]?.alternatives?.[0];
+  return {
+    transcript: alt?.transcript || '',
+    confidence: alt?.confidence ?? null,
+  };
 };
 
 const downloadWhatsAppMedia = async (mediaId) => {
@@ -55,6 +143,112 @@ const VERIFICATION_FAILURE_KEYS = {
   anti_spoofing_failed: 'voice_failed_spoofing',
   below_threshold: 'voice_failed_mismatch',
   embedding_mismatch: 'voice_failed_profile',
+};
+
+/**
+ * Everything that happens to a voice note once it has a transcript: the
+ * confidence guard, the VoiceCommand update, the readback and the hand-off to
+ * the assistant pipeline. Shared by the WhatsApp path (after download, speaker
+ * verification and transcription) and the chat simulator (#1281), which
+ * supplies the transcript directly.
+ *
+ * `transcription` is `{ transcript, confidence, belowThreshold }` as returned
+ * by `transcribeVoiceWithFallback`; a bare `transcript` string is accepted too.
+ * `notify(phoneNumber, text)` sends a reply. `pipelineOptions` is passed to
+ * `processMessage` as its options argument when given (the simulator passes
+ * its own `notify` so replies come back inline).
+ *
+ * Returns `{ status, transcript, reason }` where status is `transcribed` or
+ * `low_confidence`.
+ */
+const processVoiceTranscript = async ({
+  phoneNumber,
+  whatsappName,
+  transcript,
+  transcription,
+  voiceCommandId,
+  notify,
+  pipelineOptions,
+  minConfidence = config.voice?.minTranscriptConfidence ?? DEFAULT_MIN_CONFIDENCE,
+  deps = {},
+}) => {
+  const db = deps.prisma || prisma;
+  const pipeline = deps.processMessage || processMessage;
+  const heard = transcription || { transcript };
+
+  const guard = evaluateTranscriptGuard(heard, { minConfidence });
+  if (!guard.accepted) {
+    await db.voiceCommand.update({
+      where: { id: voiceCommandId },
+      data: {
+        transcript: heard.transcript || null,
+        status: 'low_confidence',
+        error: `Transcription rejected (${guard.reason}; confidence=${guard.confidence ?? 'unknown'}, min=${minConfidence})`,
+      },
+    });
+    await notify(phoneNumber, guard.retryPrompt);
+    return { status: 'low_confidence', transcript: heard.transcript || '', reason: guard.reason };
+  }
+
+  await db.voiceCommand.update({
+    where: { id: voiceCommandId },
+    data: { transcript: guard.transcript, status: 'transcribed' },
+  });
+
+  // Always echo exact heard amount + recipient for explicit PIN confirmation
+  await notify(phoneNumber, guard.readback);
+
+  if (pipelineOptions) {
+    await pipeline(phoneNumber, whatsappName, guard.transcript, pipelineOptions);
+  } else {
+    await pipeline(phoneNumber, whatsappName, guard.transcript);
+  }
+  return { status: 'transcribed', transcript: guard.transcript, reason: null };
+};
+
+// Steps the simulator skips: it has no audio to download or verify.
+const SIM_SKIPPED_STEPS = Object.freeze(['media_download', 'speaker_verification']);
+
+/**
+ * Chat-simulator entry point (#1281): records a VoiceCommand with
+ * `metadata.source = 'sim'`, skips media download and speaker verification,
+ * then runs the transcript through `processVoiceTranscript`.
+ */
+const processSimVoiceNote = async ({ phoneNumber, whatsappName, transcript, notify, pipelineOptions, deps = {} }) => {
+  const db = deps.prisma || prisma;
+  const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
+  let user = await db.user.findUnique({ where: { phoneNumber: canonicalPhone } });
+  if (!user) user = await db.user.create({ data: { phoneNumber: canonicalPhone, whatsappName } });
+  const locale = user.locale || 'en';
+
+  const record = await db.voiceCommand.create({
+    data: {
+      userId: user.id,
+      phoneNumber: canonicalPhone,
+      status: 'queued',
+      metadata: { source: 'sim', skipped: [...SIM_SKIPPED_STEPS] },
+    },
+  });
+
+  await notify(canonicalPhone, t('voice_received', {}, locale));
+  try {
+    const result = await processVoiceTranscript({
+      phoneNumber: canonicalPhone,
+      whatsappName,
+      transcript,
+      voiceCommandId: record.id,
+      notify,
+      pipelineOptions,
+      deps,
+    });
+    return { voiceCommandId: record.id, source: 'sim', skipped: [...SIM_SKIPPED_STEPS], ...result };
+  } catch (error) {
+    await db.voiceCommand.update({
+      where: { id: record.id },
+      data: { status: 'failed', error: error.message },
+    });
+    throw error;
+  }
 };
 
 const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsappMessageId }) => {
@@ -111,17 +305,21 @@ const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsap
 
     await sendTextMessage(canonicalPhone, t('voice_verified', {}, locale), { notification: notificationMeta });
 
-    const { transcript } = await transcribeVoiceWithFallback(audio, {
+    const minConfidence = config.voice?.minTranscriptConfidence ?? DEFAULT_MIN_CONFIDENCE;
+    const transcription = await transcribeVoiceWithFallback(audio, {
       primaryTranscribe: transcribeWithDeepgram,
       fallbackTranscribe: transcribeWithWhisper,
+      minConfidence,
     });
 
-    await prisma.voiceCommand.update({
-      where: { id: record.id },
-      data: { transcript, status: 'transcribed' },
+    await processVoiceTranscript({
+      phoneNumber: canonicalPhone,
+      whatsappName,
+      transcription,
+      voiceCommandId: record.id,
+      minConfidence,
+      notify: (to, text) => sendTextMessage(to, text, { notification: notificationMeta }),
     });
-
-    await processMessage(canonicalPhone, whatsappName, transcript);
   } catch (error) {
     await prisma.voiceCommand.update({
       where: { id: record.id },
@@ -144,7 +342,15 @@ const deleteUserData = async (userId) => {
 };
 
 module.exports = {
+  DEFAULT_MIN_CONFIDENCE,
+  LOW_CONFIDENCE_RETRY_PROMPT,
+  extractPaymentSummary,
+  formatTranscriptReadback,
+  evaluateTranscriptGuard,
   processVoiceMessage,
+  processVoiceTranscript,
+  processSimVoiceNote,
+  SIM_SKIPPED_STEPS,
   deleteUserData,
   transcribeWithDeepgram,
   transcribeVoiceWithFallback,

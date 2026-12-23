@@ -9,7 +9,12 @@
  */
 
 const logger = require('../utils/logger');
-const { runVerificationExpirySweep } = require('../compliance/verification.expiry');
+const {
+  runVerificationExpirySweep,
+  resolveKycExpiry,
+  getKycReminderWindow,
+  hasRenewalReminderBeenSent,
+} = require('../compliance/verification.expiry');
 const config = require('../config/env');
 
 /** Default: run once every 6 hours. Override via VERIFICATION_EXPIRY_INTERVAL_MS. */
@@ -24,7 +29,7 @@ const startVerificationExpiryPoller = ({ intervalMs } = {}) => {
   const runSweep = async () => {
     try {
       const result = await runVerificationExpirySweep();
-      if (result.reminders > 0 || result.escalations > 0) {
+      if (result.reminders > 0 || result.escalations > 0 || result.expired > 0) {
         logger.info('verification_expiry_sweep_summary', result);
       }
     } catch (err) {
@@ -45,4 +50,13 @@ const startVerificationExpiryPoller = ({ intervalMs } = {}) => {
   };
 };
 
-module.exports = { startVerificationExpiryPoller };
+module.exports = {
+  startVerificationExpiryPoller,
+  runVerificationExpirySweep,
+  runVerificationExpiryJob: runVerificationExpirySweep,
+  resolveKycExpiry,
+  getKycExpiryDate: resolveKycExpiry,
+  getKycReminderWindow,
+  getRenewalReminderWindow: getKycReminderWindow,
+  hasRenewalReminderBeenSent,
+};

@@ -101,13 +101,14 @@ describe('CurrencyCalculator Component', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /view fee breakdown/i }));
 
-    // 100.00 sent − 1.00 service fee = 99.00 net; the network fee is covered
-    // by SendAm, so it never changes the sum.
+    // 100.00 sent − 1.00 example service fee = 99.00 net
     expect(screen.getByText('You send').nextSibling).toHaveTextContent('$100.00');
-    expect(screen.getByText(/sendam service fee \(1%\)/i).nextSibling).toHaveTextContent('−$1.00');
-    expect(screen.getByText(/stellar network fee/i).nextSibling).toHaveTextContent('<$0.0001');
+    const breakdownRegion = screen.getByRole('region', { name: /fee breakdown/i });
+    expect(breakdownRegion).toHaveTextContent('Example service fee (1%)');
+    expect(breakdownRegion).toHaveTextContent('−$1.00');
+    expect(screen.getByText('Stellar network base fee').nextSibling).toHaveTextContent('<$0.0001');
     expect(screen.getByText('Net send amount').nextSibling).toHaveTextContent('$99.00');
-    expect(screen.getByText('Guaranteed FX rate').nextSibling).toHaveTextContent(
+    expect(screen.getByText('Indicative rate').nextSibling).toHaveTextContent(
       `1 USD = ${EXCHANGE_RATES.USD.NGN.toLocaleString()} NGN`
     );
 
@@ -127,8 +128,28 @@ describe('CurrencyCalculator Component', () => {
     });
 
     expect(screen.getByText('You send').nextSibling).toHaveTextContent('$250.00');
-    expect(screen.getByText(/sendam service fee \(1%\)/i).nextSibling).toHaveTextContent('−$2.50');
+    expect(screen.getByRole('region', { name: /fee breakdown/i })).toHaveTextContent('−$2.50');
     expect(screen.getByText('Net send amount').nextSibling).toHaveTextContent('$247.50');
+  });
+
+  it('shows indicative rate disclaimers and omits guaranteed, locked, and flat-fee claims', () => {
+    const { container } = render(<CurrencyCalculator />);
+
+    // Visible immediately without opening the breakdown drawer
+    expect(
+      screen.getByText(/rates are examples, not live quotes\. the final rate and fee are shown in whatsapp before you confirm\./i)
+    ).toBeInTheDocument();
+
+    // Open breakdown drawer and check the full rendered copy
+    fireEvent.click(screen.getByRole('button', { name: /view fee breakdown/i }));
+    const fullText = container.textContent;
+
+    expect(fullText).not.toMatch(/guaranteed/i);
+    expect(fullText).not.toMatch(/locked/i);
+    expect(fullText).not.toMatch(/no recipient-side spread/i);
+    expect(fullText).not.toMatch(/paid by sendam/i);
+    expect(fullText).not.toMatch(/covered by sendam/i);
+    expect(fullText).not.toMatch(/flat 1%/i);
   });
 
   it('swaps currencies and carries the received amount over on swap', () => {

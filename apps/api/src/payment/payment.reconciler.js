@@ -88,7 +88,10 @@ const reconcileStaleTransactions = async ({
   maxTransactions = 50,
   horizonServer,
   loggerInstance = logger,
-  onReceipt = null, // optional callback(tx) called when a tx transitions to success
+  // Optional callback(tx, toState), called once per committed transition to
+  // success, failed or expired. A run that loses the compare-and-set never gets
+  // here, and a callback error never undoes the transition.
+  onTransition = null,
 } = {}) => {
   const horizon = horizonServer || defaultHorizonServer();
   const cutoff = new Date(Date.now() - staleAgeMs);
@@ -114,6 +117,15 @@ const reconcileStaleTransactions = async ({
   if (staleTransactions.length === 0) {
     return { processedCount: 0, updatedCount: 0 };
   }
+
+  const notifyTransition = async (updated, toState) => {
+    if (!onTransition) return;
+    try {
+      await onTransition(updated, toState);
+    } catch (err) {
+      loggerInstance.warn(`Transition callback failed for tx ${updated?.id} (${toState}): ${err.message}`);
+    }
+  };
 
   let updatedCount = 0;
   let ledgerCloseMs;
@@ -154,16 +166,13 @@ const reconcileStaleTransactions = async ({
           updatedCount += 1;
           loggerInstance.info(`Reconciled transaction ${tx.id} to success via txHash ${tx.txHash}`);
 
-          // Issue the customer receipt now that finality is confirmed.
-          if (onReceipt) {
-            try { await onReceipt(updated); } catch (e) { loggerInstance.warn(`Receipt callback failed for tx ${tx.id}: ${e.message}`); }
-          }
+          await notifyTransition(updated, 'success');
           continue;
         }
 
         if (horizonTx && !horizonTx.successful) {
           // ❌ Definitive on-chain failure (e.g. op_underfunded recorded on ledger).
-          await transitionPaymentState({
+          const updated = await transitionPaymentState({
             db: prisma,
             transactionId: tx.id,
             fromState: ['processing', 'pending'],
@@ -177,6 +186,7 @@ const reconcileStaleTransactions = async ({
           });
           updatedCount += 1;
           loggerInstance.info(`Reconciled transaction ${tx.id} to failed — ledger marked unsuccessful`);
+          await notifyTransition(updated, 'failed');
           continue;
         }
 
@@ -190,7 +200,7 @@ const reconcileStaleTransactions = async ({
           }
 
           // ❌ 404 + window closed = ledger sequence definitively expired.
-          await transitionPaymentState({
+          const updated = await transitionPaymentState({
             db: prisma,
             transactionId: tx.id,
             fromState: ['processing', 'pending'],
@@ -204,6 +214,7 @@ const reconcileStaleTransactions = async ({
           });
           updatedCount += 1;
           loggerInstance.info(`Reconciled transaction ${tx.id} to expired — txHash not found after ledger sequence window closed`);
+          await notifyTransition(updated, 'expired');
           continue;
         }
 
@@ -233,9 +244,7 @@ const reconcileStaleTransactions = async ({
             updatedCount += 1;
             loggerInstance.info(`Reconciled transaction ${tx.id} to success via payment history match on ${senderPublicKey}`);
 
-            if (onReceipt) {
-              try { await onReceipt(updated); } catch (e) { loggerInstance.warn(`Receipt callback failed for tx ${tx.id}: ${e.message}`); }
-            }
+            await notifyTransition(updated, 'success');
             continue;
           }
         } catch (err) {
@@ -248,7 +257,7 @@ const reconcileStaleTransactions = async ({
       //    wall-clock alone if the window could still be open.
       const maxStaleCutoff = new Date(Date.now() - staleAgeMs * 3);
       if (tx.createdAt <= maxStaleCutoff && isLedgerSequenceExpired(tx, await ledgerClose())) {
-        await transitionPaymentState({
+        const updated = await transitionPaymentState({
           db: prisma,
           transactionId: tx.id,
           fromState: ['processing', 'pending'],
@@ -262,6 +271,7 @@ const reconcileStaleTransactions = async ({
         });
         updatedCount += 1;
         loggerInstance.info(`Reconciled stale transaction ${tx.id} to failed — ledger sequence expired, no on-chain evidence`);
+        await notifyTransition(updated, 'failed');
       }
     } catch (err) {
       loggerInstance.error(`Error reconciling transaction ${tx.id}`, err.message);

@@ -4,6 +4,8 @@ const { sendError } = require('../utils/response');
 const serializeMessage = (message) => ({
   direction: message.direction,
   text: message.text,
+  ...(message.interactive ? { interactive: message.interactive } : {}),
+  ...(message.voice ? { voice: true } : {}),
   createdAt: message.createdAt.toISOString(),
 });
 
@@ -15,13 +17,23 @@ const serializeMessage = (message) => ({
 // SimMessage table + simMessage.service.js (see issue #9, not merged yet) so
 // these endpoints (#10) can ship independently. It resets on process restart
 // and isn't shared across instances — swap for the real store once #9 lands.
-const createSimController = ({ processMessage } = {}) => {
+// `processSimVoiceNote` likewise defaults to voice.service.js, required on
+// first use of /api/sim/voice only.
+const createSimController = ({ processMessage, processSimVoiceNote } = {}) => {
   const pipeline = processMessage || require('../whatsapp/assistant.service').processMessage;
+  const voiceNote = (...args) =>
+    (processSimVoiceNote || require('../voice/voice.service').processSimVoiceNote)(...args);
   const conversations = new Map();
 
-  const appendMessage = (phoneNumber, direction, text) => {
+  const appendMessage = (phoneNumber, direction, text, interactive, extra) => {
     const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
-    const message = { direction, text, createdAt: new Date() };
+    const message = {
+      direction,
+      text,
+      ...(interactive ? { interactive } : {}),
+      ...(extra || {}),
+      createdAt: new Date(),
+    };
     const history = conversations.get(canonicalPhone) || [];
     history.push(message);
     conversations.set(canonicalPhone, history);
@@ -33,7 +45,7 @@ const createSimController = ({ processMessage } = {}) => {
   // inline, instead of sending them out through Meta.
   const handleMessage = async (req, res, next) => {
     try {
-      const { phoneNumber, name, text } = req.body || {};
+      const { phoneNumber, name, text, interactiveReplyId } = req.body || {};
       if (!isValidPhoneNumber(phoneNumber)) {
         return sendError(res, 'A valid phoneNumber is required');
       }
@@ -42,17 +54,81 @@ const createSimController = ({ processMessage } = {}) => {
       }
 
       const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
+      const pipelineText =
+        typeof interactiveReplyId === 'string' && interactiveReplyId.trim()
+          ? interactiveReplyId.trim()
+          : text;
       appendMessage(canonicalPhone, 'in', text);
 
       const replies = [];
-      await pipeline(canonicalPhone, name, text, {
-        notify: async (_phoneNumber, replyText) => {
+      const messages = [];
+      await pipeline(canonicalPhone, name, pipelineText, {
+        notify: async (_phoneNumber, replyText, options) => {
+          const interactive = options && typeof options === 'object' ? options.interactive : undefined;
           replies.push(replyText);
-          appendMessage(canonicalPhone, 'out', replyText);
+          messages.push({
+            text: replyText,
+            ...(interactive ? { interactive } : {}),
+          });
+          appendMessage(canonicalPhone, 'out', replyText, interactive);
         },
       });
 
-      return res.status(200).json({ replies });
+      return res.status(200).json({ replies, messages });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  // POST /api/sim/voice — a simulated voice note (#1281). The transcript is
+  // supplied by the simulator, so media download and speaker verification are
+  // skipped (listed in `voice.skipped`); everything after transcription runs
+  // the same code as a WhatsApp voice note, including the VoiceCommand record
+  // (metadata.source = 'sim'), the confidence guard and the readback.
+  const handleVoice = async (req, res, next) => {
+    try {
+      const { phoneNumber, name, transcript } = req.body || {};
+      if (!isValidPhoneNumber(phoneNumber)) {
+        return sendError(res, 'A valid phoneNumber is required');
+      }
+      if (typeof transcript !== 'string') {
+        return sendError(res, 'transcript is required');
+      }
+
+      const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
+      appendMessage(canonicalPhone, 'in', transcript, undefined, { voice: true });
+
+      const replies = [];
+      const messages = [];
+      const notify = async (_phoneNumber, replyText, options) => {
+        const interactive = options && typeof options === 'object' ? options.interactive : undefined;
+        replies.push(replyText);
+        messages.push({
+          text: replyText,
+          ...(interactive ? { interactive } : {}),
+        });
+        appendMessage(canonicalPhone, 'out', replyText, interactive);
+      };
+
+      const result = await voiceNote({
+        phoneNumber: canonicalPhone,
+        whatsappName: name,
+        transcript,
+        notify,
+        pipelineOptions: { notify },
+      });
+
+      return res.status(200).json({
+        replies,
+        messages,
+        voice: {
+          voiceCommandId: result.voiceCommandId,
+          source: 'sim',
+          status: result.status,
+          transcript: result.transcript,
+          skipped: result.skipped,
+        },
+      });
     } catch (error) {
       next(error);
     }
@@ -81,7 +157,7 @@ const createSimController = ({ processMessage } = {}) => {
     return res.status(200).json({ messages: history.map(serializeMessage) });
   };
 
-  return { handleMessage, listMessages };
+  return { handleMessage, handleVoice, listMessages };
 };
 
 module.exports = createSimController;

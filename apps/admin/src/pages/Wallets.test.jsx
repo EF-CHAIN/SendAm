@@ -2,7 +2,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { http, HttpResponse } from 'msw';
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import Wallets from './Wallets';
 import { getWalletXlmBalance, calculateTxCapacity, LOW_RESERVE_THRESHOLD_XLM } from '@/lib/walletReserve';
 import { server } from '@/mocks/server';
@@ -12,6 +12,17 @@ const renderPage = () => render(
     <Wallets />
   </MemoryRouter>
 );
+
+beforeEach(() => {
+  server.use(
+    http.get('https://horizon-testnet.stellar.org/accounts/*', () =>
+      HttpResponse.json({ message: 'Not Found' }, { status: 404 })
+    ),
+    http.get('https://horizon.stellar.org/accounts/*', () =>
+      HttpResponse.json({ message: 'Not Found' }, { status: 404 })
+    )
+  );
+});
 
 // Helper – make the wallets endpoint return a known set of wallets.
 const withWallets = (wallets) => {
@@ -78,67 +89,61 @@ describe('Wallets error handling', () => {
 });
 
 // ---------------------------------------------------------------------------
-// ReserveAllocationGauge — empty state
+// WalletStateBreakdown — empty state
 // ---------------------------------------------------------------------------
 describe('ReserveAllocationGauge – empty state', () => {
-  it('renders the section heading and tier labels when no wallets are returned', async () => {
+  it('renders the section heading and state labels when no wallets are returned', async () => {
     withWallets([]);
     renderPage();
 
-    expect(await screen.findByRole('heading', { name: /treasury reserve allocation/i })).toBeInTheDocument();
-    // Legend should show all tier names with zero counts (sr-only dt + visible span each render the label)
-    expect(screen.getAllByText(/Hot Reserve/).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/Channel Accounts/).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/Escrow Vaults/).length).toBeGreaterThan(0);
-    // No progressbar segments when empty
+    expect(await screen.findByRole('heading', { name: /wallet provisioning states/i })).toBeInTheDocument();
+    expect(screen.getAllByText(/Pending/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/In Progress/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Succeeded/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Failed/).length).toBeGreaterThan(0);
     expect(screen.queryAllByRole('progressbar')).toHaveLength(0);
-
   });
 });
 
 // ---------------------------------------------------------------------------
-// ReserveAllocationGauge — populated state
+// WalletStateBreakdown — populated state
 // ---------------------------------------------------------------------------
 describe('ReserveAllocationGauge – populated', () => {
-  it('renders progressbar segments with correct aria-valuenow per tier', async () => {
+  it('renders progressbar segments with correct aria-valuenow per fundingState', async () => {
     withWallets([
-      makeWallet({ network: 'stellar', fundingState: 'funded' }),   // Hot
-      makeWallet({ network: 'stellar', fundingState: 'funded' }),   // Hot
-      makeWallet({ network: 'stellar', fundingState: 'pending' }),  // Channel
-      makeWallet({ network: 'ethereum', fundingState: 'funded' }),  // Escrow
+      makeWallet({ network: 'testnet', fundingState: 'succeeded' }),
+      makeWallet({ network: 'testnet', fundingState: 'succeeded' }),
+      makeWallet({ network: 'testnet', fundingState: 'pending' }),
+      makeWallet({ network: 'public', fundingState: 'failed' }),
     ]);
     renderPage();
 
-    await screen.findByRole('heading', { name: /treasury reserve allocation/i });
+    await screen.findByRole('heading', { name: /wallet provisioning states/i });
 
     const bars = screen.getAllByRole('progressbar');
     expect(bars).toHaveLength(3);
 
-    // Hot Reserve: 2/4 = 50%
-    const hotBar = bars.find((b) => b.getAttribute('aria-label')?.includes('Hot Reserve'));
-    expect(hotBar).toBeDefined();
-    expect(hotBar.getAttribute('aria-valuenow')).toBe('50');
+    const succeededBar = bars.find((b) => b.getAttribute('aria-label')?.includes('Funding State Succeeded'));
+    expect(succeededBar).toBeDefined();
+    expect(succeededBar.getAttribute('aria-valuenow')).toBe('50');
 
-    // Channel Accounts: 1/4 = 25%
-    const channelBar = bars.find((b) => b.getAttribute('aria-label')?.includes('Channel Accounts'));
-    expect(channelBar).toBeDefined();
-    expect(channelBar.getAttribute('aria-valuenow')).toBe('25');
+    const pendingBar = bars.find((b) => b.getAttribute('aria-label')?.includes('Funding State Pending'));
+    expect(pendingBar).toBeDefined();
+    expect(pendingBar.getAttribute('aria-valuenow')).toBe('25');
 
-    // Escrow Vaults: 1/4 = 25%
-    const escrowBar = bars.find((b) => b.getAttribute('aria-label')?.includes('Escrow Vaults'));
-    expect(escrowBar).toBeDefined();
-    expect(escrowBar.getAttribute('aria-valuenow')).toBe('25');
+    const failedBar = bars.find((b) => b.getAttribute('aria-label')?.includes('Funding State Failed'));
+    expect(failedBar).toBeDefined();
+    expect(failedBar.getAttribute('aria-valuenow')).toBe('25');
   });
 
-  it('omits a segment when its tier count is zero', async () => {
-    // Only hot-reserve wallets – no channel or escrow entries
+  it('omits a segment when its state count is zero', async () => {
     withWallets([
-      makeWallet({ network: 'stellar', fundingState: 'funded' }),
-      makeWallet({ network: 'stellar-testnet', fundingState: 'funded' }),
+      makeWallet({ network: 'testnet', fundingState: 'succeeded' }),
+      makeWallet({ network: 'public', fundingState: 'succeeded' }),
     ]);
     renderPage();
 
-    await screen.findByRole('heading', { name: /treasury reserve allocation/i });
+    await screen.findByRole('heading', { name: /wallet provisioning states/i });
 
     const bars = screen.getAllByRole('progressbar');
     expect(bars).toHaveLength(1);

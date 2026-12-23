@@ -200,7 +200,7 @@ const withOrdering = (processor, options = {}) => {
     store = createDistributedOrderingStore(),
     requeueDelayMs = DEFAULT_REQUEUE_DELAY_MS,
     maxRequeues = DEFAULT_MAX_REQUEUES,
-    senderOf = (job) => canonicalSender(job.data?.from),
+    senderOf = (job) => canonicalSender(job.data?.from ?? job.data?.userId),
     timestampOf = (job) => {
       const provided = Number(job.data?.providerTimestamp);
       if (Number.isFinite(provided)) return provided;
@@ -210,14 +210,14 @@ const withOrdering = (processor, options = {}) => {
     messageIdOf = (job) => job.data?.whatsappMessageId || job.id,
   } = options;
 
-  return async (job, token) => {
-    const senderKey = senderOf(job);
-    if (!senderKey) return processor(job, token);
+  // Per-sender FIFO gate prevents in-process contenders from racing on requeue
+  // timers and overtaking earlier messages for the same sender/userId.
+  const localTails = new Map();
 
+  const executeWithStoreLock = async (job, token, senderKey, isDelayableBullMqJob) => {
     const providerTimestamp = timestampOf(job);
     const messageId = messageIdOf(job);
     const ownerId = crypto.randomUUID();
-    const isDelayableBullMqJob = typeof job.moveToDelayed === 'function';
     let attempt = isDelayableBullMqJob ? Number(job.data?.__orderingRequeueCount || 0) : 0;
 
     for (;;) {
@@ -258,6 +258,34 @@ const withOrdering = (processor, options = {}) => {
       }
 
       await new Promise((resolve) => setTimeout(resolve, requeueDelayMs));
+    }
+  };
+
+  return async (job, token) => {
+    const senderKey = senderOf(job);
+    if (!senderKey) return processor(job, token);
+
+    const isDelayableBullMqJob = typeof job.moveToDelayed === 'function';
+    if (isDelayableBullMqJob) {
+      return executeWithStoreLock(job, token, senderKey, true);
+    }
+
+    const previous = localTails.get(senderKey) || Promise.resolve();
+    let releaseTurn;
+    const currentTurn = new Promise((resolve) => {
+      releaseTurn = resolve;
+    });
+    const tail = previous.then(() => currentTurn);
+    localTails.set(senderKey, tail);
+
+    await previous;
+    try {
+      return await executeWithStoreLock(job, token, senderKey, false);
+    } finally {
+      releaseTurn();
+      if (localTails.get(senderKey) === tail) {
+        localTails.delete(senderKey);
+      }
     }
   };
 };
