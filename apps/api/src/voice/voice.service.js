@@ -7,6 +7,7 @@ const { canonicalizePhoneNumber } = require('../utils/validators');
 const { ProviderSkippedError } = require('../compliance/providerErrors');
 const { outboundHeaders } = require('../observability/context');
 const { t } = require('../i18n/messages');
+const { looksLikePin } = require('../whatsapp/replyWords');
 const { verifyVoiceCommand, enrollVoiceProfile } = require('./speakerVerification');
 const {
   DEFAULT_MIN_CONFIDENCE,
@@ -145,6 +146,7 @@ const VERIFICATION_FAILURE_KEYS = {
   embedding_mismatch: 'voice_failed_profile',
 };
 
+const REDACTED_PIN_TRANSCRIPT = '[redacted: PIN-like]';
 /**
  * Everything that happens to a voice note once it has a transcript: the
  * confidence guard, the VoiceCommand update, the readback and the hand-off to
@@ -312,6 +314,38 @@ const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsap
       minConfidence,
     });
 
+    const guard = evaluateTranscriptGuard(transcription, { minConfidence });
+    if (!guard.accepted) {
+      await prisma.voiceCommand.update({
+        where: { id: record.id },
+        data: {
+          transcript: transcription.transcript || null,
+          status: 'low_confidence',
+          error: `Transcription rejected (${guard.reason}; confidence=${guard.confidence ?? 'unknown'}, min=${minConfidence})`,
+        },
+      });
+      await sendTextMessage(canonicalPhone, guard.retryPrompt, {
+        notification: notificationMeta,
+      });
+      return;
+    }
+
+    // A transcript that looks like a PIN is never stored or echoed back (#1268).
+    const pinLike = looksLikePin(guard.transcript);
+    await prisma.voiceCommand.update({
+      where: { id: record.id },
+      data: { transcript: pinLike ? REDACTED_PIN_TRANSCRIPT : guard.transcript, status: 'transcribed' },
+    });
+
+    // Always echo exact heard amount + recipient for explicit PIN confirmation
+    if (!pinLike) {
+      await sendTextMessage(canonicalPhone, guard.readback, {
+        notification: notificationMeta,
+      });
+    }
+
+    // source: 'voice' tells the PIN step not to verify a spoken PIN.
+    await processMessage(canonicalPhone, whatsappName, guard.transcript, { source: 'voice' });
     await processVoiceTranscript({
       phoneNumber: canonicalPhone,
       whatsappName,
@@ -343,6 +377,7 @@ const deleteUserData = async (userId) => {
 
 module.exports = {
   DEFAULT_MIN_CONFIDENCE,
+  REDACTED_PIN_TRANSCRIPT,
   LOW_CONFIDENCE_RETRY_PROMPT,
   extractPaymentSummary,
   formatTranscriptReadback,
