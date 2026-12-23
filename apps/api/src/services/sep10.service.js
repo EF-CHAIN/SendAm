@@ -13,12 +13,20 @@ const TOKEN_KEY_PREFIX = 'sep10:token:';
 const REVOKED_KEY_PREFIX = 'sep10:revoked:';
 const CHALLENGE_KEY_PREFIX = 'sep10:challenge:';
 
+const DEFAULT_REFRESH_BUFFER_SECONDS = 60;
+const DEFAULT_CLOCK_SKEW_SECONDS = 0;
+
 // In-memory fallback stores used when Redis is not configured or unavailable
 // in local/unit-test environments. Entries carry expiry timestamps and are
 // pruned lazily on access.
 const memoryTokenStore = new Map();
 const memoryRevokedStore = new Map();
 const memoryChallengeBindings = new Map();
+
+// Client-side / anchor-scoped JWT cache and single-flight refresh map keyed by
+// `(domain, account)` so concurrent calls near expiry share one challenge flow.
+const memoryJwtCache = new Map();
+const inFlightJwtRefreshes = new Map();
 
 const hash = (value) => crypto.createHash('sha256').update(String(value)).digest('hex');
 
@@ -631,7 +639,8 @@ const verifyToken = async (token, options = {}) => {
 
   const claims = verifyJwtSignature(token, settings.jwtSecret);
   const nowSeconds = Math.floor(Date.now() / 1000);
-  if (!claims.exp || Number(claims.exp) <= nowSeconds) {
+  const clockSkewSeconds = Math.max(0, Number(options.clockSkewSeconds || 0));
+  if (!claims.exp || Number(claims.exp) + clockSkewSeconds <= nowSeconds) {
     throw createError('SEP-10 token has expired', 401, 'token_expired');
   }
 
@@ -835,10 +844,169 @@ const refreshToken = async (token, options = {}) => {
   };
 };
 
+// ---- Single-Flight JWT Cache & Proactive Refresh ---------------------------
+
+const buildCacheKey = (domain, account) => {
+  const normalizedDomain = normalizeDomain(domain) || String(domain || '').trim().toLowerCase();
+  const normalizedAccount = String(account || '').trim();
+  if (!normalizedDomain) {
+    throw createError('A valid domain is required for SEP-10 token caching', 400, 'invalid_domain');
+  }
+  if (!normalizedAccount) {
+    throw createError('A valid account is required for SEP-10 token caching', 400, 'invalid_account');
+  }
+  return {
+    key: `${normalizedDomain}::${normalizedAccount}`,
+    domain: normalizedDomain,
+    account: normalizedAccount,
+  };
+};
+
+/**
+ * Decodes the numeric `exp` claim from a JWT payload without verifying its signature.
+ */
+const decodeJwtExp = (token) => {
+  if (typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const payload = JSON.parse(base64UrlDecode(parts[1]));
+    const exp = Number(payload && payload.exp);
+    return Number.isFinite(exp) && exp > 0 ? exp : null;
+  } catch (_err) {
+    return null;
+  }
+};
+
+/**
+ * Returns true when a cached JWT is missing an `exp` claim or expires within
+ * `refreshBufferSeconds + clockSkewSeconds` of the current time.
+ */
+const shouldRefreshJwt = (tokenOrExp, options = {}) => {
+  const refreshBufferSeconds = options.refreshBufferSeconds !== undefined
+    ? Number(options.refreshBufferSeconds)
+    : DEFAULT_REFRESH_BUFFER_SECONDS;
+  const clockSkewSeconds = options.clockSkewSeconds !== undefined
+    ? Number(options.clockSkewSeconds)
+    : DEFAULT_CLOCK_SKEW_SECONDS;
+  const nowMs = options.nowMs !== undefined ? Number(options.nowMs) : Date.now();
+  const nowSeconds = Math.floor(nowMs / 1000);
+
+  const expSeconds = typeof tokenOrExp === 'number'
+    ? tokenOrExp
+    : decodeJwtExp(tokenOrExp);
+
+  if (!Number.isFinite(expSeconds) || expSeconds <= 0) {
+    return true;
+  }
+
+  return expSeconds - nowSeconds <= refreshBufferSeconds + clockSkewSeconds;
+};
+
+/**
+ * Returns a cached SEP-10 JWT for `(domain, account)` if it is outside the
+ * proactive refresh window (default: 60s before `exp`). When a refresh is
+ * needed, concurrent callers for the same `(domain, account)` coalesce onto a
+ * single in-flight `authenticate()` promise.
+ */
+const getOrRefreshToken = async (input, options = {}) => {
+  const params = { ...(input || {}), ...options };
+  const { key, domain, account } = buildCacheKey(params.domain, params.account);
+  const authenticate = params.authenticate;
+  const refreshBufferSeconds = params.refreshBufferSeconds !== undefined
+    ? Number(params.refreshBufferSeconds)
+    : DEFAULT_REFRESH_BUFFER_SECONDS;
+  const clockSkewSeconds = params.clockSkewSeconds !== undefined
+    ? Number(params.clockSkewSeconds)
+    : DEFAULT_CLOCK_SKEW_SECONDS;
+  const nowFn = typeof params.now === 'function' ? params.now : Date.now;
+  const forceRefresh = params.forceRefresh === true;
+
+  if (!forceRefresh) {
+    const cached = memoryJwtCache.get(key);
+    if (
+      cached
+      && !shouldRefreshJwt(cached.exp ?? cached.token, {
+        refreshBufferSeconds,
+        clockSkewSeconds,
+        nowMs: nowFn(),
+      })
+    ) {
+      return {
+        token: cached.token,
+        exp: cached.exp,
+        domain,
+        account,
+        fromCache: true,
+      };
+    }
+  }
+
+  if (inFlightJwtRefreshes.has(key)) {
+    return inFlightJwtRefreshes.get(key);
+  }
+
+  if (typeof authenticate !== 'function') {
+    throw createError('An authenticate function is required to fetch a SEP-10 token', 400, 'missing_authenticate_fn');
+  }
+
+  const refreshPromise = (async () => {
+    const authResult = await authenticate({ domain, account });
+    const token = typeof authResult === 'string' ? authResult : authResult?.token;
+    if (typeof token !== 'string' || !token.trim()) {
+      throw createError('SEP-10 authenticate function did not return a valid token', 502, 'invalid_token_response');
+    }
+
+    let exp = null;
+    if (typeof authResult === 'object' && authResult !== null) {
+      if (Number.isFinite(Number(authResult.exp)) && Number(authResult.exp) > 0) {
+        exp = Number(authResult.exp);
+      } else if (authResult.expiresAt) {
+        const parsedMs = new Date(authResult.expiresAt).getTime();
+        if (Number.isFinite(parsedMs) && parsedMs > 0) {
+          exp = Math.floor(parsedMs / 1000);
+        }
+      }
+    }
+    if (exp === null) {
+      exp = decodeJwtExp(token);
+    }
+
+    const entry = {
+      token,
+      exp,
+      domain,
+      account,
+      cachedAtMs: nowFn(),
+    };
+    memoryJwtCache.set(key, entry);
+
+    return {
+      token,
+      exp,
+      domain,
+      account,
+      fromCache: false,
+    };
+  })().finally(() => {
+    inFlightJwtRefreshes.delete(key);
+  });
+
+  inFlightJwtRefreshes.set(key, refreshPromise);
+  return refreshPromise;
+};
+
+const invalidateCachedToken = (domain, account) => {
+  const { key } = buildCacheKey(domain, account);
+  memoryJwtCache.delete(key);
+};
+
 const clearMemoryStores = () => {
   memoryTokenStore.clear();
   memoryRevokedStore.clear();
   memoryChallengeBindings.clear();
+  memoryJwtCache.clear();
+  inFlightJwtRefreshes.clear();
 };
 
 module.exports = {
@@ -847,6 +1015,10 @@ module.exports = {
   verifyToken,
   revokeToken,
   refreshToken,
+  getOrRefreshToken,
+  shouldRefreshJwt,
+  decodeJwtExp,
+  invalidateCachedToken,
   signJwt,
   verifyJwtSignature,
   normalizeDomain,
@@ -858,4 +1030,6 @@ module.exports = {
   TOKEN_KEY_PREFIX,
   REVOKED_KEY_PREFIX,
   CHALLENGE_KEY_PREFIX,
+  DEFAULT_REFRESH_BUFFER_SECONDS,
+  DEFAULT_CLOCK_SKEW_SECONDS,
 };
