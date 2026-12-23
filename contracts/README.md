@@ -104,6 +104,27 @@ Provides tamper-resistant, verifiable on-chain FX rate feeds for cross-border Af
 3. **Monotonic Sequence**: Rejects timestamps older than previous updates or in the future beyond permitted clock drift.
 4. **Single & Batch Invocations**: Supports updating individual corridor rates (`set_rate`) or atomic batch updates (`set_rates`).
 
+### Multi-feed median
+
+The single-feed path trusts whichever authorized signer wrote last. For settlements, a pair can instead have up to five publishers that each post their own quote, and the contract gives a price only when enough of them are fresh and agree:
+
+```rust
+// Admin, once per pair and publisher:
+oracle.add_pair_publisher(&admin, &ngn, &usdc, &publisher_a);
+
+// Each publisher, as often as it has a price:
+oracle.submit_quote(&publisher_a, &ngn, &usdc, &rate, &7, &timestamp);
+
+// Anyone:
+let median = oracle.get_median_rate(&ngn, &usdc); // rate, decimals, timestamp, quotes_used, stale, outliers
+```
+
+1. Quotes older than `max_age_secs`, judged by `env.ledger().timestamp()` and never by storage TTL, are left out.
+2. Quotes further than `max_deviation_bps` from the median of the fresh quotes are left out as outliers.
+3. The median of the rest is the price. Fewer than `min_publishers` fresh quotes is `InsufficientQuotes`; fewer than `min_publishers` that agree is `QuotesDiverge`.
+
+Defaults: the contract's staleness threshold, 200 bps and 2 publishers. An admin changes them with `set_median_config`.
+
 ### Usage Example
 
 ```rust
