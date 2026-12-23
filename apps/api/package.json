@@ -12,6 +12,7 @@
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
     "prisma:deploy": "node ../../scripts/run-migrations.js",
+    "db:seed": "node prisma/seed.js",
     "db:validate": "node scripts/validate-production-db.js",
     "db:provision": "npm run prisma:deploy && node scripts/validate-production-db.js",
     "whatsapp:webhook:configure": "node scripts/configure-whatsapp-webhook.js",
