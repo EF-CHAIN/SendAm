@@ -67,6 +67,27 @@ const UNAUTHORISED = Object.assign(new Error('Request failed with status code 40
   response: { status: 401 },
 });
 
+// Signed-out visitors no longer see sample progress, so the progress checks
+// need a status from the API.
+const mockOnboardingStatus = () =>
+  api.get.mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        stage: 'in_progress',
+        percentComplete: 67,
+        checkpoints: [true, true, true, true, false, true].map((complete, i) => ({
+          id: `checkpoint_${i}`, label: `Checkpoint ${i}`, description: 'Step', complete,
+        })),
+        blockers: [],
+        kyc: { status: 'pending', tier: 0, sanctionsStatus: 'cleared' },
+        wallet: { funded: true, fundingState: 'succeeded', trustlineState: 'succeeded', network: 'testnet' },
+        accountActive: true,
+        computedAt: new Date().toISOString(),
+      },
+    },
+  });
+
 const renderAt = (path) =>
   render(
     <MemoryRouter initialEntries={[path]}>
@@ -270,6 +291,7 @@ describe('landing WCAG 2.2 AAA audit', () => {
     });
 
     it('announces the onboarding progress percentage as readable text', async () => {
+      mockOnboardingStatus();
       renderAt('/onboarding');
       await screen.findByRole('heading', { name: /onboarding checkpoints/i });
       // Progress is never colour-only: the numeric value and stage word are
@@ -282,6 +304,7 @@ describe('landing WCAG 2.2 AAA audit', () => {
     });
 
     it('distinguishes every checkpoint state by text, not just colour', async () => {
+      mockOnboardingStatus();
       renderAt('/onboarding');
       await screen.findByRole('heading', { name: /onboarding checkpoints/i });
       const statuses = await screen.findAllByText(/^(Done|Pending|Blocked)$/);
