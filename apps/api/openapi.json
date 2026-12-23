@@ -649,6 +649,50 @@
         }
       }
     },
+    "/api/compliance/kyc/{id}/approve": {
+      "post": {
+        "tags": [
+          "Compliance"
+        ],
+        "summary": "Approve a pending KYC override as a second operator",
+        "security": [
+          {
+            "AdminSessionToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Override applied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The requesting operator cannot approve it"
+          },
+          "404": {
+            "description": "Approval or profile not found"
+          },
+          "409": {
+            "description": "Approval already resolved or profile changed"
+          }
+        }
+      }
+    },
     "/api/compliance/kyc/start": {
       "post": {
         "tags": [
