@@ -18,7 +18,7 @@ test.describe('admin console against real local API', () => {
 
     await page.goto('/login');
     await page.getByLabel(/email/i).fill(BOOTSTRAP_EMAIL);
-    await page.getByLabel(/password/i).fill(BOOTSTRAP_PASSWORD);
+    await page.getByLabel('Password', { exact: true }).fill(BOOTSTRAP_PASSWORD);
     await page.getByRole('button', { name: /sign in|log in/i }).click();
 
     await page.waitForURL(/\/(set-password)?$/);
