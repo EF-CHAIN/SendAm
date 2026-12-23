@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Contracts: `sendam-contract-common` has a two-step admin handoff, `propose_admin` then `accept_admin`, with `cancel_admin_transfer`, `get_pending_admin` and typed events, so a mistyped address can no longer lock a contract's upgrades. `set_admin` now clears an open offer (#1093).
+- API channel account pool reclaims a lease held past `leaseTtlMs` (default 120 s) and locks its lost holder out, reports queue wait times in `getStats()`, and warns on pool starvation (`channel_pool_starved`) and on a channel running low on XLM (`channel_low_balance`) (#1105).
 - Attestation contract: `revoke_attestation(signer, subject, reason_code)` records a structured revocation reason readable through `get_revocation`, and `batch_attest` writes up to 20 attestations in one transaction, with typed `RevocationReasonRecorded` and `BatchAttested` events (#1096).
 - API `wallet/muxedAccounts.js` classifies and validates multiplexed addresses: `M...` muxed accounts and the Protocol 30 `W...` muxed contract addresses (CAP-0084), with a type tag, the underlying `G...` or `C...` address and the 64-bit id (#1099).
 - API anchor registry reports a fetched `stellar.toml` that does not match its pinned SHA-256 (`stellar_toml_pin_mismatch`) or whose `SIGNING_KEY` changed since the last probe (`stellar_toml_signing_key_drift`), and the anchor snapshot shows the key it saw and when it drifted (#1103).
