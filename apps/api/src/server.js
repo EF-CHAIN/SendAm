@@ -14,6 +14,7 @@ const { validateEnv, validateDeploymentManifest } = require('./config/validateEn
 const prisma = require('./common/prisma');
 const logger = require('./utils/logger');
 const { closeQueues } = require('./queues/queue.service');
+const { attachAdminFeed } = require('./realtime/adminFeedServer');
 
 // Configure upstream timeouts for all outgoing HTTP(S+) requests.
 http.globalAgent = new http.Agent({ timeout: 15000 });
@@ -61,6 +62,9 @@ const startServer = async () => {
   server.timeout = 30 * 1000;
   server.keepAliveTimeout = 5 * 1000;
 
+  // Live transaction feed for the admin console at /ws (#1284).
+  const adminFeed = attachAdminFeed(server);
+
   server.listen(config.port, () => {
     app.markStartupComplete();
     logger.info('api_started', {
@@ -77,8 +81,11 @@ const startServer = async () => {
   // deploy/restart, so we drain instead of hard-killing the process.
   const shutdown = (signal) => {
     logger.info(`${signal} received — shutting down gracefully.`);
+    // Open feed sockets would otherwise keep server.close() from finishing.
+    for (const socket of adminFeed.wss.clients) socket.terminate();
     server.close(async () => {
       try {
+        await adminFeed.close();
         await closeQueues();
         await prisma.$disconnect();
       } catch (error) {

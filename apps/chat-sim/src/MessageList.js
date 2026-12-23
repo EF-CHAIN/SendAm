@@ -9,6 +9,7 @@ import {
   View,
 } from 'react-native';
 import MessageCopyButton from './MessageCopyButton';
+import { getQuoteCountdownState } from './paymentRequest';
 
 /**
  * Widget state for assistive tech. React Native reads accessibilityState;
@@ -165,6 +166,14 @@ function VoiceBubble({ item, isUser }) {
           WhatsApp Audio Note
         </Text>
       </View>
+      {item.transcript ? (
+        <Text
+          testID="voice-transcript"
+          className={`text-xs italic px-1 ${isUser ? 'text-green-50' : 'text-gray-700'}`}
+        >
+          {item.transcript}
+        </Text>
+      ) : null}
     </View>
   );
 }
@@ -847,6 +856,77 @@ export function buildRows(messages, now = new Date()) {
   return rows;
 }
 
+export function parseQuotePreview(message) {
+  if (!message || message.sender !== 'bot') return null;
+  if (message.quotePreview && typeof message.quotePreview === 'object') {
+    return message.quotePreview;
+  }
+  return null;
+}
+
+function QuotePreviewCard({ item, quote, onConfirm, disabled, darkMode, now }) {
+  const [tickNow, setTickNow] = useState(() => (now instanceof Date ? now.getTime() : Date.now()));
+  const countdown = getQuoteCountdownState(quote, tickNow);
+
+  useEffect(() => {
+    if (countdown.expired) return undefined;
+    const timer = setInterval(() => {
+      setTickNow(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [countdown.expired, quote.expiresAtMs]);
+
+  const confirmDisabled = disabled || countdown.confirmDisabled;
+
+  return (
+    <View
+      testID={`quote-preview-card-${item.id}`}
+      className={`self-start rounded-2xl border px-3.5 py-2.5 max-w-[85%] gap-1.5 ${
+        darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-emerald-200 shadow-sm'
+      }`}
+    >
+      <View className="flex-row items-center justify-between gap-2">
+        <Text className={`text-xs font-bold uppercase tracking-wide ${darkMode ? 'text-emerald-300' : 'text-emerald-700'}`}>
+          Quote Preview
+        </Text>
+        <Text
+          testID={`quote-countdown-${item.id}`}
+          className={`text-xs font-semibold ${countdown.expired ? 'text-red-600' : 'text-amber-600'}`}
+        >
+          {countdown.label}
+        </Text>
+      </View>
+      <View className="gap-0.5">
+        <Text className={`text-sm font-semibold ${darkMode ? 'text-slate-100' : 'text-gray-900'}`}>
+          Send: {quote.sendAmount} {quote.sendAsset}
+        </Text>
+        <Text className={`text-xs ${darkMode ? 'text-slate-300' : 'text-gray-600'}`}>
+          FX Rate: 1 {quote.sendAsset} = {quote.fxRate} {quote.targetCurrency}
+        </Text>
+        <Text className={`text-xs ${darkMode ? 'text-slate-300' : 'text-gray-600'}`}>
+          Fee: {quote.fee} {quote.sendAsset} · Est. Delivery: {quote.estimatedDelivery}
+        </Text>
+        <Text className={`text-xs font-semibold ${darkMode ? 'text-emerald-300' : 'text-emerald-800'}`}>
+          Recipient Gets: {quote.receiveAmount} {quote.targetCurrency}
+        </Text>
+      </View>
+      <Pressable
+        testID={`quote-confirm-button-${item.id}`}
+        accessibilityRole="button"
+        disabled={confirmDisabled}
+        onPress={() => onConfirm && onConfirm('Confirm', item.id)}
+        className={`mt-1 rounded-xl py-1.5 items-center ${
+          confirmDisabled ? 'bg-gray-300 opacity-60' : 'bg-emerald-600 active:opacity-80'
+        }`}
+      >
+        <Text className={`text-xs font-semibold ${confirmDisabled ? 'text-gray-600' : 'text-white'}`}>
+          {countdown.expired ? 'Quote Expired' : 'Confirm'}
+        </Text>
+      </Pressable>
+    </View>
+  );
+}
+
 export default function MessageList({
   messages,
   onQuickReply,
@@ -904,8 +984,9 @@ export default function MessageList({
         const item = row.message;
         const isUser = item.sender === 'user';
         const listMessage = !isUser ? parseListMessage(item) : null;
+        const quotePreview = !isUser && !listMessage ? parseQuotePreview(item) : null;
         // A list message's text is its payload, not a menu to regex-scan.
-        const quickReplies = !isUser && !listMessage ? parseQuickReplies(item) : [];
+        const quickReplies = !isUser && !listMessage && !quotePreview ? parseQuickReplies(item) : [];
         const isMsgDisabled = Boolean(disabledReplies[item.id]) || sending;
         const isActiveMatch = activeMatchId === item.id;
 
@@ -955,6 +1036,15 @@ export default function MessageList({
                   </Pressable>
                 </View>
               </View>
+            ) : quotePreview ? (
+              <QuotePreviewCard
+                item={item}
+                quote={quotePreview}
+                onConfirm={onQuickReply}
+                disabled={isMsgDisabled}
+                darkMode={darkMode}
+                now={now}
+              />
             ) : (
               <SwipeableBubble
                 item={item}
