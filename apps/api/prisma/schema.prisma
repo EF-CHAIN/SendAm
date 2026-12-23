@@ -181,6 +181,11 @@ model Transaction {
   explorerUrl           String?
   status                String   @default("pending")
   metadata              Json     @default("{}")
+  /// Set only while funds are held for a recipient to claim; null for direct payments (#1120).
+  claimExpiresAt          DateTime?
+  claimedAt               DateTime?
+  claimReminderSentAt     DateTime?
+  claimRefundNoticeSentAt DateTime?
   createdAt             DateTime @default(now())
   updatedAt             DateTime @updatedAt
 
@@ -197,6 +202,7 @@ model Transaction {
   @@index([status])
   @@index([rail])
   @@index([asset, createdAt])
+  @@index([claimExpiresAt])
   @@index([status, createdAt])
   @@index([createdAt, id])
   @@index([txHash])

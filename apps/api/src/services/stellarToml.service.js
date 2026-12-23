@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const fs = require('fs');
 const toml = require('toml');
 const { StellarSdk } = require('../config/stellar');
@@ -389,7 +390,187 @@ const getStellarTomlContent = (options = {}) => {
   return serializeToml(data);
 };
 
+// --- Pinning fetched stellar.toml files (#1103) ------------------------------
+//
+// Everything above builds SendAm's own stellar.toml. This part is about the
+// files SendAm *fetches*: an anchor's stellar.toml names the endpoints money is
+// sent through and the key its SEP-10 challenges are signed with. A silent
+// change to either is what a compromised domain looks like, and also what an
+// unannounced rotation looks like; the two cannot be told apart from here, so
+// both are reported and an operator decides.
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/**
+ * SHA-256 of a stellar.toml exactly as it was served, as lower-case hex.
+ * The digest is over the bytes, not the parsed values: a reordered or
+ * re-commented file is a different file.
+ *
+ * @param {string|Buffer} rawToml - The response body.
+ * @returns {string} 64 hex characters.
+ */
+const computeStellarTomlDigest = (rawToml) => crypto
+  .createHash('sha256')
+  .update(Buffer.isBuffer(rawToml) ? rawToml : String(rawToml))
+  .digest('hex');
+
+/**
+ * A pinned hash in the one form it is compared in: 64 lower-case hex
+ * characters. Accepts upper case and a `sha256:` prefix. Returns null for
+ * "no pin". Throws for anything else, because a pin that can never match would
+ * otherwise read as a permanent mismatch, or worse, be skipped.
+ *
+ * @param {unknown} value - The configured pin.
+ * @returns {string|null} The normalized pin, or null when none is configured.
+ */
+const normalizeStellarTomlPin = (value) => {
+  if (value === null || value === undefined) return null;
+  const cleaned = String(value).trim().toLowerCase().replace(/^sha256:/, '');
+  if (cleaned === '') return null;
+  if (!SHA256_HEX.test(cleaned)) {
+    throw new Error('stellar.toml pin must be a SHA-256 digest: 64 hex characters, optionally prefixed with "sha256:".');
+  }
+  return cleaned;
+};
+
+/** Constant-time comparison of two normalized digests. */
+const digestsEqual = (a, b) => {
+  const bufA = Buffer.from(String(a), 'utf8');
+  const bufB = Buffer.from(String(b), 'utf8');
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+};
+
+/**
+ * The SIGNING_KEY a stellar.toml declares, or null when the file does not
+ * parse or declares none. Never throws: an unreadable file is still hashed
+ * and still compared with its pin.
+ *
+ * @param {string|Buffer} rawToml - The response body.
+ * @returns {string|null} The declared key.
+ */
+const signingKeyOf = (rawToml) => {
+  try {
+    const parsed = toml.parse(Buffer.isBuffer(rawToml) ? rawToml.toString('utf8') : String(rawToml));
+    return typeof parsed.SIGNING_KEY === 'string' && parsed.SIGNING_KEY.trim() ? parsed.SIGNING_KEY.trim() : null;
+  } catch (_err) {
+    return null;
+  }
+};
+
+/**
+ * Remembers the digest and SIGNING_KEY of each anchor's stellar.toml and
+ * reports when a fetch does not match its pin or the key has changed.
+ *
+ * One monitor per registry. The cache is in memory: after a restart the first
+ * fetch of each anchor is a first sighting again, so drift across a restart is
+ * caught only for anchors that have a pin. That is the reason to pin.
+ *
+ * Log events, each a structured entry with `anchorId`:
+ *  - `stellar_toml_pin_mismatch` (error): the file is not the pinned one.
+ *  - `stellar_toml_signing_key_drift` (error): SIGNING_KEY differs from the
+ *    last one seen for this anchor, or disappeared.
+ *  - `stellar_toml_changed` (warn): the digest changed for an anchor with no
+ *    pin, and the key did not.
+ * Each is logged once per change, not once per probe: a mismatch that persists
+ * is not repeated every minute until the file changes again.
+ *
+ * @param {object} [options]
+ * @param {{ warn: Function, error: Function }} [options.log] - Logger; defaults to the app logger.
+ * @param {() => number} [options.now] - Clock, for tests.
+ */
+const createStellarTomlPinMonitor = ({ log = logger, now = () => Date.now() } = {}) => {
+  /** @type {Map<string, { digest: string, signingKey: string|null, pin: string|null, status: string, observedAt: number }>} */
+  const cache = new Map();
+
+  /**
+   * Record one fetched stellar.toml.
+   *
+   * @param {string} anchorId - The registered anchor's id.
+   * @param {string|Buffer} rawToml - The response body, as served.
+   * @param {object} [options]
+   * @param {string|null} [options.expectedHash] - The anchor's pin, if it has one.
+   * @returns {{ anchorId: string, digest: string, sizeBytes: number, signingKey: string|null,
+   *   expectedHash: string|null, status: 'match'|'mismatch'|'unpinned', firstSeen: boolean,
+   *   digestChanged: boolean, signingKeyDrift: null|{ previous: string|null, current: string|null },
+   *   observedAt: number }} What was seen.
+   */
+  const observe = (anchorId, rawToml, { expectedHash = null } = {}) => {
+    const id = String(anchorId);
+    const pin = normalizeStellarTomlPin(expectedHash);
+    const digest = computeStellarTomlDigest(rawToml);
+    const signingKey = signingKeyOf(rawToml);
+    const previous = cache.get(id) || null;
+    const observedAt = now();
+
+    const status = pin === null ? 'unpinned' : digestsEqual(digest, pin) ? 'match' : 'mismatch';
+    const digestChanged = previous !== null && previous.digest !== digest;
+    const signingKeyDrift = previous !== null && previous.signingKey !== signingKey
+      ? { previous: previous.signingKey, current: signingKey }
+      : null;
+
+    // A mismatch is news when it starts, when the file changes again, or when the pin does.
+    const mismatchIsNew = status === 'mismatch'
+      && (previous === null || previous.status !== 'mismatch' || digestChanged || previous.pin !== pin);
+
+    if (mismatchIsNew) {
+      log.error('stellar_toml_pin_mismatch', {
+        anchorId: id,
+        expectedHash: pin,
+        observedHash: digest,
+        signingKey,
+      });
+    }
+    if (signingKeyDrift) {
+      log.error('stellar_toml_signing_key_drift', {
+        anchorId: id,
+        previousSigningKey: signingKeyDrift.previous,
+        signingKey: signingKeyDrift.current,
+        observedHash: digest,
+        pinned: pin !== null,
+      });
+    }
+    if (digestChanged && status === 'unpinned' && !signingKeyDrift) {
+      log.warn('stellar_toml_changed', {
+        anchorId: id,
+        previousHash: previous.digest,
+        observedHash: digest,
+        signingKey,
+      });
+    }
+
+    cache.set(id, { digest, signingKey, pin, status, observedAt });
+
+    return {
+      anchorId: id,
+      digest,
+      sizeBytes: Buffer.isBuffer(rawToml) ? rawToml.length : Buffer.byteLength(String(rawToml), 'utf8'),
+      signingKey,
+      expectedHash: pin,
+      status,
+      firstSeen: previous === null,
+      digestChanged,
+      signingKeyDrift,
+      observedAt,
+    };
+  };
+
+  return {
+    observe,
+    /** The last observation of an anchor, or null. */
+    get: (anchorId) => {
+      const entry = cache.get(String(anchorId));
+      return entry ? { ...entry } : null;
+    },
+    /** Forget an anchor, e.g. when it is unregistered. */
+    forget: (anchorId) => cache.delete(String(anchorId)),
+    size: () => cache.size,
+  };
+};
+
 module.exports = {
+  computeStellarTomlDigest,
+  normalizeStellarTomlPin,
+  createStellarTomlPinMonitor,
   getStellarTomlData,
   serializeToml,
   validateStellarToml,
