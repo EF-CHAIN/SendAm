@@ -151,7 +151,9 @@ for (const reply of ['balance', 'what is my fee?', 'confirm_payment', '12ab']) {
   test(`"${reply}" at the PIN step gets a hint and records no attempt`, async () => {
     const chat = createChat('en', 'AWAITING_PIN');
     await chat.say(reply);
-    assert.equal(chat.replies.at(-1), t('pin_reply_hint', {}, 'en'));
+    // A second tap on the Confirm button has its own, more specific hint (#1260).
+    const hint = reply === 'confirm_payment' ? 'payment_pin_needed' : 'pin_reply_hint';
+    assert.equal(chat.replies.at(-1), t(hint, {}, 'en'));
     assert.deepEqual(pinCalls, []);
     assert.equal(chat.user.pendingSend.step, 'AWAITING_PIN');
   });

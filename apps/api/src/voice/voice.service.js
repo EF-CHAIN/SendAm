@@ -192,20 +192,20 @@ const processVoiceTranscript = async ({
     return { status: 'low_confidence', transcript: heard.transcript || '', reason: guard.reason };
   }
 
+  // A transcript that looks like a PIN is never stored or echoed back (#1268).
+  const pinLike = looksLikePin(guard.transcript);
   await db.voiceCommand.update({
     where: { id: voiceCommandId },
-    data: { transcript: guard.transcript, status: 'transcribed' },
+    data: { transcript: pinLike ? REDACTED_PIN_TRANSCRIPT : guard.transcript, status: 'transcribed' },
   });
 
   // Always echo exact heard amount + recipient for explicit PIN confirmation
-  await notify(phoneNumber, guard.readback);
+  if (!pinLike) await notify(phoneNumber, guard.readback);
 
-  if (pipelineOptions) {
-    await pipeline(phoneNumber, whatsappName, guard.transcript, pipelineOptions);
-  } else {
-    await pipeline(phoneNumber, whatsappName, guard.transcript);
-  }
-  return { status: 'transcribed', transcript: guard.transcript, reason: null };
+  // source: 'voice' tells the PIN step not to verify a spoken PIN.
+  const options = typeof pipelineOptions === 'function' ? { notify: pipelineOptions } : pipelineOptions;
+  await pipeline(phoneNumber, whatsappName, guard.transcript, { ...options, source: 'voice' });
+  return { status: 'transcribed', transcript: pinLike ? REDACTED_PIN_TRANSCRIPT : guard.transcript, reason: null };
 };
 
 // Steps the simulator skips: it has no audio to download or verify.
@@ -314,38 +314,6 @@ const processVoiceMessage = async ({ phoneNumber, whatsappName, mediaId, whatsap
       minConfidence,
     });
 
-    const guard = evaluateTranscriptGuard(transcription, { minConfidence });
-    if (!guard.accepted) {
-      await prisma.voiceCommand.update({
-        where: { id: record.id },
-        data: {
-          transcript: transcription.transcript || null,
-          status: 'low_confidence',
-          error: `Transcription rejected (${guard.reason}; confidence=${guard.confidence ?? 'unknown'}, min=${minConfidence})`,
-        },
-      });
-      await sendTextMessage(canonicalPhone, guard.retryPrompt, {
-        notification: notificationMeta,
-      });
-      return;
-    }
-
-    // A transcript that looks like a PIN is never stored or echoed back (#1268).
-    const pinLike = looksLikePin(guard.transcript);
-    await prisma.voiceCommand.update({
-      where: { id: record.id },
-      data: { transcript: pinLike ? REDACTED_PIN_TRANSCRIPT : guard.transcript, status: 'transcribed' },
-    });
-
-    // Always echo exact heard amount + recipient for explicit PIN confirmation
-    if (!pinLike) {
-      await sendTextMessage(canonicalPhone, guard.readback, {
-        notification: notificationMeta,
-      });
-    }
-
-    // source: 'voice' tells the PIN step not to verify a spoken PIN.
-    await processMessage(canonicalPhone, whatsappName, guard.transcript, { source: 'voice' });
     await processVoiceTranscript({
       phoneNumber: canonicalPhone,
       whatsappName,

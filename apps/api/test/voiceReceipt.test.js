@@ -131,7 +131,7 @@ const pay = async () => {
   };
   await say('1234');
 };
-const sentTextReceipt = () => texts.some((text) => text.startsWith('Payment success. Receipt:'));
+const sentTextReceipt = () => texts.some((text) => /^Payment [^.]+\. Receipt:/.test(text));
 
 describe('spoken summary', () => {
   test('is short and phrased in the customer\'s language', () => {

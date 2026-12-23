@@ -118,7 +118,7 @@ test('processVoiceTranscript: a payment intent is read back and handed to the pi
   assert.equal(calls[0][3].notify, notify);
 });
 
-test('processVoiceTranscript: without pipelineOptions the pipeline gets the WhatsApp three-argument call', async () => {
+test('processVoiceTranscript: without pipelineOptions the pipeline is still told the input is voice', async () => {
   const { calls, deps } = makeDeps();
   await processVoiceTranscript({
     phoneNumber: PHONE,
@@ -127,7 +127,7 @@ test('processVoiceTranscript: without pipelineOptions the pipeline gets the What
     notify: async () => {},
     deps,
   });
-  assert.deepEqual(calls, [[PHONE, undefined, 'balance']]);
+  assert.deepEqual(calls, [[PHONE, undefined, 'balance', { source: 'voice' }]]);
 });
 
 test('processVoiceTranscript: an empty transcript gets the retry prompt and never reaches the pipeline', async () => {
