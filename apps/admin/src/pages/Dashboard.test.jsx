@@ -1,8 +1,13 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import Dashboard from './Dashboard';
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { server } from '@/mocks/server';
+
+// The live socket would otherwise race the assertions on the ticker's status.
+vi.mock('@/lib/websocket', () => ({
+  getWebSocketManager: () => ({ connect: () => {}, on: () => () => {} }),
+}));
 
 describe('Dashboard Component', () => {
   it('renders the settled volume table with per-asset FX conversion and source', async () => {
