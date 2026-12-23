@@ -155,12 +155,14 @@ describe('TrackTransfer page', () => {
     vi.stubEnv('VITE_ENABLE_TRACK_PAGE', 'false');
     api.get.mockRejectedValue(Object.assign(new Error('not found'), { response: { status: 404 } }));
     const { default: App } = await import('../App.jsx');
-    render(
+    const { unmount } = render(
       <MemoryRouter initialEntries={['/receipt/SDA-flag-off']}>
         <App />
       </MemoryRouter>
     );
     expect(await screen.findByRole('heading', { name: /payment receipt/i })).toBeInTheDocument();
+    // Receipt owns its robots meta tag, so unmount before afterEach removes it.
+    unmount();
     vi.unstubAllEnvs();
   });
 });
