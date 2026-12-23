@@ -53,3 +53,36 @@ jobs:
         run: |
           git diff --name-only "$BASE_SHA" "$HEAD_SHA" \
             | xargs -d '\n' --no-run-if-empty node apps/api/scripts/check-test-coverage.js
+
+  attest-soroban-wasm:
+    name: Attest Soroban WASM provenance
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain with WASM target
+        run: |
+          rustup toolchain install stable --target wasm32v1-none
+          rustup default stable
+      # soroban-sdk refuses to build a contract without the Stellar CLI.
+      - uses: stellar/stellar-cli@v25.2.0
+      - name: Build release Soroban WASM artifacts
+        run: stellar contract build
+      - name: Check compiled WASM artifacts
+        id: wasm
+        run: |
+          FILES=$(ls target/wasm32v1-none/release/*.wasm 2>/dev/null || true)
+          if [ -n "$FILES" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Attest build provenance for Soroban WASMs
+        if: steps.wasm.outputs.present == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'target/wasm32v1-none/release/*.wasm'

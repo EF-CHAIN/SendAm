@@ -296,7 +296,7 @@ describe('admin WCAG 2.2 AAA audit', () => {
       await user.click(within(dialog).getByRole('button', { name: /confirm deactivation/i }));
       const passkeyPrompt = await screen.findByTestId('passkey-prompt');
       await user.click(within(passkeyPrompt).getByRole('checkbox'));
-      await user.click(within(passkeyPrompt).getByRole('button', { name: /continue without passkey/i }));
+      await user.click(within(passkeyPrompt).getByRole('button', { name: /continue without extra verification/i }));
       // The list also refetches, so the shared Loader contributes a second live
       // region — assert the confirmation is among the status regions.
       await waitFor(() =>
@@ -569,6 +569,12 @@ describe('admin WCAG 2.2 AAA audit', () => {
       { status: 'success', label: 'success' },
       { status: 'pending', label: 'pending' },
       { status: 'failed', label: 'failed' },
+      { status: 'processing', label: 'processing' },
+      { status: 'expired', label: 'expired' },
+      { status: 'cancelled', label: 'cancelled' },
+      { status: 'resolved', label: 'resolved' },
+      { status: 'escalated', label: 'escalated' },
+      { status: 'reversed', label: 'reversed' },
       { status: 'SUSPICIOUS', label: 'SUSPICIOUS' },
       { status: null, label: 'Unknown' },
     ];
@@ -601,23 +607,29 @@ describe('admin WCAG 2.2 AAA audit', () => {
       }
     });
 
-    it('gives each visual state a distinct glyph so monochrome rendering stays unambiguous', () => {
-      // Four visual buckets: success, pending, failed, and the fallback used by
-      // any unrecognised or absent status.
+    it('gives each recognised status a distinct glyph so monochrome rendering stays unambiguous', () => {
       const glyphByState = new Map();
       for (const { status, label } of STATES) {
         const { container } = render(<StatusBadge status={status} />);
         const glyph = container.querySelector('[aria-hidden="true"]');
         glyphByState.set(label, glyph.getAttribute('data-glyph') || glyph.textContent);
       }
-      // Known states map to their own glyph...
-      expect(glyphByState.get('success')).not.toBe(glyphByState.get('pending'));
-      expect(glyphByState.get('success')).not.toBe(glyphByState.get('failed'));
-      expect(glyphByState.get('pending')).not.toBe(glyphByState.get('failed'));
-      // ...and unrecognised statuses share the single fallback glyph, so all
-      // four buckets stay distinguishable without relying on hue at all.
-      expect(new Set(glyphByState.values()).size).toBe(4);
+      const known = [
+        'success',
+        'pending',
+        'failed',
+        'processing',
+        'expired',
+        'cancelled',
+        'resolved',
+        'escalated',
+        'reversed',
+      ];
+      // Every recognised status has its own glyph...
+      expect(new Set(known.map((label) => glyphByState.get(label))).size).toBe(known.length);
+      // ...and unrecognised statuses share the single fallback glyph.
       expect(glyphByState.get('Unknown')).toBe(glyphByState.get('SUSPICIOUS'));
+      expect(known.map((label) => glyphByState.get(label))).not.toContain(glyphByState.get('Unknown'));
     });
 
     it('hides the decorative glyph from screen readers so the word is announced alone', () => {

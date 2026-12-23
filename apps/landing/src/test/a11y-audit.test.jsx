@@ -27,9 +27,9 @@ import {
  * Results are written to reports/a11y/landing.json for scripts/a11y-report.mjs.
  */
 
-// The landing app has no MSW harness; OnboardingStatus is the only page that
-// talks to the API, so the shared axios instance is stubbed instead. A 401
-// makes the page fall back to its demo dataset, which is a real rendered state.
+// The landing app has no MSW harness, so the shared axios instance is stubbed
+// instead. Receipts resolve; everything else gets a 401, which makes
+// OnboardingStatus fall back to its demo dataset, a real rendered state.
 vi.mock('@shared/api', async (importOriginal) => ({
   ...(await importOriginal()),
   default: { get: vi.fn() },
@@ -51,9 +51,42 @@ const DEMO_ONBOARDING = {
   computedAt: '2026-01-05T10:00:00.000Z',
 };
 
+const DEMO_RECEIPT = {
+  receiptId: 'SDA-demo',
+  transactionHash: 'f00dfeed',
+  asset: 'USDC',
+  amount: '25.50',
+  status: 'success',
+  timestamp: '2026-01-05T10:00:00.000Z',
+  sender: '+234******0001',
+  recipient: '+233*****4567',
+  receiptUrl: 'https://stellar.expert/explorer/testnet/tx/f00dfeed',
+};
+
 const UNAUTHORISED = Object.assign(new Error('Request failed with status code 401'), {
   response: { status: 401 },
 });
+
+// Signed-out visitors no longer see sample progress, so the progress checks
+// need a status from the API.
+const mockOnboardingStatus = () =>
+  api.get.mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        stage: 'in_progress',
+        percentComplete: 67,
+        checkpoints: [true, true, true, true, false, true].map((complete, i) => ({
+          id: `checkpoint_${i}`, label: `Checkpoint ${i}`, description: 'Step', complete,
+        })),
+        blockers: [],
+        kyc: { status: 'pending', tier: 0, sanctionsStatus: 'cleared' },
+        wallet: { funded: true, fundingState: 'succeeded', trustlineState: 'succeeded', network: 'testnet' },
+        accountActive: true,
+        computedAt: new Date().toISOString(),
+      },
+    },
+  });
 
 const renderAt = (path) =>
   render(
@@ -67,6 +100,7 @@ const AUDITED_ROUTES = [
   { path: '/', ready: () => screen.findByRole('heading', { level: 1 }) },
   // OnboardingStatus is a lazy chunk, so its first render includes the import.
   { path: '/onboarding', ready: () => screen.findByRole('heading', { name: /onboarding checkpoints/i }, { timeout: 5000 }) },
+  { path: '/receipt/SDA-demo', ready: () => screen.findByText('Payment complete', {}, { timeout: 5000 }) },
   { path: '/no-such-landing-page', ready: () => screen.findByText(/404 - page not found/i) },
 ];
 
@@ -109,7 +143,9 @@ resetAuditRecords();
 
 beforeEach(() => {
   api.get.mockReset();
-  api.get.mockRejectedValue(UNAUTHORISED);
+  api.get.mockImplementation((url) => (url.startsWith('/receipts/')
+    ? Promise.resolve({ data: { success: true, data: { receipt: DEMO_RECEIPT } } })
+    : Promise.reject(UNAUTHORISED)));
 });
 
 afterAll(() => {
@@ -122,7 +158,7 @@ afterAll(() => {
 describe('landing WCAG 2.2 AAA audit', () => {
   describe('route coverage', () => {
     it('declares an audit target for every route in the app', () => {
-      expect(AUDITED_ROUTES.length).toBe(3);
+      expect(AUDITED_ROUTES.length).toBe(4);
       expect(new Set(AUDITED_ROUTES.map((r) => r.path)).size).toBe(AUDITED_ROUTES.length);
     });
 
@@ -255,15 +291,20 @@ describe('landing WCAG 2.2 AAA audit', () => {
     });
 
     it('announces the onboarding progress percentage as readable text', async () => {
+      mockOnboardingStatus();
       renderAt('/onboarding');
       await screen.findByRole('heading', { name: /onboarding checkpoints/i });
       // Progress is never colour-only: the numeric value and stage word are
-      // both present in the accessible tree.
-      expect(screen.getByText(/67% of onboarding milestones completed/i)).toBeInTheDocument();
+      // both present in the accessible tree. The heading renders before the
+      // status fetch settles, so wait for the progress text itself.
+      expect(
+        await screen.findByText(/67% of onboarding milestones completed/i, {}, { timeout: 5000 }),
+      ).toBeInTheDocument();
       expect(screen.getAllByText('In Progress').length).toBeGreaterThan(0);
     });
 
     it('distinguishes every checkpoint state by text, not just colour', async () => {
+      mockOnboardingStatus();
       renderAt('/onboarding');
       await screen.findByRole('heading', { name: /onboarding checkpoints/i });
       const statuses = await screen.findAllByText(/^(Done|Pending|Blocked)$/);

@@ -1,5 +1,38 @@
 const logger = require('../utils/logger');
 const { transitionPaymentState } = require('./payment.transitions');
+const { readSourceDebit } = require('./pathPaymentRouter');
+const { creditVoucher, hasLoyaltyReward } = require('../pricing/loyaltyRebate');
+const { postPaymentSettled } = require('./ledger.service');
+
+const confirmPayment = ({ prisma, transaction, hash, reason, resultXdr, ledgerTime }) => {
+  const confirmedAt = new Date(ledgerTime || Date.now()).toISOString();
+  const path = transaction.metadata?.pathPayment;
+  const metadata = { confirmedAt };
+  if (path) {
+    const { StellarSdk } = require('../config/stellar');
+    const source = transaction.assetIssuer
+      ? new StellarSdk.Asset(transaction.asset, transaction.assetIssuer) : StellarSdk.Asset.native();
+    metadata.pathPayment = { ...path, sourceDebit: readSourceDebit(resultXdr, source) };
+  }
+
+  const settle = async (db) => {
+    const settled = { ...transaction, status: 'success', txHash: hash, metadata: { ...transaction.metadata, ...metadata } };
+    await creditVoucher({ db, transaction: settled });
+    if (path) await postPaymentSettled({ tx: db, transaction: settled });
+    return transitionPaymentState({
+      db,
+      transactionId: transaction.id,
+      fromState: ['processing', 'pending'],
+      toState: 'success',
+      actor: { type: 'system', id: 'reconciler' },
+      reason,
+      extraData: { txHash: hash, explorerUrl: transactionUrl(hash) },
+      metadata,
+    });
+  };
+  return (path || hasLoyaltyReward(transaction)) && prisma.$transaction
+    ? prisma.$transaction(settle) : settle(prisma);
+};
 const defaultHorizonServer = () => require('../config/stellar').server;
 const writeAuditLog = async (args) => {
   try {
@@ -16,24 +49,38 @@ const transactionUrl = (hash) => {
   }
 };
 
-// Stellar transactions are built with setTimeout(30), meaning the network
-// will reject the envelope if it isn't included within ~30 ledger-closes
-// (~2.5 minutes at 5s/ledger). We give a generous buffer beyond that before
-// treating a missing hash as definitively expired.
+// Stellar transactions are built with setTimeout(30), so the envelope's
+// maxTime is 30s after it was built. The row is always written after the
+// build (onEnvelope stores the hash, or the submit result does), which makes
+// updatedAt + 30s an upper bound on maxTime, even for a rebuilt envelope.
+// We give a generous buffer beyond that before treating a missing hash as
+// definitively expired.
 const LEDGER_SEQUENCE_WINDOW_MS = 5 * 60 * 1000; // 5 minutes — safely beyond setTimeout(30)
+
+// Close time of the latest ledger Horizon has ingested, or null if unknown.
+// Expiry is judged against this rather than the local clock: once a ledger
+// closes past maxTime the envelope can never be included, and a lagging
+// Horizon only makes the check more conservative.
+const latestLedgerCloseMs = async (horizon) => {
+  const { records: [ledger] = [] } = await horizon.ledgers().order('desc').limit(1).call();
+  const closedAt = Date.parse(ledger?.closed_at);
+  return Number.isFinite(closedAt) ? closedAt : null;
+};
 
 // A Horizon 404 for a txHash that was submitted recently can simply mean the
 // ledger hasn't propagated to the node we hit yet (ingestion lag). We only
 // treat the 404 as conclusive once the ledger sequence window has closed.
-const isLedgerSequenceExpired = (tx, nowMs = Date.now()) => {
-  return (new Date(tx.createdAt).getTime() + LEDGER_SEQUENCE_WINDOW_MS) < nowMs;
+const isLedgerSequenceExpired = (tx, ledgerCloseMs) => {
+  if (ledgerCloseMs == null) return false;
+  return (new Date(tx.updatedAt || tx.createdAt).getTime() + LEDGER_SEQUENCE_WINDOW_MS) < ledgerCloseMs;
 };
 
 // Reconciles stuck transactions in 'processing' or 'pending' state by querying Horizon.
 // Finality policy:
 //   confirmed  → Horizon reports txHash present in a closed ledger (successful=true)
 //   expired    → txHash 404 AND ledger sequence window has closed
-//   pending    → txHash 404 but window still open (transient ingestion lag — retry next cycle)
+//   pending    → txHash 404 but window still open (transient ingestion lag — retry next cycle),
+//                or any other Horizon error (429, 5xx, timeout), which is never conclusive
 //   failed     → definitive Horizon failure response OR exceeded max stale age
 const reconcileStaleTransactions = async ({
   prisma,
@@ -41,7 +88,10 @@ const reconcileStaleTransactions = async ({
   maxTransactions = 50,
   horizonServer,
   loggerInstance = logger,
-  onReceipt = null, // optional callback(tx) called when a tx transitions to success
+  // Optional callback(tx, toState), called once per committed transition to
+  // success, failed or expired. A run that loses the compare-and-set never gets
+  // here, and a callback error never undoes the transition.
+  onTransition = null,
 } = {}) => {
   const horizon = horizonServer || defaultHorizonServer();
   const cutoff = new Date(Date.now() - staleAgeMs);
@@ -54,9 +104,10 @@ const reconcileStaleTransactions = async ({
     take: maxTransactions,
     include: {
       user: {
-        include: {
+        select: {
           wallets: {
             where: { chain: 'stellar' },
+            select: { publicKey: true },
           },
         },
       },
@@ -67,7 +118,28 @@ const reconcileStaleTransactions = async ({
     return { processedCount: 0, updatedCount: 0 };
   }
 
+  const notifyTransition = async (updated, toState) => {
+    if (!onTransition) return;
+    try {
+      await onTransition(updated, toState);
+    } catch (err) {
+      loggerInstance.warn(`Transition callback failed for tx ${updated?.id} (${toState}): ${err.message}`);
+    }
+  };
+
   let updatedCount = 0;
+  let ledgerCloseMs;
+  const ledgerClose = async () => {
+    if (ledgerCloseMs === undefined) {
+      try {
+        ledgerCloseMs = await latestLedgerCloseMs(horizon);
+      } catch (err) {
+        loggerInstance.warn(`Horizon error reading the latest ledger: ${err.message}`);
+        ledgerCloseMs = null;
+      }
+    }
+    return ledgerCloseMs;
+  };
 
   for (const tx of staleTransactions) {
     try {
@@ -77,7 +149,7 @@ const reconcileStaleTransactions = async ({
         let notFound = false;
 
         try {
-          horizonTx = await horizon.transactions().transactionHash(tx.txHash).call();
+          horizonTx = await horizon.transactions().transaction(tx.txHash).call();
         } catch (err) {
           if (err.response?.status === 404) {
             notFound = true;
@@ -87,29 +159,20 @@ const reconcileStaleTransactions = async ({
         }
         if (horizonTx && horizonTx.successful) {
           // ✅ Confirmed — ledger-backed finality achieved.
-          const updated = await transitionPaymentState({
-            db: prisma,
-            transactionId: tx.id,
-            fromState: ['processing', 'pending'],
-            toState: 'success',
-            actor: { type: 'system', id: 'reconciler' },
+          const updated = await confirmPayment({
+            prisma, transaction: tx, hash: tx.txHash, resultXdr: horizonTx.result_xdr, ledgerTime: horizonTx.created_at,
             reason: 'Reconciled to success via on-chain txHash',
-            extraData: { explorerUrl: transactionUrl(tx.txHash) },
-            metadata: { confirmedAt: new Date().toISOString() },
           });
           updatedCount += 1;
           loggerInstance.info(`Reconciled transaction ${tx.id} to success via txHash ${tx.txHash}`);
 
-          // Issue the customer receipt now that finality is confirmed.
-          if (onReceipt) {
-            try { await onReceipt(updated); } catch (e) { loggerInstance.warn(`Receipt callback failed for tx ${tx.id}: ${e.message}`); }
-          }
+          await notifyTransition(updated, 'success');
           continue;
         }
 
         if (horizonTx && !horizonTx.successful) {
           // ❌ Definitive on-chain failure (e.g. op_underfunded recorded on ledger).
-          await transitionPaymentState({
+          const updated = await transitionPaymentState({
             db: prisma,
             transactionId: tx.id,
             fromState: ['processing', 'pending'],
@@ -123,11 +186,12 @@ const reconcileStaleTransactions = async ({
           });
           updatedCount += 1;
           loggerInstance.info(`Reconciled transaction ${tx.id} to failed — ledger marked unsuccessful`);
+          await notifyTransition(updated, 'failed');
           continue;
         }
 
         if (notFound) {
-          if (!isLedgerSequenceExpired(tx)) {
+          if (!isLedgerSequenceExpired(tx, await ledgerClose())) {
             // ⏳ 404 but the ledger sequence window is still open — this is a
             // transient ingestion delay, not a failure. Leave as pending and
             // retry on the next reconciliation cycle.
@@ -136,7 +200,7 @@ const reconcileStaleTransactions = async ({
           }
 
           // ❌ 404 + window closed = ledger sequence definitively expired.
-          await transitionPaymentState({
+          const updated = await transitionPaymentState({
             db: prisma,
             transactionId: tx.id,
             fromState: ['processing', 'pending'],
@@ -150,13 +214,18 @@ const reconcileStaleTransactions = async ({
           });
           updatedCount += 1;
           loggerInstance.info(`Reconciled transaction ${tx.id} to expired — txHash not found after ledger sequence window closed`);
+          await notifyTransition(updated, 'expired');
           continue;
         }
+
+        // Horizon gave no answer either way (rate limit, 5xx, timeout). The
+        // envelope may still land, so leave it for the next cycle.
+        continue;
       }
 
       // 2. No txHash: query sender wallet payment history on Horizon.
       const senderPublicKey = tx.user?.wallets?.[0]?.publicKey;
-      if (senderPublicKey) {
+      if (senderPublicKey && !tx.txHash && !tx.metadata?.pathPayment && !tx.metadata?.loyalty?.voucherId && !hasLoyaltyReward(tx)) {
         try {
           const paymentsResponse = await horizon.payments().forAccount(senderPublicKey).order('desc').limit(20).call();
           const matchingPayment = paymentsResponse.records.find((p) => {
@@ -168,22 +237,14 @@ const reconcileStaleTransactions = async ({
 
           if (matchingPayment) {
             const hash = matchingPayment.transaction_hash;
-            const updated = await transitionPaymentState({
-              db: prisma,
-              transactionId: tx.id,
-              fromState: ['processing', 'pending'],
-              toState: 'success',
-              actor: { type: 'system', id: 'reconciler' },
+            const updated = await confirmPayment({
+              prisma, transaction: tx, hash, ledgerTime: matchingPayment.created_at,
               reason: `Reconciled to success via payment history match on ${senderPublicKey}`,
-              extraData: { txHash: hash, explorerUrl: transactionUrl(hash) },
-              metadata: { confirmedAt: new Date().toISOString() },
             });
             updatedCount += 1;
             loggerInstance.info(`Reconciled transaction ${tx.id} to success via payment history match on ${senderPublicKey}`);
 
-            if (onReceipt) {
-              try { await onReceipt(updated); } catch (e) { loggerInstance.warn(`Receipt callback failed for tx ${tx.id}: ${e.message}`); }
-            }
+            await notifyTransition(updated, 'success');
             continue;
           }
         } catch (err) {
@@ -195,8 +256,8 @@ const reconcileStaleTransactions = async ({
       //    age AND the ledger sequence window is confirmed closed — never on
       //    wall-clock alone if the window could still be open.
       const maxStaleCutoff = new Date(Date.now() - staleAgeMs * 3);
-      if (tx.createdAt <= maxStaleCutoff && isLedgerSequenceExpired(tx)) {
-        await transitionPaymentState({
+      if (tx.createdAt <= maxStaleCutoff && isLedgerSequenceExpired(tx, await ledgerClose())) {
+        const updated = await transitionPaymentState({
           db: prisma,
           transactionId: tx.id,
           fromState: ['processing', 'pending'],
@@ -210,6 +271,7 @@ const reconcileStaleTransactions = async ({
         });
         updatedCount += 1;
         loggerInstance.info(`Reconciled stale transaction ${tx.id} to failed — ledger sequence expired, no on-chain evidence`);
+        await notifyTransition(updated, 'failed');
       }
     } catch (err) {
       loggerInstance.error(`Error reconciling transaction ${tx.id}`, err.message);
@@ -342,17 +404,17 @@ const reconcileMonetaryValues = async ({
   return { checkedCount, invalidCount, fixedCount, errors };
 };
 
-const signedUnits = (amount, asset) => {
+const signedUnits = (amount, precision) => {
   const raw = String(amount || '0').trim();
   const sign = raw.startsWith('-') ? -1n : 1n;
-  const rule = getAssetRule(asset);
-  return sign * parseUnits(raw.replace(/^-/, '') || '0', rule.precision);
+  return sign * parseUnits(raw.replace(/^-/, '') || '0', precision);
 };
 
-const sumPostingsByAsset = (postings = []) => {
+const sumPostingsByAsset = (postings = [], useStellarPrecision) => {
   const totals = new Map();
   for (const posting of postings) {
-    totals.set(posting.asset, (totals.get(posting.asset) || 0n) + signedUnits(posting.amount, posting.asset));
+    const precision = useStellarPrecision ? 7 : getAssetRule(posting.asset).precision;
+    totals.set(posting.asset, (totals.get(posting.asset) || 0n) + signedUnits(posting.amount, precision));
   }
   return totals;
 };
@@ -365,7 +427,7 @@ const listLedgerDiscrepancies = async ({ prisma, maxEntries = 500 } = {}) => {
   });
   const discrepancies = [];
   for (const entry of entries) {
-    const totals = sumPostingsByAsset(entry.postings);
+    const totals = sumPostingsByAsset(entry.postings, entry.transaction?.metadata?.pathPayment?.sourceDebit);
     for (const [asset, total] of totals.entries()) {
       if (total !== 0n) {
         discrepancies.push({ type: 'unbalanced_entry', journalEntryId: entry.id, transactionId: entry.transactionId, asset });

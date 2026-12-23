@@ -57,14 +57,29 @@ const expiredTx = (overrides = {}) => ({
   ...overrides,
 });
 
-const makeHorizon = ({ txResult, payments = [] } = {}) => ({
+// `ledgerClosedAt` is the close time of the latest ledger Horizon reports;
+// it defaults to now. Pass `ledgerClosedAt: 'error'` to make that lookup fail.
+const makeHorizon = ({ txResult, payments = [], ledgerClosedAt = new Date() } = {}) => ({
   transactions: () => ({
-    transactionHash: () => ({
+    transaction: () => ({
       call: async () => {
         if (txResult === 'found') return { successful: true };
         if (txResult === 'failed') return { successful: false };
+        if (txResult === '429' || txResult === '503') {
+          throw Object.assign(new Error(`Request failed with status code ${txResult}`), { response: { status: Number(txResult) } });
+        }
         throw { response: { status: 404 } };
       },
+    }),
+  }),
+  ledgers: () => ({
+    order: () => ({
+      limit: () => ({
+        call: async () => {
+          if (ledgerClosedAt === 'error') throw new Error('socket hang up');
+          return { records: [{ closed_at: new Date(ledgerClosedAt).toISOString() }] };
+        },
+      }),
     }),
   }),
   payments: () => ({
@@ -107,21 +122,21 @@ const makePrisma = (txList) => {
 // ---------------------------------------------------------------------------
 // Confirmed: Horizon returns successful=true → success + receipt callback
 // ---------------------------------------------------------------------------
-test('reconcileStaleTransactions: txHash confirmed on Horizon → success and receipt callback fired', async () => {
+test('reconcileStaleTransactions: txHash confirmed on Horizon → success', async () => {
   const prisma = makePrisma([recentPendingTx()]);
-  const receipts = [];
+  const transitions = [];
 
   await reconcileStaleTransactions({
     prisma,
     horizonServer: makeHorizon({ txResult: 'found' }),
-    onReceipt: async (tx) => receipts.push(tx),
+    onTransition: async (tx, toState) => transitions.push([tx.id, toState]),
   });
 
   assert.equal(prisma._updated.length, 1);
   assert.equal(prisma._updated[0].data.status, 'success');
   assert.ok(prisma._updated[0].data.explorerUrl.includes('hash_abc'));
   assert.ok(prisma._updated[0].data.metadata.confirmedAt, 'confirmedAt must be recorded');
-  assert.equal(receipts.length, 1, 'receipt callback must fire exactly once on confirmation');
+  assert.deepEqual(transitions, [['tx_100', 'success']]);
 });
 
 // ---------------------------------------------------------------------------
@@ -181,12 +196,102 @@ test('reconcileStaleTransactions: Horizon 404 after ledger sequence window close
 });
 
 // ---------------------------------------------------------------------------
+// maxTime boundary: expiry follows the latest closed ledger, not the local clock
+// ---------------------------------------------------------------------------
+test('reconcileStaleTransactions: Horizon 404 is only conclusive once a ledger closes past the window', async () => {
+  const lastWrite = new Date(Date.now() - 30 * 60 * 1000);
+  const windowEnd = lastWrite.getTime() + 5 * 60 * 1000;
+  const cases = [
+    { name: 'ledger still before the window end', ledgerClosedAt: windowEnd - 1000, expected: undefined },
+    { name: 'ledger exactly at the window end', ledgerClosedAt: windowEnd, expected: undefined },
+    { name: 'ledger past the window end', ledgerClosedAt: windowEnd + 1000, expected: 'expired' },
+  ];
+
+  for (const { name, ledgerClosedAt, expected } of cases) {
+    const prisma = makePrisma([expiredTx({ createdAt: lastWrite, updatedAt: lastWrite })]);
+
+    await reconcileStaleTransactions({
+      prisma,
+      horizonServer: makeHorizon({ txResult: '404', ledgerClosedAt }),
+    });
+
+    assert.equal(prisma._updated[0]?.data.status, expected, name);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Retried payment: the window runs from the last write, not from createdAt
+// ---------------------------------------------------------------------------
+test('reconcileStaleTransactions: Horizon 404 on a payment rewritten 1 min ago → no change even if created long ago', async () => {
+  const prisma = makePrisma([expiredTx({ updatedAt: new Date(Date.now() - 60 * 1000) })]);
+
+  await reconcileStaleTransactions({
+    prisma,
+    horizonServer: makeHorizon({ txResult: '404' }),
+  });
+
+  assert.equal(prisma._updated.length, 0, 'a freshly rebuilt envelope may still land');
+});
+
+// ---------------------------------------------------------------------------
+// Inconclusive Horizon answers never fail a payment that has a txHash
+// ---------------------------------------------------------------------------
+for (const txResult of ['429', '503']) {
+  test(`reconcileStaleTransactions: Horizon ${txResult} on an old txHash → no status change`, async () => {
+    const prisma = makePrisma([expiredTx()]);
+
+    await reconcileStaleTransactions({
+      prisma,
+      horizonServer: makeHorizon({ txResult }),
+    });
+
+    assert.equal(prisma._updated.length, 0, `a ${txResult} says nothing about the transaction`);
+  });
+}
+
+test('reconcileStaleTransactions: Horizon 404 but the latest ledger cannot be read → no status change', async () => {
+  const prisma = makePrisma([expiredTx()]);
+
+  await reconcileStaleTransactions({
+    prisma,
+    horizonServer: makeHorizon({ txResult: '404', ledgerClosedAt: 'error' }),
+  });
+
+  assert.equal(prisma._updated.length, 0, 'expiry cannot be proven without a ledger close time');
+});
+
+// ---------------------------------------------------------------------------
+// The real SDK builder: only the HTTP client is stubbed, so a wrong method
+// name on TransactionCallBuilder fails here instead of being hidden by a mock.
+// ---------------------------------------------------------------------------
+test('reconcileStaleTransactions: looks up the hash through the real Horizon SDK builder', async (t) => {
+  const { Horizon } = require('@stellar/stellar-sdk');
+  const requested = [];
+  t.mock.method(Horizon.AxiosClient, 'get', async (url) => {
+    requested.push(url);
+    if (url.includes('/transactions/hash_old')) {
+      return { data: { hash: 'hash_old', successful: true, created_at: '2026-12-01T00:00:00Z' } };
+    }
+    throw new Error(`unexpected request ${url}`);
+  });
+  const prisma = makePrisma([expiredTx()]);
+
+  await reconcileStaleTransactions({
+    prisma,
+    horizonServer: new Horizon.Server('https://horizon-testnet.stellar.org'),
+  });
+
+  assert.deepEqual(requested, ['https://horizon-testnet.stellar.org/transactions/hash_old']);
+  assert.equal(prisma._updated[0].data.status, 'success');
+});
+
+// ---------------------------------------------------------------------------
 // No txHash path: match via payment history → success + receipt
 // ---------------------------------------------------------------------------
-test('reconcileStaleTransactions: no txHash, payment history match → success and receipt callback', async () => {
+test('reconcileStaleTransactions: no txHash, payment history match → success', async () => {
   const tx = expiredTx({ txHash: null, destination: 'G_RECIPIENT' });
   const prisma = makePrisma([tx]);
-  const receipts = [];
+  const transitions = [];
 
   const horizonWithHistory = makeHorizon({
     payments: [{ type: 'payment', amount: '50', to: 'G_RECIPIENT', transaction_hash: 'hash_from_history' }],
@@ -195,12 +300,12 @@ test('reconcileStaleTransactions: no txHash, payment history match → success a
   await reconcileStaleTransactions({
     prisma,
     horizonServer: horizonWithHistory,
-    onReceipt: async (t) => receipts.push(t),
+    onTransition: async (t, toState) => transitions.push([t.id, toState]),
   });
 
   assert.equal(prisma._updated[0].data.status, 'success');
   assert.equal(prisma._updated[0].data.txHash, 'hash_from_history');
-  assert.equal(receipts.length, 1);
+  assert.deepEqual(transitions, [['tx_old', 'success']]);
 });
 
 // ---------------------------------------------------------------------------
@@ -238,6 +343,66 @@ test('reconcileStaleTransactions: no match found, window still open → no prema
   });
 
   assert.equal(prisma._updated.length, 0, 'must not fail a transaction while its window is still open');
+});
+
+// ---------------------------------------------------------------------------
+// onTransition hook (#1276)
+// ---------------------------------------------------------------------------
+// Honours the status filter, so a second run only sees rows still open.
+const makeStatefulPrisma = (tx) => {
+  const prisma = makePrisma([tx]);
+  const findAll = prisma.transaction.findMany;
+  prisma.transaction.findMany = async ({ where }) =>
+    (await findAll()).filter((row) => where.status.in.includes(row.status));
+  return prisma;
+};
+
+const TRANSITION_CASES = [
+  ['hash confirmed', recentPendingTx(), { txResult: 'found' }, 'success'],
+  ['payment history match', expiredTx({ txHash: null }), { payments: [{ type: 'payment', amount: '50', transaction_hash: 'h' }] }, 'success'],
+  ['unsuccessful on ledger', recentPendingTx(), { txResult: 'failed' }, 'failed'],
+  ['hash not found after the window', expiredTx(), {}, 'expired'],
+  ['no hash and no evidence', expiredTx({ txHash: null }), {}, 'failed'],
+];
+
+for (const [name, tx, horizon, toState] of TRANSITION_CASES) {
+  test(`onTransition: ${name} → called once with ${toState}, not again on a second run`, async () => {
+    const prisma = makeStatefulPrisma(tx);
+    const calls = [];
+    const run = () => reconcileStaleTransactions({
+      prisma,
+      horizonServer: makeHorizon(horizon),
+      onTransition: async (updated, state) => calls.push([updated.id, updated.status, state]),
+    });
+
+    assert.equal((await run()).updatedCount, 1);
+    assert.equal((await run()).updatedCount, 0);
+    assert.deepEqual(calls, [[tx.id, toState, toState]]);
+  });
+
+  test(`onTransition: ${name} → a throwing callback keeps the ${toState} transition`, async () => {
+    const prisma = makeStatefulPrisma(tx);
+    const result = await reconcileStaleTransactions({
+      prisma,
+      horizonServer: makeHorizon(horizon),
+      onTransition: async () => { throw new Error('callback down'); },
+    });
+
+    assert.equal(result.updatedCount, 1);
+    assert.equal((await prisma.transaction.findUnique({ where: { id: tx.id } })).status, toState);
+  });
+}
+
+test('onTransition: not called when another writer wins the compare-and-set', async () => {
+  const prisma = makeStatefulPrisma(recentPendingTx());
+  prisma.transaction.updateMany = async () => ({ count: 0 });
+  const calls = [];
+  await reconcileStaleTransactions({
+    prisma,
+    horizonServer: makeHorizon({ txResult: 'found' }),
+    onTransition: async (...args) => calls.push(args),
+  });
+  assert.equal(calls.length, 0);
 });
 
 // ---------------------------------------------------------------------------

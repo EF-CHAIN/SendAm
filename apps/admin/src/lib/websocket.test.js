@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { WebSocketManager } from './websocket';
+import { getToken } from './auth';
+
+vi.mock('./auth', () => ({ getToken: vi.fn(() => 'admin-session-token') }));
 
 describe('WebSocketManager', () => {
   let mockWsInstance;
@@ -88,5 +91,33 @@ describe('WebSocketManager', () => {
     // Advance past timeout without pong -> forces close
     vi.advanceTimersByTime(600);
     expect(mockWsInstance.close).toHaveBeenCalled();
+  });
+
+  it('authenticates with its first message and never puts the token in the URL (#1284)', () => {
+    const manager = new WebSocketManager('ws://localhost:3002/ws');
+
+    manager.connect();
+
+    const [url] = WebSocket.mock.calls[0];
+    expect(url).toBe('ws://localhost:3002/ws');
+    expect(String(url)).not.toContain('token');
+    expect(String(url)).not.toContain('admin-session-token');
+    expect(mockWsInstance.send).not.toHaveBeenCalled();
+
+    mockWsInstance.onopen();
+    expect(mockWsInstance.send).toHaveBeenNthCalledWith(
+      1,
+      JSON.stringify({ type: 'auth', token: 'admin-session-token' }),
+    );
+  });
+
+  it('sends no auth message when there is no session token', () => {
+    getToken.mockReturnValueOnce(null);
+    const manager = new WebSocketManager('ws://localhost:3002/ws');
+
+    manager.connect();
+    mockWsInstance.onopen();
+
+    expect(mockWsInstance.send).not.toHaveBeenCalled();
   });
 });

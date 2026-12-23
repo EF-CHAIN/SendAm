@@ -29,6 +29,7 @@
 //      trusted/spoofed cases. No resolution logic changes are needed —
 //      every function here reads from `TRUSTED_ISSUERS`.
 
+const config = require('../config/env');
 const { NETWORK_PROFILES } = require('../config/networkProfiles');
 
 /** Chain discriminator used in every canonical asset key this module mints. */
@@ -48,10 +49,23 @@ const TRUSTED_ISSUERS = Object.freeze({
         .map((profile) => [profile.id, profile.usdcIssuer]),
     ),
   ),
+  // EURC (#962), sourced the same way as USDC so the issuer still lives in
+  // exactly one place and is validated at startup. NGNT is intentionally
+  // absent here: it has no issuer we could verify to this standard, so it
+  // arrives (or does not) through `config.stellar.pathIssuers` below, which
+  // is driven by STELLAR_NGNT_ISSUER per deployment.
+  EURC: Object.freeze(
+    Object.fromEntries(
+      Object.values(NETWORK_PROFILES)
+        .filter((profile) => profile.eurcIssuer)
+        .map((profile) => [profile.id, profile.eurcIssuer]),
+    ),
+  ),
 });
 
 /** The configured issuer for `code` on `network`, or null if there isn't one. */
-const trustedIssuerFor = (network, code) => TRUSTED_ISSUERS[code]?.[network] || null;
+const trustedIssuerFor = (network, code) => TRUSTED_ISSUERS[code]?.[network]
+  || (network === config.stellar.network && Object.hasOwn(config.stellar.pathIssuers || {}, code) ? config.stellar.pathIssuers[code] : null) || null;
 
 /** Canonical identity for native XLM on a given network. */
 const nativeAssetId = (network) => ({

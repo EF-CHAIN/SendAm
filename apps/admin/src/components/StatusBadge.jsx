@@ -1,4 +1,15 @@
-import { CheckCircle2, Clock, XCircle, HelpCircle } from 'lucide-react';
+import {
+  AlertTriangle,
+  Ban,
+  CheckCheck,
+  CheckCircle2,
+  Clock,
+  HelpCircle,
+  Loader2,
+  RotateCcw,
+  TimerOff,
+  XCircle,
+} from 'lucide-react';
 
 // Status is never conveyed by hue alone (WCAG 1.4.1 Use of Colour). Each state
 // carries three redundant cues: the status word itself, a distinct glyph/icon, and
@@ -25,6 +36,36 @@ const STATUS_STYLES = {
     container: 'bg-red-100 dark:bg-red-950/50 text-red-900 dark:text-red-300',
     Icon: XCircle,
     glyph: '\u2715',
+  },
+  processing: {
+    container: 'bg-sky-100 dark:bg-sky-950/50 text-sky-900 dark:text-sky-300',
+    Icon: Loader2,
+    glyph: '\u21bb',
+  },
+  expired: {
+    container: 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200',
+    Icon: TimerOff,
+    glyph: '\u2298',
+  },
+  cancelled: {
+    container: 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200',
+    Icon: Ban,
+    glyph: '\u2296',
+  },
+  resolved: {
+    container: 'bg-green-100 dark:bg-green-950/50 text-green-900 dark:text-green-300',
+    Icon: CheckCheck,
+    glyph: '\u2714',
+  },
+  escalated: {
+    container: 'bg-amber-100 dark:bg-amber-950/50 text-amber-900 dark:text-amber-300',
+    Icon: AlertTriangle,
+    glyph: '\u25b2',
+  },
+  reversed: {
+    container: 'bg-amber-100 dark:bg-amber-950/50 text-amber-900 dark:text-amber-300',
+    Icon: RotateCcw,
+    glyph: '\u21ba',
   },
 };
 

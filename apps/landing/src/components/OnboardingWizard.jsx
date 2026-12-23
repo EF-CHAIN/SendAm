@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { Smartphone, Lock, Send, CheckCircle2, ArrowRight, ArrowLeft, RefreshCw, Sparkles, ChevronDown, Camera, FileText, Trash2, UploadCloud } from 'lucide-react';
-import { whatsappUrl } from '@/lib/links.js';
+import { whatsappCta } from '@/lib/links.js';
 import { compressImageForUpload } from '@/lib/imageCompression.js';
 import { COUNTRY_PRESETS, formatE164 } from '@/lib/phoneFormat.js';
 
@@ -18,7 +18,14 @@ function digitsOnly(str) {
 /** Compound phone picker: flag dropdown + auto-formatting number input. */
 function CountryPhonePicker({ country, onCountryChange, phone, onPhoneChange }) {
   const [open, setOpen] = useState(false);
+  const selectedIndex = Math.max(
+    0,
+    COUNTRY_PRESETS.findIndex((preset) => preset.code === country.code)
+  );
+  const [activeIndex, setActiveIndex] = useState(selectedIndex);
   const ref = useRef(null);
+  const triggerRef = useRef(null);
+  const optionRefs = useRef([]);
 
   // Close dropdown on outside click
   useEffect(() => {
@@ -29,12 +36,79 @@ function CountryPhonePicker({ country, onCountryChange, phone, onPhoneChange }) 
     return () => document.removeEventListener('mousedown', handleClick);
   }, []);
 
-  function handleCountrySelect(preset) {
+  // Move focus to the active option whenever the listbox opens or activeIndex changes
+  useEffect(() => {
+    if (open) {
+      optionRefs.current[activeIndex]?.focus();
+    }
+  }, [open, activeIndex]);
+
+  function openListbox(initialIndex = selectedIndex) {
+    setActiveIndex(initialIndex);
+    setOpen(true);
+  }
+
+  function closeListbox({ restoreFocus = false } = {}) {
+    setOpen(false);
+    if (restoreFocus) {
+      triggerRef.current?.focus();
+    }
+  }
+
+  function handleCountrySelect(preset, { restoreFocus = false } = {}) {
     onCountryChange(preset);
     // Re-format existing digits against new country
     const raw = digitsOnly(phone);
     onPhoneChange(formatE164(raw, preset));
-    setOpen(false);
+    closeListbox({ restoreFocus });
+  }
+
+  function handleTriggerKeyDown(e) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      openListbox(selectedIndex);
+    } else if (e.key === 'Escape' && open) {
+      e.preventDefault();
+      closeListbox({ restoreFocus: true });
+    }
+  }
+
+  function handleListboxKeyDown(e) {
+    const lastIndex = COUNTRY_PRESETS.length - 1;
+    switch (e.key) {
+      case 'ArrowDown':
+        e.preventDefault();
+        setActiveIndex((idx) => Math.min(idx + 1, lastIndex));
+        break;
+      case 'ArrowUp':
+        e.preventDefault();
+        setActiveIndex((idx) => Math.max(idx - 1, 0));
+        break;
+      case 'Home':
+        e.preventDefault();
+        setActiveIndex(0);
+        break;
+      case 'End':
+        e.preventDefault();
+        setActiveIndex(lastIndex);
+        break;
+      case 'Enter':
+      case ' ': {
+        e.preventDefault();
+        const chosen = COUNTRY_PRESETS[activeIndex];
+        if (chosen) handleCountrySelect(chosen, { restoreFocus: true });
+        break;
+      }
+      case 'Escape':
+        e.preventDefault();
+        closeListbox({ restoreFocus: true });
+        break;
+      case 'Tab':
+        closeListbox();
+        break;
+      default:
+        break;
+    }
   }
 
   function handleInput(e) {
@@ -43,6 +117,7 @@ function CountryPhonePicker({ country, onCountryChange, phone, onPhoneChange }) 
   }
 
   const isValid = country.regex.test(phone.replace(/\s/g, ''));
+  const activeOptionId = `wizard-country-option-${COUNTRY_PRESETS[activeIndex]?.code ?? country.code}`;
 
   return (
     <div className="relative max-w-md" ref={ref}>
@@ -51,12 +126,15 @@ function CountryPhonePicker({ country, onCountryChange, phone, onPhoneChange }) 
       } overflow-hidden focus-within:ring-2 focus-within:ring-primary/20 focus-within:border-primary transition`}>
         {/* Country flag dropdown trigger */}
         <button
+          ref={triggerRef}
           type="button"
           id="wizard-country-picker"
           aria-label={`Selected country: ${country.name} (${country.dialCode}). Click to change.`}
           aria-haspopup="listbox"
           aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}
+          aria-controls={open ? 'wizard-country-listbox' : undefined}
+          onClick={() => (open ? closeListbox() : openListbox(selectedIndex))}
+          onKeyDown={handleTriggerKeyDown}
           className="flex items-center gap-1.5 px-3 py-3 bg-slate-50 border-r border-slate-200 text-slate-700 hover:bg-slate-100 transition shrink-0 text-sm font-medium"
         >
           <span aria-hidden="true" className="text-xl leading-none">{country.flag}</span>
@@ -92,17 +170,26 @@ function CountryPhonePicker({ country, onCountryChange, phone, onPhoneChange }) 
       {/* Country dropdown listbox */}
       {open && (
         <ul
+          id="wizard-country-listbox"
           role="listbox"
           aria-label="Select country"
+          aria-activedescendant={activeOptionId}
+          onKeyDown={handleListboxKeyDown}
           className="absolute z-50 top-full mt-1 left-0 w-56 bg-white rounded-xl border border-slate-200 shadow-lg overflow-hidden"
         >
-          {COUNTRY_PRESETS.map((preset) => (
+          {COUNTRY_PRESETS.map((preset, index) => (
             <li
               key={preset.code}
+              id={`wizard-country-option-${preset.code}`}
+              ref={(el) => {
+                optionRefs.current[index] = el;
+              }}
               role="option"
+              tabIndex={index === activeIndex ? 0 : -1}
               aria-selected={preset.code === country.code}
               onClick={() => handleCountrySelect(preset)}
-              className={`flex items-center gap-3 px-4 py-2.5 cursor-pointer text-sm hover:bg-slate-50 transition ${
+              onMouseEnter={() => setActiveIndex(index)}
+              className={`flex items-center gap-3 px-4 py-2.5 cursor-pointer text-sm hover:bg-slate-50 focus:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary transition ${
                 preset.code === country.code ? 'bg-primary/5 text-primary font-semibold' : 'text-slate-700'
               }`}
             >
@@ -203,6 +290,7 @@ export default function OnboardingWizard() {
   const [recipient, setRecipient] = useState(initialDraft?.recipient ?? DEFAULT_RECIPIENT);
   const [simulating, setSimulating] = useState(false);
   const [completed, setCompleted] = useState(false);
+  const [stepError, setStepError] = useState('');
   const [idDocs, setIdDocs] = useState([]);
   const [dragActive, setDragActive] = useState(false);
   const browseInputRef = useRef(null);
@@ -292,13 +380,48 @@ export default function OnboardingWizard() {
   }, [phone, transferAmount, recipient, currentStep, completed]);
 
   const handlePinChange = (index, value) => {
-    if (value.length > 1) value = value.slice(-1);
+    const cleaned = value.replace(/\D/g, '');
+    const digit = cleaned.length > 1 ? cleaned.slice(-1) : cleaned;
     const newPin = [...pin];
-    newPin[index] = value;
+    newPin[index] = digit;
     setPin(newPin);
+    if (stepError) setStepError('');
+  };
+
+  const validateCurrentStep = () => {
+    if (currentStep === 1) {
+      if (!selectedCountry.regex.test(phone.replace(/\s/g, ''))) {
+        return `Please enter a valid ${selectedCountry.name} phone number (e.g. ${selectedCountry.placeholder}).`;
+      }
+      return '';
+    }
+    if (currentStep === 2) {
+      if (!pin.every((d) => /^\d$/.test(d))) {
+        return 'Please enter all 4 digits of your security PIN to continue.';
+      }
+      return '';
+    }
+    if (currentStep === 3) {
+      const amount = Number(transferAmount);
+      if (!transferAmount.trim() || !Number.isFinite(amount) || amount <= 0) {
+        return 'Please enter a valid transfer amount greater than 0.';
+      }
+      if (digitsOnly(recipient).length < 7) {
+        return 'Please enter a valid recipient phone number.';
+      }
+      return '';
+    }
+    return '';
   };
 
   const handleNext = () => {
+    const validationError = validateCurrentStep();
+    if (validationError) {
+      setStepError(validationError);
+      return;
+    }
+    setStepError('');
+
     if (currentStep < 3) {
       setCurrentStep((s) => s + 1);
     } else {
@@ -315,14 +438,20 @@ export default function OnboardingWizard() {
     if (currentStep > 1) {
       setCurrentStep((s) => s - 1);
       setCompleted(false);
+      setStepError('');
     }
   };
+
+  // With no VITE_WHATSAPP_NUMBER there is no real wallet to start, so the
+  // button points at "How it works" instead of a bare wa.me link.
+  const completionCta = whatsappCta('create wallet', 'Start Real Wallet on WhatsApp');
 
   const handleReset = () => {
     clearDraft();
     setCurrentStep(1);
     setCompleted(false);
     setSimulating(false);
+    setStepError('');
     setPin(['', '', '', '']);
     setSelectedCountry(DEFAULT_COUNTRY);
     setPhone(`${DEFAULT_COUNTRY.dialCode} ${DEFAULT_COUNTRY.format('8012345678')}`);
@@ -334,6 +463,7 @@ export default function OnboardingWizard() {
   const handleClearDraft = () => {
     clearDraft();
     setCurrentStep(1);
+    setStepError('');
     setPin(['', '', '', '']);
     setSelectedCountry(DEFAULT_COUNTRY);
     setPhone(`${DEFAULT_COUNTRY.dialCode} ${DEFAULT_COUNTRY.format('8012345678')}`);
@@ -446,9 +576,15 @@ export default function OnboardingWizard() {
                       </label>
                       <CountryPhonePicker
                         country={selectedCountry}
-                        onCountryChange={setSelectedCountry}
+                        onCountryChange={(preset) => {
+                          setSelectedCountry(preset);
+                          if (stepError) setStepError('');
+                        }}
                         phone={phone}
-                        onPhoneChange={setPhone}
+                        onPhoneChange={(nextPhone) => {
+                          setPhone(nextPhone);
+                          if (stepError) setStepError('');
+                        }}
                       />
                     </div>
                     {/* Identity document upload */}
@@ -608,16 +744,18 @@ export default function OnboardingWizard() {
                       </p>
                     </div>
                     <div>
-                      <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-2">
+                      <span id="wizard-pin-label" className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-2">
                         4-Digit PIN
-                      </label>
-                      <div className="flex gap-3 max-w-xs">
+                      </span>
+                      <div role="group" aria-labelledby="wizard-pin-label" className="flex gap-3 max-w-xs">
                         {[0, 1, 2, 3].map((idx) => (
                           <input
                             key={idx}
                             id={`wizard-pin-${idx}`}
                             type="password"
+                            inputMode="numeric"
                             maxLength={1}
+                            aria-label={`PIN digit ${idx + 1}`}
                             value={pin[idx]}
                             onChange={(e) => handlePinChange(idx, e.target.value)}
                             className="w-12 h-14 text-center text-xl font-bold rounded-xl border border-slate-200 text-slate-900 focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition"
@@ -653,7 +791,10 @@ export default function OnboardingWizard() {
                           id="wizard-amount"
                           type="text"
                           value={transferAmount}
-                          onChange={(e) => setTransferAmount(e.target.value)}
+                          onChange={(e) => {
+                            setTransferAmount(e.target.value);
+                            if (stepError) setStepError('');
+                          }}
                           className="w-full px-4 py-3 rounded-xl border border-slate-200 text-slate-900 font-bold focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition"
                         />
                       </div>
@@ -665,7 +806,10 @@ export default function OnboardingWizard() {
                           id="wizard-recipient"
                           type="text"
                           value={recipient}
-                          onChange={(e) => setRecipient(e.target.value)}
+                          onChange={(e) => {
+                            setRecipient(e.target.value);
+                            if (stepError) setStepError('');
+                          }}
                           className="w-full px-4 py-3 rounded-xl border border-slate-200 text-slate-900 font-medium focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition"
                         />
                       </div>
@@ -683,19 +827,18 @@ export default function OnboardingWizard() {
                   Simulated Onboarding & Transfer Complete!
                 </h3>
                 <p className="text-sm text-slate-600 max-w-md mx-auto">
-                  Your phone number is active on the Stellar ledger. In live usage, you can now send payments in WhatsApp simply by typing:
+                  This was a simulation in your browser. Nothing was created on the Stellar network and no money moved. Once SendAm's WhatsApp bot is live, a payment like this one would be sent by typing:
                 </p>
                 <div className="inline-block bg-slate-900 text-emerald-400 font-mono text-sm px-4 py-2 rounded-lg shadow-sm">
                   send 25 usdc to {recipient}
                 </div>
                 <div className="pt-4 flex flex-col sm:flex-row items-center justify-center gap-3">
                   <a
-                    href={whatsappUrl('create wallet')}
-                    target="_blank"
-                    rel="noopener noreferrer"
+                    href={completionCta.href}
+                    {...(completionCta.external ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
                     className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-primary font-semibold text-white hover:bg-emerald-600 shadow-md shadow-emerald-600/20 transition"
                   >
-                    Start Real Wallet on WhatsApp
+                    {completionCta.label}
                     <ArrowRight className="w-4 h-4" />
                   </a>
                   <button
@@ -707,6 +850,17 @@ export default function OnboardingWizard() {
                     Reset Simulation
                   </button>
                 </div>
+              </div>
+            )}
+
+            {/* Validation Error Alert */}
+            {!completed && stepError && (
+              <div
+                role="alert"
+                data-testid="wizard-step-error"
+                className="mt-5 px-4 py-3 rounded-xl bg-red-50 border border-red-200 text-sm font-medium text-red-700"
+              >
+                {stepError}
               </div>
             )}
 

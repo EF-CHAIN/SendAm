@@ -4,10 +4,12 @@ import { SlidersHorizontal } from 'lucide-react';
 import { getAdminTransactions, exportAdminTransactions } from '@/lib/adminApi';
 import { useListQuery } from '@/lib/useListQuery';
 import { formatDate } from '@shared/formatDate';
+import { formatAmountSafe } from '@shared/formatCurrency.js';
 import { normalizeError } from '@shared/normalizeError.js';
 import DataTable from '@/components/DataTable';
 import Loader from '@shared/Loader';
 import StatusBadge from '@/components/StatusBadge';
+import PayoutStatusBadge from '@/components/PayoutStatusBadge';
 import Pagination from '@/components/Pagination';
 import FilterBar from '@/components/FilterBar';
 import LiveFeedIndicator from '@/components/LiveFeedIndicator';
@@ -21,7 +23,7 @@ import { getWebSocketManager } from '@/lib/websocket';
 export default function Transactions() {
   const navigate = useNavigate();
   const { params, getFilter, setFilter, resetFilters, goNext, goPrev } = useListQuery([
-    'status', 'asset', 'rail', 'phone', 'userId', 'identifier', 'from', 'to',
+    'status', 'asset', 'rail', 'phone', 'userId', 'identifier', 'from', 'to', 'corridor', 'minAmount', 'maxAmount', 'riskTier',
   ]);
   const [showFilters, setShowFilters] = useState(true);
   const [transactions, setTransactions] = useState([]);
@@ -32,13 +34,15 @@ export default function Transactions() {
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState(null);
 
-  const handleExport = async () => {
+  const handleExport = async (format) => {
     try {
       setExporting(true);
       setExportError(null);
-      await exportAdminTransactions(params);
+      await exportAdminTransactions(format === 'pdf' ? { ...params, format } : params);
     } catch (err) {
-      setExportError(err.response?.data?.message || 'Failed to export transactions');
+      const body = err.response?.data;
+      const error = body instanceof Blob ? await body.text().then(JSON.parse).catch(() => null) : body;
+      setExportError(error?.error?.message || error?.message || 'Failed to export transactions');
     } finally {
       setExporting(false);
     }
@@ -74,6 +78,7 @@ export default function Transactions() {
 
     const handleNewTx = (newTx) => {
       if (!newTx) return;
+      if (['corridor', 'minAmount', 'maxAmount', 'riskTier'].some((key) => params[key])) return;
       const tx = newTx.transaction || newTx;
       const txId = tx._id || tx.id;
       if (!txId) return;
@@ -99,7 +104,7 @@ export default function Transactions() {
       unsubSettled();
       unsubCreated();
     };
-  }, []);
+  }, [params]);
 
   const columns = [
     { header: 'ID / Hash', render: (row) => (
@@ -109,7 +114,7 @@ export default function Transactions() {
     )},
     { header: 'User Phone', render: (row) => row.userId?.phoneNumber || 'Unknown' },
     { header: 'Type', accessor: 'type', sortable: true, render: (row) => <span className="capitalize font-medium text-gray-700">{row.type}</span> },
-    { header: 'Amount', accessor: 'amount', sortable: true, render: (row) => <span className="font-bold">{row.amount} {row.asset}</span> },
+    { header: 'Amount', accessor: 'amount', sortable: true, render: (row) => <span className="font-bold">{formatAmountSafe(row.amount, row.asset)}</span> },
     { header: 'Rail', render: (row) => <span className="capitalize">{row.rail}</span> },
     { header: 'Destination', render: (row) => (
       <span className="font-mono text-xs text-gray-500">
@@ -128,6 +133,21 @@ export default function Transactions() {
       </a>
     ) : '—' },
     { header: 'Status', accessor: 'status', sortable: true, render: (row) => <StatusBadge status={row.status} /> },
+    {
+      header: 'Payout',
+      render: (row) => {
+        const payout = row.metadata?.payout;
+        if (!payout) {
+          return <span className="text-xs text-gray-500">Not applicable</span>;
+        }
+        return (
+          <div className="flex flex-col items-start gap-1">
+            {payout.partner && <span className="text-xs font-medium text-gray-700">{payout.partner}</span>}
+            <PayoutStatusBadge status={payout.status} />
+          </div>
+        );
+      },
+    },
     { header: 'Date', accessor: 'createdAt', sortable: true, render: (row) => formatDate(row.createdAt) },
   ];
 
@@ -160,12 +180,20 @@ export default function Transactions() {
           </span>
           <button
             type="button"
-            onClick={handleExport}
+            onClick={() => handleExport('csv')}
             disabled={exporting}
             className="text-sm rounded-lg border border-gray-200 bg-white px-3 py-1.5 font-medium shadow-sm hover:bg-gray-50 disabled:opacity-50"
             data-testid="export-transactions"
           >
             {exporting ? 'Exporting…' : 'Export CSV'}
+          </button>
+          <button
+            type="button"
+            onClick={() => handleExport('pdf')}
+            disabled={exporting}
+            className="text-sm rounded-lg border border-gray-200 bg-white px-3 py-1.5 font-medium shadow-sm hover:bg-gray-50 disabled:opacity-50"
+          >
+            Export signed PDF
           </button>
         </div>
       </div>
@@ -179,12 +207,16 @@ export default function Transactions() {
       {showFilters && (
         <FilterBar
           fields={[
-            { key: 'status', label: 'Status', type: 'select', options: ['pending', 'processing', 'success', 'failed'] },
+            { key: 'status', label: 'Status', type: 'select', options: ['pending', 'processing', 'success', 'failed', 'expired', 'cancelled', 'resolved', 'escalated', 'reversed'] },
             { key: 'asset', label: 'Asset', placeholder: 'e.g. USDC' },
             { key: 'rail', label: 'Rail', placeholder: 'e.g. stellar' },
             { key: 'phone', label: 'User Phone', placeholder: 'Search phone…' },
             { key: 'userId', label: 'User ID', placeholder: 'User ID…' },
             { key: 'identifier', label: 'Tx ID / Hash', placeholder: 'id, txHash…' },
+            { key: 'corridor', label: 'Corridor', placeholder: 'e.g. NG-GH or domestic' },
+            { key: 'minAmount', label: 'Minimum asset amount' },
+            { key: 'maxAmount', label: 'Maximum asset amount' },
+            { key: 'riskTier', label: 'Risk tier', type: 'select', options: ['low', 'medium', 'high', 'critical'] },
             { key: 'from', label: 'From', type: 'date' },
             { key: 'to', label: 'To', type: 'date' },
           ]}

@@ -45,6 +45,10 @@ export default function NetworkStatusBanner({
 
   const toastTimeoutRef = useRef(null);
   const countdownIntervalRef = useRef(null);
+  // An explicit pendingActions prop overrides the retry queue's count; going offline and the
+  // offline poll must not replace it with the queue's own (usually different) number.
+  const pendingActionsRef = useRef(pendingActions);
+  pendingActionsRef.current = pendingActions;
 
   // Sync external pendingActions prop if provided
   useEffect(() => {
@@ -96,7 +100,9 @@ export default function NetworkStatusBanner({
     const handleOfflineEvent = () => {
       setIsOnline(false);
       setShowRecoveredToast(false);
-      setPendingRetries(getPendingRetryCount());
+      setPendingRetries(
+        typeof pendingActionsRef.current === 'number' ? pendingActionsRef.current : getPendingRetryCount()
+      );
       setRetryCountdown(15);
     };
 
@@ -138,6 +144,7 @@ export default function NetworkStatusBanner({
 
     countdownIntervalRef.current = setInterval(() => {
       setPendingRetries((prev) => {
+        if (typeof pendingActionsRef.current === 'number') return prev;
         const currentCount = getPendingRetryCount();
         return currentCount !== prev ? currentCount : prev;
       });

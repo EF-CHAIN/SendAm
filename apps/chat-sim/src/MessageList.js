@@ -9,6 +9,18 @@ import {
   View,
 } from 'react-native';
 import MessageCopyButton from './MessageCopyButton';
+import { voiceService } from './engine/voiceService';
+import { getQuoteCountdownState } from './paymentRequest';
+
+/**
+ * Widget state for assistive tech. React Native reads accessibilityState;
+ * React Native Web 0.21 ignores it and only forwards aria-* props.
+ */
+export function a11yState(state) {
+  const props = { accessibilityState: state };
+  for (const [key, value] of Object.entries(state)) props[`aria-${key}`] = value;
+  return props;
+}
 
 function VectorCheckmark({ color, size = 11 }) {
   return (
@@ -40,15 +52,35 @@ function VectorDoubleCheckmark({ color, size = 11 }) {
 
 const WAVEFORM_BARS = [8, 14, 20, 12, 24, 18, 10, 22, 26, 16, 20, 14, 18, 10, 16, 12, 22, 14, 8];
 
+function formatParsedIntentBadge(parsedIntent) {
+  if (!parsedIntent) return null;
+  if (typeof parsedIntent === 'string') return parsedIntent;
+  const parts = [];
+  if (parsedIntent.action) parts.push(String(parsedIntent.action).toUpperCase());
+  if (parsedIntent.amount != null) {
+    parts.push(`${parsedIntent.amount}${parsedIntent.currency ? ` ${parsedIntent.currency}` : ''}`);
+  }
+  if (parsedIntent.recipient) parts.push(`→ ${parsedIntent.recipient}`);
+  return parts.length > 0 ? parts.join(' · ') : 'Parsed Intent';
+}
+
 function VoiceBubble({ item, isUser }) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [speed, setSpeed] = useState(1);
+  const [transcriptExpanded, setTranscriptExpanded] = useState(false);
   const totalDuration = item.duration || 3;
   const timerRef = useRef(null);
+  const transcript = typeof item.transcript === 'string' && item.transcript.trim() ? item.transcript.trim() : null;
+  const intentLabel = formatParsedIntentBadge(item.parsedIntent);
 
   useEffect(() => {
     if (isPlaying) {
+      try {
+        voiceService?.playSimulatedAudio?.(transcript, { rate: speed });
+      } catch {
+        // Gracefully ignore missing audio playback APIs in headless environments
+      }
       const stepSeconds = 0.1 * speed;
       timerRef.current = setInterval(() => {
         setCurrentTime((prev) => {
@@ -62,9 +94,21 @@ function VoiceBubble({ item, isUser }) {
       }, 100);
     } else {
       clearInterval(timerRef.current);
+      try {
+        voiceService?.stopSpeaking?.();
+      } catch {
+        // Ignore in headless environments
+      }
     }
-    return () => clearInterval(timerRef.current);
-  }, [isPlaying, speed, totalDuration]);
+    return () => {
+      clearInterval(timerRef.current);
+      try {
+        voiceService?.stopSpeaking?.();
+      } catch {
+        // Ignore in headless environments
+      }
+    };
+  }, [isPlaying, speed, totalDuration, transcript]);
 
   function togglePlay() {
     setIsPlaying((prev) => !prev);
@@ -98,6 +142,8 @@ function VoiceBubble({ item, isUser }) {
       <View className="flex-row items-center gap-2">
         <Pressable
           testID="voice-play-button"
+          accessibilityRole="button"
+          accessibilityLabel={isPlaying ? 'Pause voice note' : 'Play voice note'}
           onPress={togglePlay}
           className={`w-9 h-9 rounded-full items-center justify-center ${isUser ? 'bg-white' : 'bg-green-600'}`}
         >
@@ -114,6 +160,8 @@ function VoiceBubble({ item, isUser }) {
               <Pressable
                 key={idx}
                 testID={`waveform-bar-${idx}`}
+                accessibilityRole="button"
+                accessibilityLabel={`Seek to ${formatTime(barFraction * totalDuration)}`}
                 onPress={() => handleScrub(idx)}
                 className="py-1 px-0.5 justify-center"
               >
@@ -132,6 +180,8 @@ function VoiceBubble({ item, isUser }) {
 
         <Pressable
           testID="voice-speed-pill"
+          accessibilityRole="button"
+          accessibilityLabel={`Playback speed ${speed}x`}
           onPress={cycleSpeed}
           className={`px-2 py-1 rounded-full ${isUser ? 'bg-green-600 border border-white' : 'bg-gray-300'}`}
         >
@@ -149,6 +199,56 @@ function VoiceBubble({ item, isUser }) {
           WhatsApp Audio Note
         </Text>
       </View>
+
+      {(transcript || intentLabel) && (
+        <View className="mt-1 pt-1 border-t border-white/20">
+          <View className="flex-row items-center justify-between gap-2 flex-wrap">
+            {intentLabel && (
+              <View
+                testID="voice-intent-badge"
+                className={`px-2 py-0.5 rounded-full ${isUser ? 'bg-green-700/70' : 'bg-emerald-100'}`}
+              >
+                <Text className={`text-[10px] font-semibold ${isUser ? 'text-white' : 'text-emerald-800'}`}>
+                  {intentLabel}
+                </Text>
+              </View>
+            )}
+            {transcript && (
+              <Pressable
+                testID="voice-transcript-toggle"
+                accessibilityRole="button"
+                accessibilityLabel={transcriptExpanded ? 'Hide ASR transcript' : 'Show ASR transcript'}
+                {...a11yState({ expanded: transcriptExpanded })}
+                onPress={() => setTranscriptExpanded((prev) => !prev)}
+                className="px-1.5 py-0.5 rounded"
+              >
+                <Text className={`text-[10px] font-semibold underline ${isUser ? 'text-green-100' : 'text-emerald-700'}`}>
+                  {transcriptExpanded ? 'Hide transcript' : 'Transcript'}
+                </Text>
+              </Pressable>
+            )}
+          </View>
+          {transcript && !transcriptExpanded && (
+            <Text
+              testID="voice-transcript"
+              numberOfLines={1}
+              className={`mt-1 text-[11px] italic ${isUser ? 'text-green-50' : 'text-gray-700'}`}
+            >
+              {transcript}
+            </Text>
+          )}
+          {transcript && transcriptExpanded && (
+            <View
+              testID="voice-transcript-panel"
+              className={`mt-1.5 p-2 rounded-lg ${isUser ? 'bg-green-600/60' : 'bg-white/80'}`}
+            >
+              <Text className={`text-[11px] leading-4 ${isUser ? 'text-white' : 'text-gray-800'}`}>
+                {transcript}
+              </Text>
+            </View>
+          )}
+        </View>
+      )}
     </View>
   );
 }
@@ -287,6 +387,18 @@ function ReceiptStatus({ status }) {
         </View>
       );
       break;
+    case 'failed':
+      content = (
+        <View
+          testID="status-failed"
+          accessibilityLabel="Not sent"
+          className="w-4 h-4 rounded-full bg-red-700 items-center justify-center"
+          style={{ marginLeft: 2 }}
+        >
+          <Text className="text-[10px] font-bold text-white">!</Text>
+        </View>
+      );
+      break;
     default:
       return null;
   }
@@ -302,6 +414,35 @@ function ReceiptStatus({ status }) {
     >
       {content}
     </Animated.View>
+  );
+}
+
+/** Why a user message was not sent, with a way to resend it. */
+function SendFailure({ item, onRetry, disabled, darkMode }) {
+  const { message, correlationId } = item.sendError;
+  return (
+    <View testID="send-failure" className="self-end items-end max-w-[80%]">
+      <View accessibilityRole="alert">
+        <Text className="text-xs text-right" style={{ color: darkMode ? '#fca5a5' : '#b91c1c' }}>
+          {message}
+        </Text>
+        {correlationId ? (
+          <Text selectable className="text-[10px] text-right" style={{ color: darkMode ? '#d1d7db' : '#4b5563' }}>
+            {`Correlation ID: ${correlationId}`}
+          </Text>
+        ) : null}
+      </View>
+      <Pressable
+        testID="retry-button"
+        accessibilityRole="button"
+        accessibilityLabel="Retry sending message"
+        disabled={disabled}
+        onPress={() => onRetry?.(item)}
+        className={`mt-1 rounded-full border border-red-700 bg-white px-3 py-1 ${disabled ? 'opacity-50' : 'active:opacity-70'}`}
+      >
+        <Text className="text-xs font-semibold text-red-700">Retry</Text>
+      </Pressable>
+    </View>
   );
 }
 
@@ -344,7 +485,7 @@ export function splitForHighlight(text, query) {
 }
 
 /** Bubble text with search matches highlighted in yellow. */
-function MessageText({ item, isUser, searchQuery, isActiveMatch, darkMode = false }) {
+function MessageText({ item, isUser, searchQuery, isActiveMatch, darkMode = false, label }) {
   const base = isUser ? 'text-white' : 'text-gray-900';
   const baseStyle = {
     flexShrink: 1,
@@ -355,13 +496,13 @@ function MessageText({ item, isUser, searchQuery, isActiveMatch, darkMode = fals
   const segments = splitForHighlight(item.text, searchQuery);
   if (!searchQuery || segments.every((s) => !s.match)) {
     return (
-      <Text style={baseStyle} className={base}>
+      <Text style={baseStyle} className={base} accessibilityLabel={label}>
         {item.text}
       </Text>
     );
   }
   return (
-    <Text style={baseStyle} className={base} testID={`highlighted-text-${item.id}`}>
+    <Text style={baseStyle} className={base} accessibilityLabel={label} testID={`highlighted-text-${item.id}`}>
       {segments.map((segment, idx) =>
         segment.match ? (
           <Text
@@ -455,6 +596,23 @@ export function parseListMessage(message) {
 
 export function parseQuickReplies(message) {
   if (!message || message.sender !== 'bot') return [];
+  if (
+    message.interactive &&
+    typeof message.interactive === 'object' &&
+    message.interactive.type === 'button' &&
+    Array.isArray(message.interactive.action?.buttons) &&
+    message.interactive.action.buttons.length > 0
+  ) {
+    return message.interactive.action.buttons
+      .map((btn, i) => {
+        const reply = btn?.reply || btn;
+        const label = reply?.title || reply?.label || reply?.text;
+        const payload = reply?.id || reply?.payload || label;
+        if (!label) return null;
+        return { id: reply?.id || `btn-${i}`, label: String(label), payload: String(payload) };
+      })
+      .filter(Boolean);
+  }
   if (Array.isArray(message.quickReplies) && message.quickReplies.length > 0) {
     return message.quickReplies.map((r, i) => {
       if (typeof r === 'string') return { id: `qr-${i}`, label: r, payload: r };
@@ -503,6 +661,56 @@ export function parseQuickReplies(message) {
   }
 
   return replies;
+}
+
+const STATUS_LABELS = {
+  pending: 'sending', sent: 'sent', delivered: 'delivered', read: 'read', failed: 'failed to send',
+};
+
+/** Spoken form of a message, e.g. "You, 10:42: balance, delivered". */
+export function messageLabel(message) {
+  const isUser = message.sender === 'user';
+  const time = formatTime(message.timestamp ?? message.createdAt);
+  const list = isUser ? null : parseListMessage(message);
+  const { attachment } = message;
+  const body = [
+    attachment && `${attachment.type === 'photo' ? 'Photo' : 'Document'} ${attachment.name || ''}`.trim(),
+    list ? list.body || 'Choose an option' : message.text,
+  ].filter(Boolean).join(', ');
+  const status = isUser ? STATUS_LABELS[message.status] : null;
+  return `${isUser ? 'You' : 'SendAm'}${time ? `, ${time}` : ''}: ${body}${status ? `, ${status}` : ''}`;
+}
+
+/** The single polite live region that reads out new bot messages. */
+export function MessageAnnouncer({ messages }) {
+  const seen = useRef(messages.length);
+  const [announcement, setAnnouncement] = useState({ text: '', count: 0 });
+
+  useEffect(() => {
+    // Polling can swap a message's id, but the list only ever grows at the
+    // end, so length is what tells new messages apart.
+    const added = messages.slice(seen.current);
+    seen.current = messages.length;
+    // Skip bot messages the user already answered: a restored history should
+    // not be read out in full.
+    const lastUser = added.map((m) => m.sender).lastIndexOf('user');
+    const text = added.slice(lastUser + 1).map(messageLabel).join('\n');
+    if (!text) return;
+    setAnnouncement((prev) => ({ text, count: prev.count + 1 }));
+    // iOS has no live regions.
+    if (Platform.OS === 'ios') AccessibilityInfo.announceForAccessibility(text);
+  }, [messages]);
+
+  return (
+    <Text
+      testID="message-live-region"
+      accessibilityLiveRegion="polite"
+      style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', opacity: 0.01 }}
+    >
+      {/* The trailing space makes a repeated reply a change worth announcing */}
+      {announcement.text + (announcement.count % 2 ? '' : '\u00A0')}
+    </Text>
+  );
 }
 
 function pointFromEvent(event) {
@@ -581,6 +789,7 @@ function SwipeableBubble({
     resetBubble();
   };
 
+  const label = messageLabel(item);
   const hasMeta = Boolean(item.timestamp || (isUser && item.status));
 
   return (
@@ -604,6 +813,8 @@ function SwipeableBubble({
       >
         <View
           testID={`bubble-${item.sender}`}
+          role="group"
+          accessibilityLabel={label}
           onPointerEnter={() => setHovered(true)}
           onPointerLeave={() => setHovered(false)}
           className={
@@ -666,6 +877,8 @@ function SwipeableBubble({
                   darkMode={darkMode}
                   searchQuery={searchQuery}
                   isActiveMatch={isActiveMatch}
+                  // iOS reads the text, not the label of the bubble around it
+                  label={Platform.OS === 'ios' ? label : undefined}
                 />
                 <MessageCopyButton text={item.text} isUser={isUser} visible={!hoverOnly || hovered} />
               </View>
@@ -759,6 +972,77 @@ export function buildRows(messages, now = new Date()) {
   return rows;
 }
 
+export function parseQuotePreview(message) {
+  if (!message || message.sender !== 'bot') return null;
+  if (message.quotePreview && typeof message.quotePreview === 'object') {
+    return message.quotePreview;
+  }
+  return null;
+}
+
+function QuotePreviewCard({ item, quote, onConfirm, disabled, darkMode, now }) {
+  const [tickNow, setTickNow] = useState(() => (now instanceof Date ? now.getTime() : Date.now()));
+  const countdown = getQuoteCountdownState(quote, tickNow);
+
+  useEffect(() => {
+    if (countdown.expired) return undefined;
+    const timer = setInterval(() => {
+      setTickNow(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [countdown.expired, quote.expiresAtMs]);
+
+  const confirmDisabled = disabled || countdown.confirmDisabled;
+
+  return (
+    <View
+      testID={`quote-preview-card-${item.id}`}
+      className={`self-start rounded-2xl border px-3.5 py-2.5 max-w-[85%] gap-1.5 ${
+        darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-emerald-200 shadow-sm'
+      }`}
+    >
+      <View className="flex-row items-center justify-between gap-2">
+        <Text className={`text-xs font-bold uppercase tracking-wide ${darkMode ? 'text-emerald-300' : 'text-emerald-700'}`}>
+          Quote Preview
+        </Text>
+        <Text
+          testID={`quote-countdown-${item.id}`}
+          className={`text-xs font-semibold ${countdown.expired ? 'text-red-600' : 'text-amber-600'}`}
+        >
+          {countdown.label}
+        </Text>
+      </View>
+      <View className="gap-0.5">
+        <Text className={`text-sm font-semibold ${darkMode ? 'text-slate-100' : 'text-gray-900'}`}>
+          Send: {quote.sendAmount} {quote.sendAsset}
+        </Text>
+        <Text className={`text-xs ${darkMode ? 'text-slate-300' : 'text-gray-600'}`}>
+          FX Rate: 1 {quote.sendAsset} = {quote.fxRate} {quote.targetCurrency}
+        </Text>
+        <Text className={`text-xs ${darkMode ? 'text-slate-300' : 'text-gray-600'}`}>
+          Fee: {quote.fee} {quote.sendAsset} · Est. Delivery: {quote.estimatedDelivery}
+        </Text>
+        <Text className={`text-xs font-semibold ${darkMode ? 'text-emerald-300' : 'text-emerald-800'}`}>
+          Recipient Gets: {quote.receiveAmount} {quote.targetCurrency}
+        </Text>
+      </View>
+      <Pressable
+        testID={`quote-confirm-button-${item.id}`}
+        accessibilityRole="button"
+        disabled={confirmDisabled}
+        onPress={() => onConfirm && onConfirm('Confirm', item.id)}
+        className={`mt-1 rounded-xl py-1.5 items-center ${
+          confirmDisabled ? 'bg-gray-300 opacity-60' : 'bg-emerald-600 active:opacity-80'
+        }`}
+      >
+        <Text className={`text-xs font-semibold ${confirmDisabled ? 'text-gray-600' : 'text-white'}`}>
+          {countdown.expired ? 'Quote Expired' : 'Confirm'}
+        </Text>
+      </Pressable>
+    </View>
+  );
+}
+
 export default function MessageList({
   messages,
   onQuickReply,
@@ -766,6 +1050,7 @@ export default function MessageList({
   disabledReplies = {},
   sending = false,
   onReply,
+  onRetry,
   now,
   darkMode = false,
   searchQuery = '',
@@ -816,8 +1101,9 @@ export default function MessageList({
         const item = row.message;
         const isUser = item.sender === 'user';
         const listMessage = !isUser ? parseListMessage(item) : null;
+        const quotePreview = !isUser && !listMessage ? parseQuotePreview(item) : null;
         // A list message's text is its payload, not a menu to regex-scan.
-        const quickReplies = !isUser && !listMessage ? parseQuickReplies(item) : [];
+        const quickReplies = !isUser && !listMessage && !quotePreview ? parseQuickReplies(item) : [];
         const isMsgDisabled = Boolean(disabledReplies[item.id]) || sending;
         const isActiveMatch = activeMatchId === item.id;
 
@@ -839,6 +1125,8 @@ export default function MessageList({
             {listMessage ? (
               <View
                 testID={`bubble-${item.sender}`}
+                role="group"
+                accessibilityLabel={messageLabel(item)}
                 style={bubbleStyle}
                 className="self-start bg-gray-200 rounded-2xl px-3 py-2 max-w-[80%]"
               >
@@ -865,6 +1153,15 @@ export default function MessageList({
                   </Pressable>
                 </View>
               </View>
+            ) : quotePreview ? (
+              <QuotePreviewCard
+                item={item}
+                quote={quotePreview}
+                onConfirm={onQuickReply}
+                disabled={isMsgDisabled}
+                darkMode={darkMode}
+                now={now}
+              />
             ) : (
               <SwipeableBubble
                 item={item}
@@ -876,6 +1173,9 @@ export default function MessageList({
                 hoverOnly={hoverOnly}
               />
             )}
+            {item.status === 'failed' && item.sendError ? (
+              <SendFailure item={item} onRetry={onRetry} disabled={sending} darkMode={darkMode} />
+            ) : null}
 
             {/* WhatsApp interactive quick-reply pill buttons */}
             {quickReplies.length > 0 && (

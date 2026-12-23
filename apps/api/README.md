@@ -197,6 +197,7 @@ POST /api/compliance/pin         { phoneNumber, pin }
 ```text
 POST /api/sim/message           { phoneNumber, name?, text }   -> { replies: ["…"] }
 GET  /api/sim/messages/:phone?since=<ISO date>                 -> { messages: [{ direction, text, createdAt }] }
+GET  /api/sim/transfers/:phone                                 -> { transfers: [{ id, receiptId, amount, asset, status, txHash, explorerUrl, createdAt, updatedAt }] }
 ```
 
 Runs the same `processMessage` pipeline the WhatsApp webhook uses and returns its replies directly in the response instead of sending them through Meta, so a chat client can drive the bot without a WhatsApp number.
@@ -206,6 +207,10 @@ Runs the same `processMessage` pipeline the WhatsApp webhook uses and returns it
 ## Environment Variables
 
 Create an `.env` file in `apps/api` using `.env.example` as a guide. The app **fails fast at startup** if the required secrets are missing or weak.
+
+Production payment authorization requires a shared `REDIS_URL` for the rolling KYC-tier limits and `OPENSANCTIONS_API_KEY` for sender and receiver screening. If either control is unavailable, payment authorization fails closed. A sanctions or PEP match creates a compliance case for review. Tier limits are $50/day and 2 transactions/hour for Tier 0, $500/day and 5/hour for Tier 1, and $5,000/day for Tier 2.
+
+WhatsApp messages containing `help`, or three consecutive unrecognized messages, create a SupportCase and pause automated replies until support closes the case. Audit-log integrity can be checked from the existing admin audit verification endpoint.
 
 ```env
 PORT=3002
@@ -246,6 +251,11 @@ BOT_RATE_MAX=20
 # Stellar
 STELLAR_NETWORK=testnet
 STELLAR_HORIZON_URL=https://horizon-testnet.stellar.org
+# Fee bumps: fallback per-operation fee, and the most a fee bump may offer (stroops)
+STELLAR_BASE_FEE_STROOPS=100
+STELLAR_FEE_BUMP_MAX_FEE_STROOPS=1000000
+# Optional: startup fails if this is not the passphrase of STELLAR_NETWORK
+# STELLAR_NETWORK_PASSPHRASE="Test SDF Network ; September 2015"
 
 # Optional: expose the unauthenticated REST wallet API (off in prod by default)
 ENABLE_WALLET_REST_API=false

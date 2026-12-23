@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import QRCode from '@ttsalpha/qrcode';
 import {
   Alert,
@@ -14,19 +14,29 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import MessageList, {
+  MessageAnnouncer,
+  a11yState,
   findMessageMatches,
   parseListMessage,
   parseQuickReplies,
 } from './MessageList';
 import EmojiPicker from './EmojiPicker';
+import {
+  PRESET_PERSONAS,
+  getPersonaByPhone,
+  switchPersonaThread,
+} from './api';
 import usePolling from './usePolling';
+import useTransferStatus from './useTransferStatus';
+import TransferStatusCard from './TransferStatusCard';
+import { machineEventsForTransfer } from './transferStatus';
 import {
   PaymentStateMachine,
   PaymentState,
   PaymentEvent,
 } from './engine/paymentStateMachine';
 import { voiceService } from './engine/voiceService';
-import { API_BASE_URL } from './config';
+import { ApiError, sendMessage } from './api';
 import { buildSep7PaymentUri, isValidSep7Uri, normalizeSep7Uri } from './paymentRequest';
 import { WHATSAPP_THEMES } from './theme';
 
@@ -39,8 +49,73 @@ export const NETWORK_PROFILES = [
 
 export { WHATSAPP_THEMES };
 
-export function formatTranscriptText(messages, phoneNumber) {
+export function sanitizeTranscriptText(text) {
+  if (typeof text !== 'string') return '';
+  if (/^\s*\d{4,6}\s*$/.test(text)) {
+    return '[REDACTED PIN]';
+  }
+  return text.replace(
+    /(\bpin\b(?:\s*(?:code|number|is|:|=|-))*\s*)(\d{4,6})\b/gi,
+    '$1[REDACTED PIN]',
+  );
+}
 
+export const DEMO_SCENARIOS = [
+  {
+    id: 'happy-path-send',
+    title: 'Happy Path Send',
+    badge: 'Remittance',
+    description: 'User sends 10 USDC, authorizes with PIN, and receives Stellar confirmation.',
+    steps: [
+      { sender: 'user', text: 'Send 10 USDC to +2348000000002' },
+      { sender: 'bot', text: 'Quote ready: 10.00 USDC to +2348000000002 (Fee: 0.01 USDC). Reply with your 4-digit PIN to confirm.' },
+      { sender: 'user', text: '1234' },
+      { sender: 'bot', text: 'Payment confirmed! 10.00 USDC sent to +2348000000002. Stellar Tx: 9f8a42b1c73e5d0a.' },
+    ],
+  },
+  {
+    id: 'wrong-pin-lockout',
+    title: 'Wrong PIN Lockout',
+    badge: 'Security',
+    description: 'Three consecutive incorrect PIN attempts trigger temporary account lockout.',
+    steps: [
+      { sender: 'user', text: 'Send 25 USDC to +2348000000003' },
+      { sender: 'bot', text: 'Enter your 4-digit PIN to authorize 25.00 USDC to +2348000000003.' },
+      { sender: 'user', text: '0000' },
+      { sender: 'bot', text: 'Incorrect PIN. 2 attempts remaining.' },
+      { sender: 'user', text: '9999' },
+      { sender: 'bot', text: 'Incorrect PIN. 1 attempt remaining.' },
+      { sender: 'user', text: '1111' },
+      { sender: 'bot', text: 'Account temporarily locked for 15 minutes due to 3 failed PIN attempts.' },
+    ],
+  },
+  {
+    id: 'low-balance',
+    title: 'Low Balance',
+    badge: 'Validation',
+    description: 'User attempts to transfer more than their available wallet balance.',
+    steps: [
+      { sender: 'user', text: 'Send 5000 USDC to +2348000000004' },
+      { sender: 'bot', text: 'Insufficient balance. Requested: 5000.00 USDC, Available: 42.50 USDC. Top up your wallet to continue.' },
+    ],
+  },
+];
+
+export function buildScenarioMessages(scenarioId, baseTimestamp = Date.now()) {
+  const scenario = DEMO_SCENARIOS.find((s) => s.id === scenarioId);
+  if (!scenario) return [];
+  return scenario.steps.map((step, index) => ({
+    id: `scenario-${scenario.id}-${baseTimestamp}-${index}`,
+    sender: step.sender,
+    text: step.text,
+    timestamp: new Date(baseTimestamp + index * 1000).toISOString(),
+    ...(step.sender === 'user' ? { status: MessageStatus.READ } : {}),
+    isScenarioReplay: true,
+    scenarioId: scenario.id,
+  }));
+}
+
+export function formatTranscriptText(messages, phoneNumber) {
   const lines = [
     '=== SendAm Chat Transcript ===',
     `Phone Number: ${phoneNumber || 'Unknown'}`,
@@ -52,20 +127,23 @@ export function formatTranscriptText(messages, phoneNumber) {
   messages.forEach((msg) => {
     const time = msg.timestamp || msg.createdAt || new Date().toISOString();
     const sender = msg.sender === 'user' ? 'User' : 'SendAm';
-    lines.push(`[${time}] [${sender}]: ${msg.text}`);
+    lines.push(`[${time}] [${sender}]: ${sanitizeTranscriptText(msg.text)}`);
   });
   return lines.join('\n');
 }
 
 export function formatTranscriptJson(messages, phoneNumber) {
   const data = {
+    schemaVersion: '1.0',
+    sanitized: true,
     phoneNumber: phoneNumber || null,
     exportedAt: new Date().toISOString(),
     messageCount: messages.length,
     messages: messages.map((m) => ({
       id: m.id,
       sender: m.sender,
-      text: m.text,
+      text: sanitizeTranscriptText(m.text),
+      ...(m.transcript ? { transcript: sanitizeTranscriptText(m.transcript) } : {}),
       timestamp: m.timestamp || m.createdAt || new Date().toISOString(),
     })),
   };
@@ -232,6 +310,7 @@ export const MessageStatus = {
   SENT: 'sent',
   DELIVERED: 'delivered',
   READ: 'read',
+  FAILED: 'failed',
 };
 
 const STATUS_PRIORITY = {
@@ -266,7 +345,23 @@ export default function ChatScreen() {
   const recordTimerRef = useRef(null);
   const recordedPress = useRef(false);
   const [disabledReplies, setDisabledReplies] = useState({});
+  const personaThreadsRef = useRef({});
   const timersRef = useRef(new Set());
+
+  const handleSwitchPersona = useCallback((targetPhone) => {
+    const result = switchPersonaThread({
+      activePhone: phoneNumber,
+      targetPhone,
+      currentMessages: messages,
+      currentDisabledReplies: disabledReplies,
+      threadsByPhone: personaThreadsRef.current,
+    });
+    if (!result.switched) return;
+    personaThreadsRef.current = result.threadsByPhone;
+    setMessages(result.messages);
+    setDisabledReplies(result.disabledReplies);
+    setPhoneNumber(result.activePhone);
+  }, [phoneNumber, messages, disabledReplies]);
 
   // Clean up all active timers on unmount
   useEffect(() => {
@@ -368,6 +463,16 @@ export default function ChatScreen() {
   }, [stateMachine]);
 
   usePolling(phoneNumber, setMessages);
+
+  const transferStatus = useTransferStatus(phoneNumber);
+  const latestTransfer = transferStatus.latest;
+
+  // Drive the inspector from the backend's transfer status, never from timers.
+  useEffect(() => {
+    for (const [event, payload] of machineEventsForTransfer(latestTransfer, stateMachine.getState())) {
+      stateMachine.transition(event, payload);
+    }
+  }, [latestTransfer?.id, latestTransfer?.status, latestTransfer?.txHash, stateMachine]);
 
   useLayoutEffect(() => {
     if (!emojiPickerOpen && restoreInputFocus.current) {
@@ -491,10 +596,14 @@ export default function ChatScreen() {
     );
   }
 
-  function handleQuickReply(payload, messageId) {
+  function handleQuickReply(payload, messageId, displayText) {
     if (sending || (messageId && disabledReplies[messageId])) return;
     if (messageId) {
       setDisabledReplies((prev) => ({ ...prev, [messageId]: payload }));
+    }
+    if (displayText && displayText !== payload) {
+      handleSend(displayText, false, { interactiveReplyId: payload });
+      return;
     }
     handleSend(payload);
   }
@@ -502,7 +611,7 @@ export default function ChatScreen() {
   function updateMessageStatus(id, newStatus) {
     setMessages((prev) =>
       prev.map((m) => {
-        if (m.id !== id) return m;
+        if (m.clientId !== id) return m;
         const currentPriority = STATUS_PRIORITY[m.status] ?? -1;
         const newPriority = STATUS_PRIORITY[newStatus] ?? -1;
         if (newPriority > currentPriority) {
@@ -541,23 +650,34 @@ export default function ChatScreen() {
     if (!row) return;
     const { messageId } = listDrawer;
     handleCloseList();
-    // WhatsApp shows the chosen row's title as the user's reply.
-    handleQuickReply(row.title, messageId);
+    // WhatsApp shows the chosen row's title as the user's reply, while sending the row id to the backend.
+    handleQuickReply(row.id, messageId, row.title);
   }
 
   function appendBotReplies(replies) {
     const now = new Date().toISOString();
-    const newMsgs = replies.map((reply, index) => ({
-      id: `b-${Date.now()}-${index}`,
-      text: reply,
-      sender: 'bot',
-      timestamp: now,
-    }));
+    const newMsgs = replies.map((reply, index) => {
+      const text = typeof reply === 'string' ? reply : String(reply?.text || '');
+      const interactive = reply && typeof reply === 'object' ? reply.interactive : undefined;
+      return {
+        id: `b-${Date.now()}-${index}`,
+        text,
+        ...(interactive ? { interactive } : {}),
+        sender: 'bot',
+        timestamp: now,
+      };
+    });
     setMessages((prev) => [...prev, ...newMsgs]);
 
-    if (voiceSynthesizeEnabled && replies.length > 0) {
-      voiceService.speak(replies.join('. '));
+    if (voiceSynthesizeEnabled && newMsgs.length > 0) {
+      voiceService.speak(newMsgs.map((m) => m.text).filter(Boolean).join('. '));
     }
+  }
+
+  function handleReplayScenario(scenarioId) {
+    const scenarioMessages = buildScenarioMessages(scenarioId);
+    if (scenarioMessages.length === 0) return;
+    setMessages((prev) => [...prev, ...scenarioMessages]);
   }
 
   function handleInjectSyntheticEvent(eventItem) {
@@ -622,7 +742,7 @@ export default function ChatScreen() {
   }
 
   function startVoiceRecording() {
-    if (sending) return;
+    if (sending || isRecording) return;
     setEmojiPickerOpen(false);
     setIsRecording(true);
     setRecordSeconds(0);
@@ -639,27 +759,34 @@ export default function ChatScreen() {
     const duration = recordSeconds || 1;
     setRecordSeconds(0);
 
-    const voiceId = `v-${Date.now()}`;
-    const formatted = `0:${duration < 10 ? '0' : ''}${duration}`;
-    const voiceMsg = {
-      id: voiceId,
-      sender: 'user',
-      type: 'voice',
-      isVoice: true,
-      duration,
-      text: `🎤 Voice note (${formatted})`,
-    };
-
-    setMessages((prev) => [...prev, voiceMsg]);
-
-    // Send Nigerian Pidgin / English voice intent to SendAm bot
+    // The simulator records no audio, so the note's transcript is whatever was
+    // dictated into the message box, or a sample intent when that is empty.
+    // It goes to /api/sim/voice, which runs the API voice pipeline (#1281).
     const sampleVoiceIntents = [
       'Abeg send 5000 Naira to +2348000000002',
       'Send 10 USDC to +2348000000003',
       'Pay 2500 NGN to +2348000000004 for fuel',
     ];
-    const transcript = sampleVoiceIntents[messages.length % sampleVoiceIntents.length];
-    handleSend(transcript, true);
+    const transcript = inputText.trim() || sampleVoiceIntents[messages.length % sampleVoiceIntents.length];
+    const parsedIntent = stateMachine.parsePaymentIntent(transcript);
+
+    const voiceId = `v-${Date.now()}`;
+    const formatted = `0:${duration < 10 ? '0' : ''}${duration}`;
+    const voiceMsg = {
+      id: voiceId,
+      clientId: voiceId,
+      sender: 'user',
+      type: 'voice',
+      isVoice: true,
+      duration,
+      transcript,
+      ...(parsedIntent ? { parsedIntent } : {}),
+      status: MessageStatus.PENDING,
+      text: `🎤 Voice note (${formatted}): ${transcript}`,
+    };
+
+    setMessages((prev) => [...prev, voiceMsg]);
+    handleSend(transcript, voiceId, { voice: true });
   }
 
   function cancelVoiceRecording() {
@@ -668,7 +795,19 @@ export default function ChatScreen() {
     setRecordSeconds(0);
   }
 
-  async function handleSend(customText, skipUserBubble = false) {
+  // Web only, where the message box is multiline: Enter sends, Shift+Enter
+  // adds a line, and Enter that confirms an IME composition does neither.
+  // Preventing the default also stops React Native Web's own Enter handling.
+  function handleMessageKeyPress(event) {
+    const { key, shiftKey, isComposing, keyCode } = event.nativeEvent || {};
+    if (key !== 'Enter' || shiftKey || isComposing || keyCode === 229) return;
+    event.preventDefault();
+    handleSend();
+  }
+
+  // `bubbleId` is set when the caller already added the user's bubble.
+  async function handleSend(customText, bubbleId = null, options = {}) {
+    const { interactiveReplyId, voice = false } = options;
     const attachment = customText === undefined ? previewAttachment : null;
     const text = (customText !== undefined ? customText : attachment ? captionText : inputText).trim();
     if ((!text && !attachment) || sending) return;
@@ -676,12 +815,14 @@ export default function ChatScreen() {
     const quotedReply = replyTo
       ? { id: replyTo.id, text: replyTo.text, sender: replyTo.sender }
       : null;
-    const userMsgId = `u-${Date.now()}`;
+    const userMsgId = bubbleId || `u-${Date.now()}`;
     const timestamp = new Date().toISOString();
 
-    if (!skipUserBubble) {
+    if (!bubbleId) {
       setMessages((prev) => [...prev, {
         id: userMsgId,
+        // Polling replaces `id` with the server's, so sends are tracked by this.
+        clientId: userMsgId,
         text,
         attachment: attachment || undefined,
         sender: 'user',
@@ -695,32 +836,12 @@ export default function ChatScreen() {
     setInputSelection({ start: 0, end: 0 });
     setEmojiPickerOpen(false);
     setReplyTo(null);
-    setSending(true);
 
-    // Schedule micro-delays for receipt progression:
-    // Clock -> Single grey tick (~300ms)
-    // Single grey tick -> Double grey ticks (~600ms)
-    scheduleStatus(userMsgId, MessageStatus.SENT, 300);
-    scheduleStatus(userMsgId, MessageStatus.DELIVERED, 600);
-
-    // If current state machine is awaiting PIN and user enters a 4-6 digit PIN
-    if (
-      machineSnapshot.state === PaymentState.AWAITING_PIN ||
-      machineSnapshot.state === PaymentState.RATE_QUOTED
-    ) {
-      if (/^\d{4,6}$/.test(text)) {
-        stateMachine.transition(PaymentEvent.AUTHORIZE);
-        // Simulate immediate stellar settlement progression
-        setTimeout(() => {
-          stateMachine.transition(PaymentEvent.SUBMIT);
-        }, 400);
-        setTimeout(() => {
-          stateMachine.transition(PaymentEvent.STELLAR_SUCCESS, {
-            txHash: `${Date.now().toString(16).padEnd(64, '0')}`,
-          });
-        }, 800);
-      }
-    } else if (machineSnapshot.state === PaymentState.IDLE) {
+    // A PIN reply no longer moves the inspector by itself: authorisation and
+    // settlement follow the real transfer from /api/sim/transfers (#1278).
+    const followsPayment =
+      machineSnapshot.state !== PaymentState.IDLE || /^\d{4,6}$/.test(String(text).trim());
+    if (machineSnapshot.state === PaymentState.IDLE) {
       const parsed = stateMachine.parsePaymentIntent(text);
       if (parsed) {
         stateMachine.transition(PaymentEvent.START_VOICE_COMMAND);
@@ -728,49 +849,66 @@ export default function ChatScreen() {
       }
     }
 
+    await deliverMessage(userMsgId, userMessageText, { interactiveReplyId, voice, followsPayment });
+  }
+
+  function handleRetry(message) {
+    if (sending) return;
+    setMessages((prev) => prev.map((m) => (m.clientId === message.clientId
+      // Dropping createdAt lets polling match the resent row to this bubble.
+      ? { ...m, status: MessageStatus.PENDING, sendError: undefined, createdAt: undefined }
+      : m)));
+    deliverMessage(message.clientId, message.sendError.text, message.sendError.options);
+  }
+
+  // Sends `text` for the user message `clientId` and shows the outcome on it.
+  async function deliverMessage(clientId, text, options = {}) {
+    setSending(true);
+
+    // Schedule micro-delays for receipt progression:
+    // Clock -> Single grey tick (~300ms)
+    // Single grey tick -> Double grey ticks (~600ms)
+    const statusTimers = [
+      scheduleStatus(clientId, MessageStatus.SENT, 300),
+      scheduleStatus(clientId, MessageStatus.DELIVERED, 600),
+    ];
+
     try {
       if (networkProfile.offline) {
-        throw new Error('Network error: Device is offline');
+        throw new ApiError('Network error: Device is offline');
       }
 
       if (networkProfile.delayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, networkProfile.delayMs));
       }
 
-      const response = await fetch(`${API_BASE_URL}/api/sim/message`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phoneNumber, text: userMessageText }),
-      });
-      if (!response.ok) {
-        throw new Error(`Request failed with status ${response.status}`);
-      }
-      const data = await response.json();
-      const replies = data.replies ?? [];
+      const replies = await sendMessage(phoneNumber, text, undefined, options);
 
       // Bot replied: mark user message as read (double blue ticks)
-      updateMessageStatus(userMsgId, MessageStatus.READ);
+      updateMessageStatus(clientId, MessageStatus.READ);
       appendBotReplies(replies);
+      // A reply in a payment may have created or moved a transfer: read its real
+      // status. Ordinary chat (balance, help, menus) makes no extra request.
       if (
-        machineSnapshot.state === 'AUTHORIZING' ||
-        machineSnapshot.state === 'SUBMITTING' ||
-        machineSnapshot.state === PaymentState.AUTHORIZING ||
-        machineSnapshot.state === PaymentState.SUBMITTING ||
-        machineSnapshot.state === PaymentState.SETTLING_STELLAR
+        options.followsPayment ||
+        stateMachine.getState() !== PaymentState.IDLE ||
+        latestTransfer
       ) {
-        stateMachine.transition(PaymentEvent.STELLAR_SUCCESS, {
-          txHash: `0x${Date.now().toString(16)}`,
-        });
+        transferStatus.refresh();
       }
     } catch (error) {
-      const errorReply = `Couldn't reach SendAm: ${error.message}`;
-      const errTimestamp = new Date().toISOString();
-      setMessages((prev) => [
-        ...prev,
-        { id: `err-${Date.now()}`, text: errorReply, sender: 'bot', timestamp: errTimestamp },
-      ]);
+      statusTimers.forEach((id) => {
+        clearTimeout(id);
+        timersRef.current.delete(id);
+      });
+      // `text` is what Retry resends: a voice note or an attachment without a
+      // caption sends something other than its bubble text.
+      const sendError = { message: error.message, correlationId: error.correlationId, text, options };
+      setMessages((prev) => prev.map((m) => (
+        m.clientId === clientId ? { ...m, status: MessageStatus.FAILED, sendError } : m
+      )));
       if (voiceSynthesizeEnabled) {
-        voiceService.speak(errorReply);
+        voiceService.speak(error.message);
       }
     } finally {
       setSending(false);
@@ -873,6 +1011,7 @@ export default function ChatScreen() {
           Enter your phone number
         </Text>
         <TextInput
+          accessibilityLabel="Phone number"
           className="w-full border rounded-lg px-3 py-2 text-base"
           style={{
             borderColor: darkMode ? '#2a3942' : '#d1d5db',
@@ -888,6 +1027,7 @@ export default function ChatScreen() {
         />
         <Pressable
           testID="start-button"
+          accessibilityRole="button"
           className="w-full rounded-lg py-2 items-center"
           style={{ backgroundColor: theme.sendButtonBg }}
           onPress={handleStart}
@@ -917,7 +1057,8 @@ export default function ChatScreen() {
         <Pressable
           onPress={() => setSyntheticDrawerOpen(false)}
           className="px-2 py-0.5 rounded bg-amber-200"
-          aria-label="Close webhook injector drawer"
+          accessibilityRole="button"
+          accessibilityLabel="Close webhook injector drawer"
         >
           <Text className="text-[11px] font-semibold text-amber-900">Close</Text>
         </Pressable>
@@ -927,6 +1068,7 @@ export default function ChatScreen() {
           <Pressable
             key={eventItem.id}
             testID={`synth-event-${eventItem.id}`}
+            accessibilityRole="button"
             onPress={() => handleInjectSyntheticEvent(eventItem)}
             className="bg-white border border-amber-300 rounded-lg p-2.5 mr-2.5 w-60 shadow-sm"
           >
@@ -944,6 +1086,33 @@ export default function ChatScreen() {
           </Pressable>
         ))}
       </ScrollView>
+      <View className="mt-2 pt-2 border-t border-amber-200">
+        <Text className="text-xs font-bold text-amber-900 mb-1">
+          SCENARIO REPLAY LOADER:
+        </Text>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} className="flex-row py-1">
+          {DEMO_SCENARIOS.map((scenario) => (
+            <Pressable
+              key={scenario.id}
+              testID={`scenario-replay-${scenario.id}`}
+              accessibilityRole="button"
+              accessibilityLabel={`Replay ${scenario.title} scenario`}
+              onPress={() => handleReplayScenario(scenario.id)}
+              className="bg-white border border-amber-300 rounded-lg p-2.5 mr-2.5 w-60 shadow-sm"
+            >
+              <Text className="text-xs font-bold text-gray-900 mb-0.5" numberOfLines={1}>
+                {scenario.title}
+              </Text>
+              <Text className="text-[11px] text-emerald-700 font-semibold mb-1">
+                {scenario.badge}
+              </Text>
+              <Text className="text-[11px] text-gray-500" numberOfLines={2}>
+                {scenario.description}
+              </Text>
+            </Pressable>
+          ))}
+        </ScrollView>
+      </View>
     </View>
   );
 
@@ -972,6 +1141,8 @@ export default function ChatScreen() {
           </Text>
           <Pressable
             testID="close-desktop-inspector"
+            accessibilityRole="button"
+            accessibilityLabel="Close inspector"
             onPress={() => setDesktopInspectorOpen(false)}
             className="px-1.5 py-0.5 rounded bg-slate-800"
           >
@@ -1075,6 +1246,7 @@ export default function ChatScreen() {
             {SYNTHETIC_WEBHOOK_EVENTS.slice(0, 4).map((evt) => (
               <Pressable
                 key={evt.id}
+                accessibilityRole="button"
                 onPress={() => handleInjectSyntheticEvent(evt)}
                 className="bg-slate-800 border border-slate-700 rounded p-2 hover:bg-slate-700"
               >
@@ -1110,6 +1282,8 @@ export default function ChatScreen() {
                 </View>
                 <Pressable
                   testID={`desktop-rollback-${snapshot.index}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Rollback to #${snapshot.index}: ${snapshot.action}`}
                   onPress={() => handleRollback(snapshot.index)}
                   className="bg-slate-700 rounded px-2 py-1"
                 >
@@ -1147,6 +1321,39 @@ export default function ChatScreen() {
           >
             <Text className="text-xs font-semibold">{networkProfile.badgeLabel}</Text>
           </View>
+          <View
+            testID="persona-switcher-pill"
+            className="flex-row items-center rounded-full border border-emerald-200 bg-emerald-50/70 p-0.5 gap-0.5"
+          >
+            {PRESET_PERSONAS.map((persona) => {
+              const isActive = phoneNumber === persona.phoneNumber;
+              return (
+                <Pressable
+                  key={persona.id}
+                  testID={`persona-option-${persona.id}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Switch persona to ${persona.label}`}
+                  onPress={() => handleSwitchPersona(persona.phoneNumber)}
+                  className={`px-2 py-0.5 rounded-full ${
+                    isActive ? 'bg-emerald-600' : 'bg-transparent'
+                  }`}
+                >
+                  <Text
+                    className={`text-[11px] font-semibold ${
+                      isActive ? 'text-white' : 'text-emerald-800'
+                    }`}
+                  >
+                    {persona.shortLabel}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          {getPersonaByPhone(phoneNumber) ? (
+            <Text className="text-[11px] text-gray-500">
+              ({getPersonaByPhone(phoneNumber).label})
+            </Text>
+          ) : null}
         </View>
         <View className="flex-row items-center gap-2">
           <Pressable
@@ -1169,6 +1376,9 @@ export default function ChatScreen() {
           </Pressable>
           <Pressable
             testID="search-toggle-button"
+            accessibilityRole="button"
+            accessibilityLabel="Search chat"
+            {...a11yState({ expanded: searchOpen })}
             className={`border rounded-lg px-2.5 py-1 ${searchOpen ? 'border-yellow-500 bg-yellow-50' : 'border-gray-300'}`}
             onPress={() => (searchOpen ? handleSearchClose() : setSearchOpen(true))}
           >
@@ -1176,6 +1386,8 @@ export default function ChatScreen() {
           </Pressable>
           <Pressable
             testID="export-transcript-button"
+            accessibilityRole="button"
+            accessibilityLabel="Export .txt transcript"
             className="border rounded-lg px-2.5 py-1"
             style={{
               borderColor: darkMode ? '#00a884' : '#10b981',
@@ -1192,6 +1404,8 @@ export default function ChatScreen() {
           </Pressable>
           <Pressable
             testID="export-transcript-json-button"
+            accessibilityRole="button"
+            accessibilityLabel="Export .json transcript"
             className="border rounded-lg px-2.5 py-1"
             style={{
               borderColor: darkMode ? '#00a884' : '#10b981',
@@ -1208,6 +1422,8 @@ export default function ChatScreen() {
           </Pressable>
           <Pressable
             testID="reset-session-button"
+            accessibilityRole="button"
+            accessibilityLabel="Reset conversation"
             className="border rounded-lg px-3 py-1"
             style={{
               borderColor: darkMode ? '#374248' : '#d1d5db',
@@ -1233,6 +1449,7 @@ export default function ChatScreen() {
         >
           <TextInput
             testID="search-input"
+            accessibilityLabel="Search messages"
             className="flex-1 border border-gray-300 rounded-lg px-3 py-1 text-sm bg-white"
             placeholder="Search messages"
             value={searchQuery}
@@ -1249,6 +1466,8 @@ export default function ChatScreen() {
           </Text>
           <Pressable
             testID="search-up-button"
+            accessibilityRole="button"
+            accessibilityLabel="Previous match"
             disabled={searchMatches.length === 0}
             onPress={() => handleSearchStep(-1)}
             className={`border border-gray-300 rounded-lg px-2 py-1 ${searchMatches.length === 0 ? 'opacity-40' : ''}`}
@@ -1257,6 +1476,8 @@ export default function ChatScreen() {
           </Pressable>
           <Pressable
             testID="search-down-button"
+            accessibilityRole="button"
+            accessibilityLabel="Next match"
             disabled={searchMatches.length === 0}
             onPress={() => handleSearchStep(1)}
             className={`border border-gray-300 rounded-lg px-2 py-1 ${searchMatches.length === 0 ? 'opacity-40' : ''}`}
@@ -1265,6 +1486,8 @@ export default function ChatScreen() {
           </Pressable>
           <Pressable
             testID="search-close-button"
+            accessibilityRole="button"
+            accessibilityLabel="Close search"
             onPress={handleSearchClose}
             className="rounded-lg px-2 py-1"
           >
@@ -1303,6 +1526,9 @@ export default function ChatScreen() {
           {/* Network Latency Selector Dropdown */}
           <Pressable
             testID="network-simulator-dropdown-trigger"
+            accessibilityRole="button"
+            accessibilityLabel={`Network profile: ${networkProfile.label}`}
+            {...a11yState({ expanded: networkDropdownOpen })}
             onPress={() => setNetworkDropdownOpen((prev) => !prev)}
             className="px-2 py-1 bg-white border border-gray-300 rounded flex-row items-center gap-1"
           >
@@ -1314,6 +1540,9 @@ export default function ChatScreen() {
 
           <Pressable
             testID="toggle-voice-synth"
+            accessibilityRole="switch"
+            accessibilityLabel="Voice TTS"
+            {...a11yState({ checked: voiceSynthesizeEnabled })}
             onPress={() => setVoiceSynthesizeEnabled((prev) => !prev)}
             className="px-2 py-1 rounded"
             style={{
@@ -1345,6 +1574,9 @@ export default function ChatScreen() {
           </Pressable>
           <Pressable
             testID="toggle-synthetic-drawer"
+            accessibilityRole="button"
+            accessibilityLabel="Webhooks"
+            {...a11yState({ expanded: syntheticDrawerOpen })}
             onPress={() => setSyntheticDrawerOpen((prev) => !prev)}
             className={`px-2 py-1 rounded ${syntheticDrawerOpen ? 'bg-amber-600' : 'bg-amber-500'}`}
           >
@@ -1355,6 +1587,9 @@ export default function ChatScreen() {
           {isDesktop ? (
             <Pressable
               testID="toggle-desktop-inspector"
+              accessibilityRole="button"
+              accessibilityLabel="Inspector"
+              {...a11yState({ expanded: desktopInspectorOpen })}
               onPress={() => setDesktopInspectorOpen((prev) => !prev)}
               className="px-2 py-1 bg-indigo-600 rounded"
             >
@@ -1365,6 +1600,9 @@ export default function ChatScreen() {
           ) : (
             <Pressable
               testID="toggle-dev-inspector"
+              accessibilityRole="button"
+              accessibilityLabel="Inspector"
+              {...a11yState({ expanded: devModeOpen })}
               onPress={() => setDevModeOpen((prev) => !prev)}
               className="px-2 py-1 bg-indigo-600 rounded"
             >
@@ -1380,12 +1618,16 @@ export default function ChatScreen() {
       {networkDropdownOpen && (
         <View
           testID="network-simulator-menu"
+          accessibilityRole="radiogroup"
+          accessibilityLabel="Network profile"
           className="bg-white border-b border-gray-200 px-3 py-2 flex-row flex-wrap gap-2"
         >
           {NETWORK_PROFILES.map((profile) => (
             <Pressable
               key={profile.id}
               testID={`network-profile-option-${profile.id}`}
+              accessibilityRole="radio"
+              {...a11yState({ checked: networkProfile.id === profile.id })}
               onPress={() => {
                 setNetworkProfile(profile);
                 setNetworkDropdownOpen(false);
@@ -1433,6 +1675,8 @@ export default function ChatScreen() {
               <Pressable
                 key={snapshot.index}
                 testID={`rollback-btn-${snapshot.index}`}
+                accessibilityRole="button"
+                accessibilityLabel={`Rollback to #${snapshot.index}: ${snapshot.action} (${snapshot.state})`}
                 onPress={() => handleRollback(snapshot.index)}
                 className="bg-slate-800 border border-slate-600 rounded px-2 py-1 mr-2"
               >
@@ -1461,11 +1705,14 @@ export default function ChatScreen() {
           disabledReplies={disabledReplies}
           sending={sending}
           onReply={setReplyTo}
+          onRetry={handleRetry}
           searchQuery={searchOpen ? searchQuery : ''}
           activeMatchId={searchOpen ? activeMatchId : null}
           darkMode={darkMode}
         />
       </View>
+      <TransferStatusCard transfer={latestTransfer} darkMode={darkMode} />
+      <MessageAnnouncer messages={messages} />
       {isTyping ? <TypingIndicator darkMode={darkMode} /> : null}
 
       {/* WhatsApp interactive quick-reply suggestions bar above input */}
@@ -1482,6 +1729,7 @@ export default function ChatScreen() {
             <Pressable
               key={reply.id || idx}
               testID={`bottom-quick-reply-${idx}`}
+              accessibilityRole="button"
               disabled={sending || Boolean(disabledReplies[latestBotMessage?.id])}
               onPress={() => handleQuickReply(reply.payload, latestBotMessage?.id)}
               className="border rounded-full px-3 py-1 shadow-sm"
@@ -1511,6 +1759,7 @@ export default function ChatScreen() {
       >
         <Pressable
           testID="show-qr-code-button"
+          accessibilityRole="button"
           className="rounded-lg border border-emerald-600 bg-white px-3 py-2"
           onPress={handleOpenQrModal}
         >
@@ -1554,6 +1803,8 @@ export default function ChatScreen() {
             </View>
             <Pressable
               testID="cancel-attachment-button"
+              accessibilityRole="button"
+              accessibilityLabel="Remove attachment"
               onPress={handleClearAttachment}
               className="p-1 rounded-full bg-gray-200"
             >
@@ -1585,6 +1836,7 @@ export default function ChatScreen() {
           {/* Caption input */}
           <TextInput
             testID="attachment-caption-input"
+            accessibilityLabel="Attachment caption"
             className="border border-gray-300 rounded-lg px-3 py-1.5 text-sm bg-white"
             placeholder="Add a caption..."
             value={captionText}
@@ -1603,6 +1855,8 @@ export default function ChatScreen() {
         >
           <Pressable
             testID="attach-photo-button"
+            accessibilityRole="button"
+            accessibilityLabel="Attach photo"
             className="flex-row items-center gap-2 p-2 rounded-lg bg-emerald-50 active:bg-emerald-100 flex-1 justify-center"
             onPress={() => {
               if (photoInputRef.current) {
@@ -1621,6 +1875,8 @@ export default function ChatScreen() {
           </Pressable>
           <Pressable
             testID="attach-doc-button"
+            accessibilityRole="button"
+            accessibilityLabel="Attach document"
             className="flex-row items-center gap-2 p-2 rounded-lg bg-blue-50 active:bg-blue-100 flex-1 justify-center"
             onPress={() => {
               if (docInputRef.current) {
@@ -1677,7 +1933,7 @@ export default function ChatScreen() {
       <View className="flex-row items-center gap-2 px-3 py-2 border-t"
         style={{ zIndex: 2, backgroundColor: theme.inputBarBg, borderTopColor: theme.inputBarBorder }} onLayout={({ nativeEvent }) => setComposerHeight(nativeEvent.layout.height)}>
         <Pressable accessibilityRole="button" accessibilityLabel="Choose emoji"
-          accessibilityState={{ expanded: emojiPickerOpen, disabled: sending || isRecording }}
+          {...a11yState({ expanded: emojiPickerOpen })}
           disabled={sending || isRecording} onPress={() => emojiPickerOpen ? closeEmojiPicker() : setEmojiPickerOpen(true)}
           style={{ minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' }}>
           <Text style={{ fontSize: 24 }}>☺</Text>
@@ -1694,7 +1950,7 @@ export default function ChatScreen() {
               </Text>
             </View>
 
-            <View className="flex-row items-center gap-1">
+            <View className="flex-1 flex-row items-center gap-1 mx-2 overflow-hidden">
               {[8, 16, 22, 12, 20, 14, 24, 10, 18].map((h, i) => (
                 <View
                   key={i}
@@ -1704,13 +1960,21 @@ export default function ChatScreen() {
               ))}
             </View>
 
-            <Pressable onPress={cancelVoiceRecording} testID="cancel-recording-button">
+            <Pressable
+              testID="cancel-recording-button"
+              accessibilityRole="button"
+              accessibilityLabel="Cancel recording"
+              onPress={cancelVoiceRecording}
+            >
               <Text className="text-xs font-semibold text-gray-500">Cancel</Text>
             </Pressable>
           </View>
         )}
         <Pressable
           testID="paperclip-button"
+          accessibilityRole="button"
+          accessibilityLabel="Attach a file"
+          {...a11yState({ expanded: attachmentMenuOpen })}
           className={`rounded-full p-2 items-center justify-center ${attachmentMenuOpen ? 'bg-emerald-200' : 'bg-gray-100'}`}
           style={darkMode ? { backgroundColor: attachmentMenuOpen ? '#005c4b' : '#2a3942' } : undefined}
           onPress={() => setAttachmentMenuOpen((prev) => !prev)}
@@ -1726,11 +1990,12 @@ export default function ChatScreen() {
               ? 'bg-amber-500'
               : 'bg-green-500'
           }`}
-          accessibilityLabel="Tap to dictate or hold to record"
+          accessibilityRole="button"
+          accessibilityLabel={isListening ? 'Stop dictation' : 'Tap to dictate or hold to record'}
           onPressIn={() => { recordedPress.current = false; }}
           onLongPress={() => { recordedPress.current = true; startVoiceRecording(); }}
-          onPressOut={stopVoiceRecordingAndSend}
-          onPress={() => { if (!recordedPress.current) handleVoiceInput(); }}
+          onPressOut={() => { if (recordedPress.current) stopVoiceRecordingAndSend(); }}
+          onPress={() => { if (!recordedPress.current && !isRecording) handleVoiceInput(); }}
         >
           <Text
             className="text-xs font-bold"
@@ -1741,27 +2006,46 @@ export default function ChatScreen() {
             {isListening ? 'REC...' : 'MIC'}
           </Text>
         </Pressable>
-        <TextInput
-          ref={inputRef}
-          accessibilityLabel="Message"
-          className="flex-1 border rounded-full px-4 py-2 text-base"
-          style={{
-            minWidth: 0,
-            backgroundColor: theme.inputBg,
-            borderColor: darkMode ? '#2a3942' : '#d1d5db',
-            color: theme.inputText,
-          }}
-          placeholder={previewAttachment ? 'Caption or press Send...' : 'Type a message or use speech'}
-          placeholderTextColor={theme.inputPlaceholder}
-          value={previewAttachment ? captionText : inputText}
-          onChangeText={previewAttachment ? setCaptionText : setInputText}
-          selection={inputSelection}
-          onSelectionChange={({ nativeEvent }) => setInputSelection(nativeEvent.selection)}
-          onSubmitEditing={() => handleSend()}
-          editable={!sending}
-        />
+        {/* Two presses instead of a hold, so it also works from a keyboard */}
+        <Pressable
+          testID="voice-note-button"
+          accessibilityRole="button"
+          accessibilityLabel={isRecording ? 'Send voice note' : 'Record voice note'}
+          className={`rounded-full p-2 items-center justify-center ${isRecording ? 'bg-red-200' : 'bg-gray-100'}`}
+          style={darkMode ? { backgroundColor: isRecording ? '#7f1d1d' : '#2a3942' } : undefined}
+          onPress={isRecording ? stopVoiceRecordingAndSend : startVoiceRecording}
+          disabled={sending}
+        >
+          <Text className="text-sm">{isRecording ? '⏹' : '🎤'}</Text>
+        </Pressable>
+        {/* Hidden while recording so the bar, with its Cancel button, has room */}
+        {!isRecording && (
+          <TextInput
+            ref={inputRef}
+            accessibilityLabel="Message"
+            className="flex-1 border rounded-full px-4 py-2 text-base"
+            style={{
+              minWidth: 0,
+              backgroundColor: theme.inputBg,
+              borderColor: darkMode ? '#2a3942' : '#d1d5db',
+              color: theme.inputText,
+            }}
+            placeholder={previewAttachment ? 'Caption or press Send...' : 'Type a message or use speech'}
+            placeholderTextColor={theme.inputPlaceholder}
+            value={previewAttachment ? captionText : inputText}
+            onChangeText={previewAttachment ? setCaptionText : setInputText}
+            selection={inputSelection}
+            onSelectionChange={({ nativeEvent }) => setInputSelection(nativeEvent.selection)}
+            onSubmitEditing={() => handleSend()}
+            {...(Platform.OS === 'web' ? { multiline: true, onKeyPress: handleMessageKeyPress } : {})}
+            editable={!sending}
+          />
+        )}
         <Pressable
           testID="send-button"
+          accessibilityRole="button"
+          accessibilityLabel={sending ? 'Sending message' : 'Send message'}
+          {...a11yState({ busy: sending })}
           className="rounded-full px-4 py-2 items-center justify-center"
           style={{ backgroundColor: theme.sendButtonBg }}
           onPress={() => handleSend()}
@@ -1784,6 +2068,8 @@ export default function ChatScreen() {
         <View className="flex-1 justify-end bg-black/40">
           <Pressable
             testID="list-drawer-backdrop"
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss list"
             className="flex-1"
             onPress={handleCloseList}
           />
@@ -1799,6 +2085,7 @@ export default function ChatScreen() {
                 <Pressable
                   testID="list-drawer-close"
                   accessibilityRole="button"
+                  accessibilityLabel="Close list"
                   onPress={handleCloseList}
                   className="rounded-full px-2 py-0.5 active:bg-gray-100"
                 >
@@ -1824,6 +2111,7 @@ export default function ChatScreen() {
                           testID={`list-row-${row.id}`}
                           accessibilityRole="radio"
                           accessibilityState={{ selected: isSelected }}
+                          aria-checked={isSelected}
                           onPress={() => setListSelectedRowId(row.id)}
                           className="flex-row items-center justify-between gap-3 px-2 py-2.5 border-b border-gray-100 active:bg-gray-50"
                         >
@@ -1909,6 +2197,7 @@ export default function ChatScreen() {
             </Text>
             <TextInput
               testID="payment-link-input"
+              accessibilityLabel="Payment link"
               className="mt-4 min-h-20 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-900"
               placeholder="web+stellar:pay?destination=...&amount=..."
               value={paymentLink}
@@ -1951,6 +2240,7 @@ export default function ChatScreen() {
             <View className="mt-4 flex-row gap-2">
               <Pressable
                 testID="copy-payment-link-button"
+                accessibilityRole="button"
                 className="flex-1 items-center rounded-lg bg-emerald-600 px-3 py-2"
                 onPress={handleCopyPaymentLink}
               >
@@ -1958,6 +2248,8 @@ export default function ChatScreen() {
               </Pressable>
               <Pressable
                 testID="close-qr-modal-button"
+                accessibilityRole="button"
+                accessibilityLabel="Close QR code"
                 className="items-center rounded-lg border border-gray-300 px-3 py-2"
                 onPress={() => setQrModalVisible(false)}
               >

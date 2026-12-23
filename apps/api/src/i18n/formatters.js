@@ -1,3 +1,5 @@
+const { getPhoneCountry } = require('../utils/validators');
+
 /**
  * Map of supported ISO 639-1 language codes to BCP 47 locale identifiers.
  *
@@ -8,6 +10,22 @@ const LOCALE_MAP = {
   fr: 'fr-FR',
   es: 'es-ES',
 };
+
+// Corridor countries, each with a single time zone.
+const COUNTRY_TIME_ZONES = {
+  NG: 'Africa/Lagos',
+  GH: 'Africa/Accra',
+  KE: 'Africa/Nairobi',
+};
+
+/**
+ * Returns the IANA time zone for a phone number's country, or 'UTC' when the
+ * country is not listed. Users have no stored time zone.
+ *
+ * @param {string} phoneNumber
+ * @returns {string}
+ */
+const getTimeZoneForPhone = (phoneNumber) => COUNTRY_TIME_ZONES[getPhoneCountry(phoneNumber)] || 'UTC';
 
 /**
  * Formats a Date object or date input string/timestamp according to customer locale.
@@ -31,7 +49,9 @@ const formatDateByLocale = (dateInput, locale = 'en', options = {}) => {
   const date = dateInput instanceof Date ? dateInput : new Date(dateInput);
   if (Number.isNaN(date.getTime())) return String(dateInput);
 
-  const targetLocale = LOCALE_MAP[locale] || 'en-US';
+  const targetLocale = Object.prototype.hasOwnProperty.call(LOCALE_MAP, locale)
+    ? LOCALE_MAP[locale]
+    : 'en-US';
   const defaultOptions = {
     year: 'numeric',
     month: 'short',
@@ -58,7 +78,14 @@ const formatDateByLocale = (dateInput, locale = 'en', options = {}) => {
  * @param {string|number} amountStr - The numeric amount as string or number.
  * @param {string} [currencyOrAsset='USDC'] - Currency or asset code (e.g. 'USD', 'NGN', 'EUR', 'GBP', 'USDC', 'XLM').
  * @param {string} [locale='en'] - The ISO language code ('en', 'fr', 'es').
+ * @param {Intl.NumberFormatOptions} [fiatOptions={}] - Overrides for the fiat
+ *   branch only (e.g. `{ maximumFractionDigits: 0, currencyDisplay: 'narrowSymbol' }`
+ *   for a rounded value hint). Ignored for crypto assets.
  * @returns {string} The formatted localized amount string.
+ *
+ * @example
+ * formatAmountByLocale(31000, 'NGN', 'en', { minimumFractionDigits: 0, maximumFractionDigits: 0, currencyDisplay: 'narrowSymbol' });
+ * // returns "₦31,000"
  *
  * @example
  * formatAmountByLocale('1000.50', 'USD', 'en');
@@ -72,11 +99,22 @@ const formatDateByLocale = (dateInput, locale = 'en', options = {}) => {
  * formatAmountByLocale('500', 'XLM', 'es');
  * // returns "500 XLM"
  */
-const formatAmountByLocale = (amountStr, currencyOrAsset = 'USDC', locale = 'en') => {
-  const num = Number(amountStr);
-  if (Number.isNaN(num)) return `${amountStr} ${currencyOrAsset}`;
+const FIAT_CURRENCIES = ['USD', 'EUR', 'GBP', 'NGN', 'GHS', 'KES', 'XOF'];
 
-  const targetLocale = LOCALE_MAP[locale] || 'en-US';
+const formatAmountByLocale = (amountStr, currencyOrAsset = 'USDC', locale = 'en', fiatOptions = {}) => {
+  if (amountStr === null || amountStr === undefined) return `${amountStr} ${currencyOrAsset}`;
+  const trimmed = typeof amountStr === 'string' ? amountStr.trim() : null;
+  if (trimmed === '') return `${amountStr} ${currencyOrAsset}`;
+
+  const num = Number(trimmed !== null ? trimmed : amountStr);
+  if (!Number.isFinite(num)) return `${amountStr} ${currencyOrAsset}`;
+
+  // Pass decimal strings directly to Intl.NumberFormat to avoid IEEE 754 float rounding drift.
+  const formatInput = trimmed !== null ? trimmed : num;
+  const targetLocale = Object.prototype.hasOwnProperty.call(LOCALE_MAP, locale)
+    ? LOCALE_MAP[locale]
+    : 'en-US';
+  const normalizedCurrency = String(currencyOrAsset).toUpperCase();
   const symbolMap = {
     NGN: '₦',
     USD: '$',
@@ -86,27 +124,29 @@ const formatAmountByLocale = (amountStr, currencyOrAsset = 'USDC', locale = 'en'
 
   try {
     // If it's a recognized ISO fiat currency, format with Intl.NumberFormat
-    if (['USD', 'EUR', 'GBP', 'NGN'].includes(currencyOrAsset.toUpperCase())) {
+    if (FIAT_CURRENCIES.includes(normalizedCurrency)) {
       return new Intl.NumberFormat(targetLocale, {
         style: 'currency',
-        currency: currencyOrAsset.toUpperCase(),
+        currency: normalizedCurrency,
         minimumFractionDigits: 2,
         maximumFractionDigits: 4,
-      }).format(num);
+        ...fiatOptions,
+      }).format(formatInput);
     }
 
     // For XLM, USDC or custom crypto assets, preserve precision
-    const decimals = amountStr.includes('.') ? amountStr.split('.')[1].length : 0;
+    const rawStr = trimmed !== null ? trimmed : String(amountStr);
+    const decimals = rawStr.includes('.') ? rawStr.split('.')[1].length : 0;
     const formattedNum = new Intl.NumberFormat(targetLocale, {
       minimumFractionDigits: decimals > 0 ? Math.min(decimals, 2) : 0,
       maximumFractionDigits: 7,
-    }).format(num);
+    }).format(formatInput);
 
-    const sym = symbolMap[currencyOrAsset.toUpperCase()];
+    const sym = symbolMap[normalizedCurrency];
     if (sym) {
       return `${sym}${formattedNum}`;
     }
-    return `${formattedNum} ${currencyOrAsset.toUpperCase()}`;
+    return `${formattedNum} ${normalizedCurrency}`;
   } catch (_err) {
     return `${amountStr} ${currencyOrAsset}`;
   }
@@ -114,6 +154,7 @@ const formatAmountByLocale = (amountStr, currencyOrAsset = 'USDC', locale = 'en'
 
 module.exports = {
   formatDateByLocale,
+  getTimeZoneForPhone,
   formatAmountByLocale,
   LOCALE_MAP,
 };

@@ -7,6 +7,9 @@ const { enqueue } = require('../queues/queue.service');
 const { increment } = require('../observability/metrics');
 const { outboundHeaders } = require('../observability/context');
 const { ProviderSkippedError } = require('../compliance/providerErrors');
+const windowTracker = require('./whatsappWindowTracker');
+
+const { isWithinConversationWindow, CONVERSATION_WINDOW_MS } = windowTracker;
 
 const RETRYABLE_META_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
 
@@ -40,6 +43,30 @@ const deliverMetaTextMessage = async (to, body, axiosImpl = axios) => {
   return response.data;
 };
 
+// One job payload shape for the `whatsapp-outbound-retry` queue (#1261), used
+// by every producer and read by the processor:
+//
+//   { notificationId, to, body, attempts, reason }
+//
+// `reason` says which retry path applies:
+//  - send_failure:    the synchronous Meta call failed transiently; re-deliver
+//                     the same queued row (retryOutboundNotification).
+//  - delivery_status: Meta accepted the message, then reported a retryable
+//                     `failed` status; send a fresh, linked copy
+//                     (resendFailedNotification).
+const OUTBOUND_RETRY_REASON = Object.freeze({
+  SEND_FAILURE: 'send_failure',
+  DELIVERY_STATUS: 'delivery_status',
+});
+
+const buildOutboundRetryPayload = ({ notificationId, to, body, attempts = 0, reason = OUTBOUND_RETRY_REASON.SEND_FAILURE }) => ({
+  notificationId,
+  to,
+  body,
+  attempts: Number(attempts || 0),
+  reason,
+});
+
 const persistOutboundNotification = async ({ to, body, prismaClient = prisma, error = null, retryable = false }) => {
   const notificationClient = prismaClient.notification;
   if (!notificationClient?.create) return null;
@@ -62,12 +89,13 @@ const persistOutboundNotification = async ({ to, body, prismaClient = prisma, er
   });
 
   if (retryable) {
-    await enqueue('whatsapp-outbound-retry', 'notification.retry', {
+    await enqueue('whatsapp-outbound-retry', 'notification.retry', buildOutboundRetryPayload({
       notificationId: created.id,
       to,
       body,
       attempts: 0,
-    });
+      reason: OUTBOUND_RETRY_REASON.SEND_FAILURE,
+    }));
   }
 
   return created;
@@ -120,12 +148,13 @@ const retryOutboundNotification = async ({ notificationId, to, body, attempts = 
     });
 
     if (retryable && !isTerminal) {
-      await enqueue('whatsapp-outbound-retry', 'notification.retry', {
+      await enqueue('whatsapp-outbound-retry', 'notification.retry', buildOutboundRetryPayload({
         notificationId,
         to,
         body,
         attempts: nextAttempts,
-      }, {
+        reason: OUTBOUND_RETRY_REASON.SEND_FAILURE,
+      }), {
         attempts: 3,
         backoff: { type: 'exponential', delay: 15000 },
       });
@@ -230,13 +259,34 @@ const classifyWhatsappFailure = (errorCode) => {
   return { retryable: false, reason: 'unknown' };
 };
 
-const CONVERSATION_WINDOW_MS = 24 * 60 * 60 * 1000;
+// Meta rejects template parameters containing newlines, tabs or more than four
+// consecutive spaces; collapse whitespace and cap the length.
+const TEMPLATE_PARAM_MAX_LENGTH = 1000;
+const buildFallbackTemplateComponents = (body) => {
+  const text = String(body || '').replace(/\s+/g, ' ').trim().slice(0, TEMPLATE_PARAM_MAX_LENGTH);
+  return text ? [{ type: 'body', parameters: [{ type: 'text', text }] }] : [];
+};
 
-const isWithinConversationWindow = (lastCustomerInteractionAt) => {
-  if (!lastCustomerInteractionAt) return false;
-  const lastTime = new Date(lastCustomerInteractionAt).getTime();
-  if (Number.isNaN(lastTime)) return false;
-  return Date.now() - lastTime <= CONVERSATION_WINDOW_MS;
+// SendAm locale -> Meta template language code.
+const META_LANGUAGE_CODES = Object.freeze({ en: 'en', fr: 'fr', es: 'es' });
+
+/**
+ * Language for the configured fallback template: the customer's, when the
+ * template is approved in it, otherwise the default. `locale` skips the read.
+ * A failed read must not block the message, so it uses the default too.
+ */
+const resolveFallbackTemplateLanguage = async ({ db, userId, locale, approvedLocales, defaultLanguage }) => {
+  let customerLocale = locale;
+  if (!customerLocale && userId) {
+    try {
+      const user = await db.user.findUnique({ where: { id: userId }, select: { locale: true } });
+      customerLocale = user?.locale;
+    } catch (error) {
+      logger.warn('whatsapp_template_locale_lookup_failed', { userId, message: error.message });
+    }
+  }
+  const code = META_LANGUAGE_CODES[customerLocale];
+  return code && approvedLocales.includes(customerLocale) ? code : defaultLanguage;
 };
 
 const sendTemplateMessage = async (to, templateName, languageCode = 'en', components = [], options = {}) => {
@@ -248,6 +298,7 @@ const sendTemplateMessage = async (to, templateName, languageCode = 'en', compon
   } = options;
 
   const db = notification ? (prismaClient || prisma || require('../common/prisma')) : null;
+  const recordedText = `[Template: ${templateName} (${languageCode})]`;
 
   try {
     if (messageTransport === 'sim') {
@@ -256,11 +307,11 @@ const sendTemplateMessage = async (to, templateName, languageCode = 'en', compon
         data: {
           phoneNumber: to,
           direction: 'out',
-          text: `[Template: ${templateName}]`,
+          text: recordedText,
         },
       });
       if (db && notification) {
-        await recordNotificationCreated(db, notification, { to, body: `[Template: ${templateName}]`, providerMessageId: null, status: 'sent' });
+        await recordNotificationCreated(db, notification, { to, body: recordedText, providerMessageId: null, status: 'sent' });
       }
       return result;
     }
@@ -290,7 +341,7 @@ const sendTemplateMessage = async (to, templateName, languageCode = 'en', compon
       const providerMessageId = response.data?.messages?.[0]?.id || null;
       await recordNotificationCreated(db, notification, {
         to,
-        body: `[Template: ${templateName}]`,
+        body: recordedText,
         providerMessageId,
         status: providerMessageId ? 'sent' : 'queued',
       });
@@ -302,13 +353,83 @@ const sendTemplateMessage = async (to, templateName, languageCode = 'en', compon
     if (db && notification) {
       await recordNotificationCreated(db, notification, {
         to,
-        body: `[Template: ${templateName}]`,
+        body: recordedText,
         providerMessageId: null,
         status: 'failed',
         error: String(error.response?.data?.error?.message || error.message || 'template send failed').slice(0, 500),
       });
     }
     return null;
+  }
+};
+
+const sendInteractiveMessage = async (to, interactivePayload, options = {}) => {
+  const {
+    messageTransport = config.messageTransport,
+    prisma: prismaClient = null,
+    axiosImpl = axios,
+    notification = null,
+  } = options;
+
+  const db = notification ? (prismaClient || prisma || require('../common/prisma')) : null;
+
+  try {
+    if (messageTransport === 'sim') {
+      const simDb = prismaClient || prisma || require('../common/prisma');
+      const simText = `[Interactive: ${interactivePayload?.type || 'unknown'}]`;
+      const result = await simDb.simMessage.create({
+        data: {
+          phoneNumber: to,
+          direction: 'out',
+          text: simText,
+        },
+      });
+      if (db && notification) {
+        await recordNotificationCreated(db, notification, { to, body: simText, providerMessageId: null, status: 'sent' });
+      }
+      return { outcome: 'accepted', data: result };
+    }
+
+    const url = `https://graph.facebook.com/v19.0/${config.whatsapp.phoneNumberId}/messages`;
+    const payload = {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: to.replace(/^\+/, ''),
+      type: 'interactive',
+      interactive: interactivePayload,
+    };
+
+    const response = await axiosImpl.post(url, payload, {
+      headers: {
+        Authorization: `Bearer ${config.whatsapp.token}`,
+        'Content-Type': 'application/json',
+      },
+      timeout: config.whatsapp.responseTimeoutMs,
+    });
+
+    const providerMessageId = response.data?.messages?.[0]?.id || null;
+    if (db && notification) {
+      await recordNotificationCreated(db, notification, {
+        to,
+        body: `[Interactive: ${interactivePayload?.type || 'unknown'}]`,
+        providerMessageId,
+        status: providerMessageId ? 'sent' : 'queued',
+      });
+    }
+
+    return { outcome: 'accepted', providerMessageId, data: response.data };
+  } catch (error) {
+    logger.error('WhatsApp Interactive API Error:', error.response?.data || error.message);
+    if (db && notification) {
+      await recordNotificationCreated(db, notification, {
+        to,
+        body: `[Interactive: ${interactivePayload?.type || 'unknown'}]`,
+        providerMessageId: null,
+        status: 'failed',
+        error: String(error.response?.data?.error?.message || error.message || 'interactive send failed').slice(0, 500),
+      });
+    }
+    return { outcome: 'permanent_failure', error };
   }
 };
 
@@ -331,6 +452,15 @@ const sendTextMessage = async (to, body, options = {}) => {
     templateName = null,
     templateLanguage = 'en',
     templateComponents = [],
+    fallbackTemplateName = config.whatsapp.fallbackTemplateName,
+    fallbackTemplateLanguage = config.whatsapp.fallbackTemplateLanguage || 'en',
+    fallbackTemplateLocales = config.whatsapp.fallbackTemplateLocales || [],
+    // Sends that record themselves (resends) have no `notification`, so they
+    // ask for the configured template, and name its reader, explicitly.
+    useFallbackTemplate = Boolean(notification),
+    userId = notification?.userId,
+    locale = null,
+    resolveLastInboundAt = windowTracker.resolveLastInboundAt,
     signal: callerSignal = null,
     correlationId: providedCorrelationId = null,
     sleepImpl = sleep,
@@ -343,14 +473,51 @@ const sendTextMessage = async (to, body, options = {}) => {
       ? `${notification.referenceType}:${notification.referenceId}`
       : randomUUID());
 
-  // Meta 24-hour Customer Service Window Enforcement (#190)
-  if (enforceWindow && !isWithinConversationWindow(lastCustomerInteractionAt)) {
-    if (templateName) {
-      const data = await sendTemplateMessage(to, templateName, templateLanguage, templateComponents, options);
+  // Meta 24-hour customer care window (#190, #969). The window is checked when
+  // the caller enforces it, or when a template is available to fall back to:
+  // an explicit templateName, or — for outbound notifications — the configured
+  // generic fallback template. The last inbound time comes from Redis (written
+  // on every inbound message), the notified user's row, or the caller's
+  // lastCustomerInteractionAt, whichever is latest.
+  const fallbackTemplate = templateName
+    ? { name: templateName, language: templateLanguage, components: templateComponents }
+    : (useFallbackTemplate && fallbackTemplateName
+      ? { name: fallbackTemplateName, components: buildFallbackTemplateComponents(body) }
+      : null);
+  const delivery = enforceWindow || fallbackTemplate
+    ? await windowTracker.selectDeliveryMode(notification?.userId, Date.now(), {
+      phoneNumber: to,
+      lastInboundAt: lastCustomerInteractionAt,
+      prisma: prismaClient || prisma,
+      resolveLastInboundAt,
+    })
+    : null;
+  if (delivery?.mode === windowTracker.DELIVERY_MODE.TEMPLATE_REQUIRED) {
+    const { lastInboundAt } = delivery;
+    if (fallbackTemplate) {
+      // An explicit templateName keeps its caller's language: the approved
+      // locales are only known for the configured template.
+      const language = fallbackTemplate.language || await resolveFallbackTemplateLanguage({
+        db: prismaClient || prisma,
+        userId,
+        locale,
+        approvedLocales: fallbackTemplateLocales,
+        defaultLanguage: fallbackTemplateLanguage,
+      });
+      const data = await sendTemplateMessage(to, fallbackTemplate.name, language, fallbackTemplate.components, options);
       const providerMessageId = data?.messages?.[0]?.id || null;
-      return { outcome: data ? 'accepted' : 'unknown', providerMessageId, correlationId, attempts: 1, data };
+      const outcome = data ? 'accepted' : 'unknown';
+      logger.warn('whatsapp_template_fallback', {
+        template: fallbackTemplate.name,
+        language,
+        outcome,
+        providerMessageId,
+        lastInboundKnown: Boolean(lastInboundAt),
+        notificationType: notification?.type || null,
+      });
+      return { outcome, providerMessageId, correlationId, attempts: 1, data, template: fallbackTemplate.name };
     }
-    logger.warn('whatsapp_window_expired', { to, lastCustomerInteractionAt });
+    logger.warn('whatsapp_window_expired', { to, lastCustomerInteractionAt: lastInboundAt });
     const db = notification ? (prismaClient || prisma || require('../common/prisma')) : null;
     if (db && notification) {
       await recordNotificationCreated(db, notification, {
@@ -679,16 +846,13 @@ const recordDeliveryStatus = async (statusEntry, options = {}) => {
   if (shouldRetry) {
     try {
       const enqueue = enqueueImpl || require('../queues/queue.service').enqueue;
-      await enqueue('whatsapp-outbound-retry', 'notification.retry', {
-        originalNotificationId: record.id,
-        recipient: record.recipient,
+      await enqueue('whatsapp-outbound-retry', 'notification.retry', buildOutboundRetryPayload({
+        notificationId: record.id,
+        to: record.recipient,
         body: record.body,
-        userId: record.userId,
-        type: record.type,
-        channel: record.channel,
-        referenceType: record.referenceType,
-        referenceId: record.referenceId,
-      }, { jobId: `whatsapp-retry-${record.id}-${data.retryCount}` });
+        attempts: data.retryCount,
+        reason: OUTBOUND_RETRY_REASON.DELIVERY_STATUS,
+      }), { jobId: `whatsapp-retry-${record.id}-${data.retryCount}` });
       increment('sendam_whatsapp_retry_total', { result: 'enqueued' });
     } catch (enqueueError) {
       logger.error('whatsapp_retry_enqueue_failed', { message: enqueueError.message, notificationId: record.id });
@@ -697,6 +861,151 @@ const recordDeliveryStatus = async (statusEntry, options = {}) => {
   }
 
   return { result: 'recorded', notificationId: record.id, retried: shouldRetry };
+};
+
+const resendIdempotencyKey = (original) =>
+  `whatsapp:resend:${original.id}:${Number(original.retryCount || 0)}`;
+
+/**
+ * Send a fresh copy of a notification that Meta accepted and then reported as
+ * failed with a retryable error code (#1261).
+ *
+ * The original row stays `failed`: it records that delivery attempt. The copy
+ * is a new Notification row with the same referenceType/referenceId and the
+ * original's retryCount, so a further failed status on the copy is still
+ * bounded by MAX_OUTBOUND_RETRIES.
+ *
+ * Double-send guard: the copy is created with a unique idempotency key built
+ * from (original id, retryCount) *before* the provider is called. A
+ * redelivered job for the same retry hits the unique constraint and returns
+ * without sending, whichever send path (text or template) the first delivery
+ * took.
+ */
+const resendFailedNotification = async ({
+  notificationId,
+  prismaClient = prisma,
+  sendImpl = sendTextMessage,
+  sendOptions = {},
+} = {}) => {
+  const outbox = require('./notificationOutbox.service');
+  const db = prismaClient;
+  const original = await db.notification.findUnique({ where: { id: notificationId } });
+  if (!original) return { status: 'missing' };
+
+  const retryCount = Number(original.retryCount || 0);
+  if (original.status !== 'failed' || !original.retryable || !original.referenceType
+    || retryCount < 1 || retryCount > MAX_OUTBOUND_RETRIES) {
+    logger.warn('whatsapp_resend_skipped', {
+      notificationId,
+      status: original.status,
+      retryable: Boolean(original.retryable),
+      retryCount,
+    });
+    increment('sendam_whatsapp_retry_total', { result: 'skipped' });
+    return { status: 'skipped', notificationId };
+  }
+
+  const idempotencyKey = resendIdempotencyKey(original);
+  let copy;
+  try {
+    copy = await db.notification.create({
+      data: {
+        userId: original.userId || null,
+        channel: original.channel || 'whatsapp',
+        type: original.type || 'generic',
+        recipient: original.recipient,
+        body: original.body,
+        status: outbox.STATUS.QUEUED,
+        referenceType: original.referenceType,
+        referenceId: original.referenceId || null,
+        retryCount,
+        idempotencyKey,
+        lastStatusAt: new Date(),
+      },
+    });
+  } catch (error) {
+    if (error?.code === 'P2002') {
+      increment('sendam_whatsapp_retry_total', { result: 'duplicate' });
+      return { status: 'duplicate', notificationId };
+    }
+    throw error;
+  }
+
+  if (!(await outbox.claimForSend(db, copy.id))) {
+    increment('sendam_whatsapp_retry_total', { result: 'duplicate' });
+    return { status: 'duplicate', notificationId, resendNotificationId: copy.id };
+  }
+
+  // No `notification` option: the copy row above is this send's record, so
+  // sendTextMessage must not write a second one. The 24h window still
+  // applies: with a configured fallback template a closed window sends the
+  // template; without one the send is refused instead of being rejected by
+  // Meta.
+  const options = {
+    prisma: db,
+    correlationId: `${original.referenceType}:${original.referenceId || original.id}`,
+    enforceWindow: true,
+    useFallbackTemplate: true,
+    userId: original.userId,
+    ...sendOptions,
+  };
+
+  let result;
+  try {
+    result = await sendImpl(original.recipient, original.body, options);
+  } catch (error) {
+    logger.error('whatsapp_resend_failed', { notificationId, message: error.message });
+    await outbox.markUnresolved(db, copy.id, `resend threw: ${String(error.message).slice(0, 400)}`);
+    increment('sendam_whatsapp_retry_total', { result: 'unknown' });
+    return { status: 'unknown', notificationId, resendNotificationId: copy.id };
+  }
+
+  if (result?.outcome === 'accepted') {
+    await outbox.attachProviderResult(db, copy.id, {
+      providerMessageId: result.providerMessageId || null,
+      status: outbox.STATUS.SENT,
+    });
+    increment('sendam_whatsapp_retry_total', { result: 'sent' });
+    return {
+      status: 'sent',
+      notificationId,
+      resendNotificationId: copy.id,
+      providerMessageId: result.providerMessageId || null,
+    };
+  }
+
+  if (result == null) {
+    // sendTextMessage hit a transient provider error and handed the message to
+    // the send_failure retry path itself.
+    await outbox.markSendFailed(db, copy.id, 'transient provider failure; handed to outbound retry');
+    increment('sendam_whatsapp_retry_total', { result: 'requeued' });
+    return { status: 'requeued', notificationId, resendNotificationId: copy.id };
+  }
+
+  const reason = String(result.error?.message || 'resend failed').slice(0, 500);
+  if (result.outcome === 'permanent_failure') {
+    await outbox.markSendFailed(db, copy.id, reason);
+    increment('sendam_whatsapp_retry_total', { result: 'failed' });
+    return { status: 'failed', notificationId, resendNotificationId: copy.id };
+  }
+  await outbox.markUnresolved(db, copy.id, reason);
+  increment('sendam_whatsapp_retry_total', { result: 'unknown' });
+  return { status: 'unknown', notificationId, resendNotificationId: copy.id };
+};
+
+/** Single entry point for `whatsapp-outbound-retry` jobs. */
+const processOutboundRetryJob = async (data = {}, deps = {}) => {
+  const { notificationId, to, body, attempts = 0, reason = OUTBOUND_RETRY_REASON.SEND_FAILURE } = data || {};
+  if (!notificationId) {
+    logger.warn('whatsapp_outbound_retry_invalid_payload', { keys: Object.keys(data || {}) });
+    return { status: 'invalid' };
+  }
+
+  if (reason === OUTBOUND_RETRY_REASON.DELIVERY_STATUS) {
+    return resendFailedNotification({ notificationId, ...deps });
+  }
+
+  return retryOutboundNotification({ notificationId, to, body, attempts, ...deps });
 };
 
 // Best-effort customer data deletion at the messaging provider (Meta Platform
@@ -716,10 +1025,17 @@ const deleteUserData = async (phoneNumber) => {
 module.exports = {
   sendTextMessage,
   sendTemplateMessage,
+  sendInteractiveMessage,
   retryOutboundNotification,
+  resendFailedNotification,
+  processOutboundRetryJob,
+  buildOutboundRetryPayload,
+  OUTBOUND_RETRY_REASON,
+  MAX_OUTBOUND_RETRIES,
   isRetryableMetaFailure,
   isWithinConversationWindow,
   CONVERSATION_WINDOW_MS,
+  buildFallbackTemplateComponents,
   recordDeliveryStatus,
   classifyWhatsappFailure,
   deleteUserData,

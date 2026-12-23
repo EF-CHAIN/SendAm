@@ -18,7 +18,7 @@ const PAYMENT_TRANSITIONS = {
   processing: ['pending', 'success', 'failed', 'cancelled', 'reversed'],
   pending:    ['success', 'failed', 'expired', 'escalated', 'resolved', 'cancelled', 'processing', 'reversed'],
   escalated:  ['processing', 'resolved', 'failed', 'success', 'reversed'],
-  failed:     ['processing'],
+  failed:     ['processing', 'reversed'],
   expired:    ['processing'],
   cancelled:  [], // Terminal state
   success:    ['reversed'], // Reversal
@@ -217,6 +217,13 @@ async function transitionPaymentState({
     }
   } catch {
     // Event emission is best-effort; the state transition already committed.
+  }
+
+  // Live admin feed (#1284). Fire-and-forget; never affects the transition.
+  try {
+    require('../realtime/transactionFeed').notifyTransactionStatus(updatedTx);
+  } catch {
+    // The feed is best-effort.
   }
 
   return updatedTx;

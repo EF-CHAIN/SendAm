@@ -152,14 +152,17 @@ function TickerItemRow({ item }) {
   );
 }
 
+const isDemoMode = Boolean(import.meta.env?.DEV && import.meta.env?.VITE_USE_MSW === 'true');
+
 export default function LiveActivityTicker({
   initialItems,
   maxItems = 8,
   simulateIntervalMs = 4000,
-  isSimulated = true,
+  isSimulated = isDemoMode,
 }) {
-  const [items, setItems] = useState(() => initialItems || DEFAULT_INITIAL_ITEMS);
+  const [items, setItems] = useState(() => initialItems ?? (isDemoMode ? DEFAULT_INITIAL_ITEMS : []));
   const [isPaused, setIsPaused] = useState(false);
+  const [wsState, setWsState] = useState('disconnected');
   const isPausedRef = useRef(isPaused);
 
   useEffect(() => {
@@ -212,10 +215,14 @@ export default function LiveActivityTicker({
 
       const unsubTx = wsManager.on('transaction', handleWsTx);
       const unsubSettled = wsManager.on('transaction_settled', handleWsTx);
+      const unsubState = typeof wsManager.onStateChange === 'function'
+        ? wsManager.onStateChange((nextState) => setWsState(nextState || 'disconnected'))
+        : () => {};
 
       return () => {
         unsubTx();
         unsubSettled();
+        unsubState();
       };
     } catch {
       // Gracefully handle environments without WebSocket support
@@ -235,8 +242,16 @@ export default function LiveActivityTicker({
         <div className="flex items-center gap-3">
           <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">Live Activity</h2>
 
-          {/* Flashing Pulse Dot Status Badge */}
-          {!isPaused ? (
+          {/* Connection / Pause Status Badge */}
+          {isPaused ? (
+            <span
+              data-testid="ticker-status-paused"
+              className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60"
+            >
+              <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500" aria-hidden="true" />
+              <span>Paused</span>
+            </span>
+          ) : wsState === 'connected' ? (
             <span
               data-testid="ticker-status-live"
               className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60"
@@ -249,11 +264,11 @@ export default function LiveActivityTicker({
             </span>
           ) : (
             <span
-              data-testid="ticker-status-paused"
-              className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60"
+              data-testid="ticker-status-disconnected"
+              className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-semibold bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-gray-300 border border-gray-200 dark:border-slate-700"
             >
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500" aria-hidden="true" />
-              <span>Paused</span>
+              <span className="relative inline-flex rounded-full h-2 w-2 bg-gray-400" aria-hidden="true" />
+              <span>Not connected</span>
             </span>
           )}
         </div>
@@ -296,7 +311,7 @@ export default function LiveActivityTicker({
           </ul>
         ) : (
           <p className="text-center py-8 text-sm text-gray-500 dark:text-gray-400">
-            No recent activity recorded
+            No live activity yet
           </p>
         )}
       </div>

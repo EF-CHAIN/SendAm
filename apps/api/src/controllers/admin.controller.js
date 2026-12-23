@@ -1,3 +1,4 @@
+const { createComplianceExport, reportFilters } = require('../admin/controllers/complianceExport.controller');
 const { sendSuccess, sendError, sendCursorPaginated } = require('../utils/response');
 const { authenticate, createInvitation, acceptInvitation, revokeSessions, hashPassword, changeOwnPassword, renewSession } = require('../services/adminAuth.service');
 const { writeAuditLog } = require('../common/audit.service');
@@ -14,6 +15,7 @@ const walletService = require('../wallet/wallet.service');
 const { getRotationStatus, rotateSecret: performSecretRotation, SECRET_CATEGORIES } = require('../services/secret-rotation.service');
 const { getExchangeRate } = require('../pricing/pricing.service');
 const { getAssetRule } = require('../utils/money');
+const { getStellarTomlContent, validateStellarToml: validateStellarTomlService } = require('../services/stellarToml.service');
 
 // Build an inclusive [gte, lte] range from `from`/`to` query params. Tolerant of
 // bare dates ("2024-01-01") and full ISO timestamps; invalid input is ignored
@@ -74,7 +76,10 @@ const transactionWhere = (query) => {
   if (query.userId) where.userId = { equals: query.userId };
   if (query.phone) where.user = { phoneNumber: { contains: query.phone, mode: 'insensitive' } };
   Object.assign(where, identifierWhere(query.identifier, ['id', 'txHash', 'providerTransactionId']));
-  return where;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(query.to || '') && where.createdAt?.lte) {
+    where.createdAt.lte.setUTCHours(23, 59, 59, 999);
+  }
+  return { ...where, ...reportFilters(query) };
 };
 
 const kycWhere = (query) => {
@@ -292,6 +297,49 @@ const getBalanceSummary = async () => {
   }));
 };
 
+const CORRIDOR_LOOKBACK_DAYS = 365;
+
+const mapCorridorAnalyticsRows = (rows = []) => rows.map((row) => ({
+  timestamp: row.bucket instanceof Date ? row.bucket.toISOString() : new Date(row.bucket).toISOString(),
+  corridor: row.corridor,
+  volume: Number(row.volume ?? 0),
+  txCount: Number(row.txCount ?? 0),
+  fees: Number(row.fees ?? 0),
+  avgLatencyMs: row.avgLatencyMs === null || row.avgLatencyMs === undefined ? null : Number(row.avgLatencyMs),
+}));
+
+const getCorridorAnalytics = async ({
+  since = new Date(Date.now() - CORRIDOR_LOOKBACK_DAYS * 24 * 60 * 60 * 1000),
+  client = prisma,
+} = {}) => {
+  if (typeof client?.$queryRaw !== 'function') {
+    return [];
+  }
+  const rows = await client.$queryRaw`
+    SELECT
+      date_trunc('day', "createdAt" AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS "bucket",
+      UPPER("fiatCurrency") AS "corridor",
+      COALESCE(SUM("regulatoryAmount"), 0)::double precision AS "volume",
+      COUNT(*)::integer AS "txCount",
+      COALESCE(SUM(
+        CASE
+          WHEN jsonb_typeof("metadata"->'fee') = 'number' THEN ("metadata"->>'fee')::double precision
+          WHEN jsonb_typeof("metadata"->'fee') = 'string' AND ("metadata"->>'fee') ~ '^-?\d+(\.\d+)?$' THEN ("metadata"->>'fee')::double precision
+          ELSE 0
+        END
+      ), 0)::double precision AS "fees",
+      AVG(EXTRACT(EPOCH FROM ("updatedAt" - "createdAt")) * 1000)::double precision AS "avgLatencyMs"
+    FROM "Transaction"
+    WHERE "status" = 'success'
+      AND "createdAt" >= ${since}
+      AND "fiatCurrency" IS NOT NULL
+      AND BTRIM("fiatCurrency") <> ''
+    GROUP BY 1, 2
+    ORDER BY 1 ASC, 2 ASC
+  `;
+  return mapCorridorAnalyticsRows(rows);
+};
+
 const getStats = async (req, res, next) => {
   try {
     const [
@@ -304,6 +352,7 @@ const getStats = async (req, res, next) => {
       pendingKyc,
       voiceCommands,
       balances,
+      corridorAnalytics,
     ] = await Promise.all([
       prisma.user.count(),
       prisma.wallet.count(),
@@ -314,6 +363,7 @@ const getStats = async (req, res, next) => {
       prisma.kycProfile.count({ where: { status: { in: ['pending', 'review'] } } }),
       prisma.voiceCommand.count(),
       getBalanceSummary(),
+      getCorridorAnalytics(),
     ]);
 
     sendSuccess(res, {
@@ -326,9 +376,55 @@ const getStats = async (req, res, next) => {
       pendingKyc,
       voiceCommands,
       balances,
+      corridorAnalytics,
     });
   } catch (error) {
     next(error);
+  }
+};
+
+const maskPhoneForDetail = (phone) => {
+  if (typeof phone !== 'string' || !phone.trim()) return null;
+  const trimmed = phone.trim();
+  if (trimmed.length <= 4) return '****';
+  return `***${trimmed.slice(-4)}`;
+};
+
+const getUser = async (req, res, next) => {
+  try {
+    const user = await prisma.user.findUnique({
+      where: { id: req.params.id },
+      include: {
+        wallets: {
+          select: {
+            id: true,
+            chain: true,
+            publicKey: true,
+            network: true,
+            funded: true,
+            fundingState: true,
+            trustlineState: true,
+            createdAt: true,
+          },
+        },
+      },
+    });
+    if (!user) return sendError(res, 'User not found', 404);
+    const sanitized = {
+      ...user,
+      phoneNumber: maskPhoneForDetail(user.phoneNumber),
+      pinHash: undefined,
+      encryptedSecretKey: undefined,
+      wallets: Array.isArray(user.wallets)
+        ? withIdAliases(user.wallets.map((w) => ({ ...w, encryptedSecretKey: undefined })))
+        : [],
+    };
+    delete sanitized.pinHash;
+    delete sanitized.encryptedSecretKey;
+    const item = withIdAliases([sanitized])[0];
+    return sendSuccess(res, item);
+  } catch (error) {
+    return next(error);
   }
 };
 
@@ -352,6 +448,35 @@ const getUsers = async (req, res, next) => {
     const items = withIdAliases(result.items.map((user) => ({ ...user, pinHash: undefined })));
     sendCursorPaginated(res, items, { limit, nextCursor: result.nextCursor, prevCursor: result.prevCursor, total });
   } catch (error) { return next(error); }
+};
+
+const getWallet = async (req, res, next) => {
+  try {
+    const wallet = await prisma.wallet.findUnique({
+      where: { id: req.params.id },
+      include: { user: { select: { id: true, phoneNumber: true, whatsappName: true } } },
+    });
+    if (!wallet) return sendError(res, 'Wallet not found', 404);
+    const sanitizedOwner = wallet.user
+      ? {
+          id: wallet.user.id,
+          _id: wallet.user.id,
+          phoneNumber: maskPhoneForDetail(wallet.user.phoneNumber),
+          whatsappName: wallet.user.whatsappName,
+        }
+      : null;
+    const sanitized = {
+      ...wallet,
+      encryptedSecretKey: undefined,
+      userId: sanitizedOwner,
+    };
+    delete sanitized.encryptedSecretKey;
+    delete sanitized.user;
+    const item = withIdAliases([sanitized])[0];
+    return sendSuccess(res, item);
+  } catch (error) {
+    return next(error);
+  }
 };
 
 const getWallets = async (req, res, next) => {
@@ -455,44 +580,7 @@ const getAuditLogs = async (req, res, next) => {
   } catch (error) { return next(error); }
 };
 
-const exportTransactions = async (req, res, next) => {
-  try {
-    const where = transactionWhere(req.query);
-    const transactions = await prisma.transaction.findMany({
-      where,
-      include: { user: { select: { phoneNumber: true } } },
-      orderBy: { createdAt: 'desc' },
-      take: MAX_EXPORT_ROWS,
-    });
-    await writeAuditLog({
-      actorType: 'administrator',
-      actorId: req.admin.id,
-      action: 'admin.transactions.export',
-      entityType: 'Transaction',
-      metadata: { filters: req.query, rows: transactions.length, capped: transactions.length >= MAX_EXPORT_ROWS },
-      req,
-    });
-    const csv = toCsv(
-      transactions.map((t) => ({ ...t, phoneNumber: t.user?.phoneNumber })),
-      [
-        { header: 'id', accessor: 'id' },
-        { header: 'type', accessor: 'type' },
-        { header: 'amount', accessor: 'amount' },
-        { header: 'asset', accessor: 'asset' },
-        { header: 'rail', accessor: 'rail' },
-        { header: 'status', accessor: 'status' },
-        { header: 'destination', accessor: 'destination' },
-        { header: 'recipientPhoneNumber', accessor: 'recipientPhoneNumber' },
-        { header: 'txHash', accessor: 'txHash' },
-        { header: 'phoneNumber', accessor: 'phoneNumber' },
-        { header: 'createdAt', accessor: (r) => r.createdAt?.toISOString?.() || r.createdAt },
-      ]
-    );
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="transactions-export.csv"');
-    return res.status(200).send(csv);
-  } catch (error) { return next(error); }
-};
+const exportTransactions = createComplianceExport({ prisma, writeAuditLog, transactionWhere });
 
 // Sensitive exports: authorized (route-level requireAdmin), bounded so a single
 // request can never dump the whole table, and always recorded to the audit log.
@@ -704,6 +792,41 @@ const getLedgerDiscrepancies = async (req, res, next) => {
   }
 };
 
+const getMemoReconciliationCheckpoints = async (req, res, next) => {
+  try {
+    const { status = 'mismatch', limit = 50 } = req.query;
+    const checkpoints = await prisma.reconciliationCheckpoint.findMany({
+      where: {
+        checkpointType: 'memo_exception',
+        ...(status ? { status } : {}),
+      },
+      take: parseLimit(limit),
+      orderBy: { createdAt: 'desc' },
+    });
+    return sendSuccess(res, { checkpoints });
+  } catch (error) {
+    next(error);
+  }
+};
+
+const resolveMemoReconciliationCheckpoint = async (req, res, next) => {
+  try {
+    const { resolveExceptionDeposit } = require('../payment/memoReconciliation');
+    const { id } = req.params;
+    const { targetUserId, reason } = req.body;
+    const result = await resolveExceptionDeposit({
+      checkpointId: id,
+      targetUserId,
+      adminId: req.admin?.id || 'admin',
+      resolutionReason: reason,
+      prisma,
+    });
+    return sendSuccess(res, result, 'Memo exception resolved and credited successfully');
+  } catch (error) {
+    next(error);
+  }
+};
+
 const getWalletSummary = async (req, res, next) => {
   try {
     const summary = await getWalletActivitySummary({
@@ -726,6 +849,39 @@ const recoverWallet = async (req, res, next) => {
       adminId: req.admin?.id || 'system',
     });
     return sendSuccess(res, { wallet: result }, 'Wallet recovery initiated');
+  } catch (error) {
+    if (error.statusCode) return sendError(res, error.message, error.statusCode);
+    return next(error);
+  }
+};
+
+const { operatorUnlockPin } = require('../compliance/pinLockout');
+
+const unlockUserPin = async (req, res, next) => {
+  try {
+    const userId = req.params.userId || req.params.id;
+    const result = await operatorUnlockPin({
+      prisma,
+      userId,
+      adminId: req.admin?.id || 'system',
+      reason: req.body?.reason || 'Manual operator unlock after security verification',
+    });
+    return sendSuccess(res, result, 'User PIN lockout cleared by operator');
+  } catch (error) {
+    if (error.statusCode) return sendError(res, error.message, error.statusCode);
+    return next(error);
+  }
+};
+
+const emergencyFreezeWallet = async (req, res, next) => {
+  try {
+    const result = await walletService.emergencyFreezeWallet({
+      walletId: req.params.id || req.body?.walletId,
+      recoverySignerPublicKey: req.body?.recoverySignerPublicKey,
+      reason: req.body?.reason,
+      adminId: req.admin?.id || 'system',
+    });
+    return sendSuccess(res, result, 'Wallet emergency freeze executed successfully');
   } catch (error) {
     if (error.statusCode) return sendError(res, error.message, error.statusCode);
     return next(error);
@@ -788,11 +944,19 @@ const verifyAuditLogs = async (req, res, next) => {
 const getWorkflowEvents = async (req, res, next) => {
   try {
     const limit = parseLimit(req.query.limit);
+    let aggregateId;
+    if (req.query.aggregateId !== undefined) {
+      if (typeof req.query.aggregateId !== 'string' || req.query.aggregateId.trim().length === 0 || req.query.aggregateId.length > 128) {
+        return sendError(res, 'Invalid aggregateId query parameter', 400);
+      }
+      aggregateId = req.query.aggregateId.trim();
+    }
     const result = await queryEvents({
       eventType: req.query.eventType,
       actorType: req.query.actorType,
       actorId: req.query.actorId,
       aggregateType: req.query.aggregateType,
+      aggregateId,
       from: req.query.from,
       to: req.query.to,
       limit,
@@ -1076,9 +1240,9 @@ const getComplianceExpirySummary = async (req, res, next) => {
 const {
   listDeadLetterJobs,
   getDeadLetterJob,
-  replayDeadLetterJob: replayDlqJob,
   discardDeadLetterJob: discardDlqJob,
 } = require('../queues/dlq.service');
+const { requeueJob } = require('../queues/dlqManager');
 
 const getDeadLetterJobs = async (req, res, next) => {
   try {
@@ -1106,7 +1270,8 @@ const getDeadLetterJobById = async (req, res, next) => {
 const replayDeadLetterJobHandler = async (req, res, next) => {
   try {
     const adminId = req.admin?.id || 'system';
-    const result = await replayDlqJob(req.params.id, {
+    // requeueJob supplies the real queue service so the job is actually re-enqueued.
+    const result = await requeueJob(req.params.id, {
       actorId: adminId,
     });
     return sendSuccess(res, result, 'Dead letter job replay processed');
@@ -1127,6 +1292,42 @@ const discardDeadLetterJobHandler = async (req, res, next) => {
   }
 };
 
+const getStellarToml = async (req, res, next) => {
+  try {
+    const toml = getStellarTomlContent({ req });
+    const validation = validateStellarTomlService(toml);
+    return sendSuccess(res, {
+      toml,
+      parsed: validation.parsed,
+      valid: validation.valid,
+      summary: validation.summary,
+    }, 'Stellar TOML retrieved successfully');
+  } catch (error) {
+    next(error);
+  }
+};
+
+const validateStellarToml = async (req, res, next) => {
+  try {
+    const candidateToml = req.body?.toml || req.query?.toml;
+    const tomlToValidate = candidateToml || getStellarTomlContent({ req });
+    const result = validateStellarTomlService(tomlToValidate);
+
+    await writeAuditLog({
+      actorType: 'administrator',
+      actorId: req.admin?.id || 'system',
+      action: 'admin.stellar.toml.verify',
+      entityType: 'StellarToml',
+      metadata: { valid: result.valid, errorCount: result.errors.length, isCandidate: Boolean(candidateToml) },
+      req,
+    });
+
+    return sendSuccess(res, result, result.valid ? 'Stellar TOML is valid' : 'Stellar TOML has validation errors');
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   login,
   acceptInvite,
@@ -1141,7 +1342,9 @@ module.exports = {
   resetCredential,
   revokeAdministratorSessions,
   getStats,
+  getUser,
   getUsers,
+  getWallet,
   getWallets,
   getTransaction,
   getTransactions,
@@ -1160,6 +1363,7 @@ module.exports = {
   verifyAuditLogs,
   getWalletSummary,
   recoverWallet,
+  emergencyFreezeWallet,
   getSecretRotationStatus,
   rotateSecret,
   revealSensitiveFields,
@@ -1175,12 +1379,19 @@ module.exports = {
   reactivateUserAccount,
   getUserAccountStatusHistory,
   getUserStatement,
+  unlockUserPin,
   getKycExpiryStatus,
   getComplianceExpirySummary,
   getDeadLetterJobs,
   getDeadLetterJobById,
   replayDeadLetterJob: replayDeadLetterJobHandler,
   discardDeadLetterJob: discardDeadLetterJobHandler,
+  getStellarToml,
+  validateStellarToml,
+  getMemoReconciliationCheckpoints,
+  resolveMemoReconciliationCheckpoint,
+  mapCorridorAnalyticsRows,
+  getCorridorAnalytics,
 };
 
 

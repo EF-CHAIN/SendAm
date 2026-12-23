@@ -94,14 +94,38 @@ export const getAdminWallet = async (id) => {
   return data;
 };
 
+// The filter bar stores plain yyyy-mm-dd days in the URL and means the
+// operator's local day (see FilterBar). The API reads a plain day as a UTC
+// day, so in Lagos (UTC+1) "Today" would run from 01:00 to 00:59 the next
+// morning. Send the exact local-day bounds instead; full timestamps are used
+// as-is by the API. Anything that is not a plain day passes through.
+const PLAIN_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+export const withLocalDayBounds = (params = {}) => {
+  const next = { ...params };
+  const from = PLAIN_DAY.exec(params.from || '');
+  if (from) next.from = new Date(+from[1], from[2] - 1, +from[3]).toISOString();
+  const to = PLAIN_DAY.exec(params.to || '');
+  if (to) next.to = new Date(+to[1], to[2] - 1, +to[3], 23, 59, 59, 999).toISOString();
+  return next;
+};
+
 export const getAdminTransactions = async (params = {}) => {
-  const { data } = await api.get('/admin/transactions', { params });
+  const { data } = await api.get('/admin/transactions', { params: withLocalDayBounds(params) });
   return data;
 };
 
 // Single-transaction fetch for the drill-down detail page (#324).
 export const getAdminTransaction = async (id) => {
   const { data } = await api.get(`/admin/transactions/${id}`);
+  return data;
+};
+
+// Per-transfer workflow events for the TransactionDetail timeline (#1283).
+export const getTransactionEvents = async (id) => {
+  const { data } = await api.get('/admin/events', {
+    params: { aggregateType: 'Transaction', aggregateId: id },
+  });
   return data;
 };
 
@@ -138,8 +162,8 @@ const triggerDownload = (blob, filename) => {
 export const exportAdminTransactions = async (params = {}) => {
   // Strip cursor/pagination params — exports always cover the full filtered set.
   const { after: _a, before: _b, limit: _l, ...filters } = params;
-  const response = await api.get('/admin/transactions/export', { params: filters, responseType: 'blob' });
-  triggerDownload(response.data, 'transactions-export.csv');
+  const response = await api.get('/admin/transactions/export', { params: withLocalDayBounds(filters), responseType: 'blob' });
+  triggerDownload(response.data, `transactions-export.${filters.format === 'pdf' ? 'pdf' : 'csv'}`);
   return response.data;
 };
 
@@ -187,18 +211,30 @@ export const getPasskeyStepUpChallenge = async ({ action } = {}) => {
   return data?.data || null;
 };
 
-export const approveKyc = async (id, stepUp = {}) => {
+export const approveKyc = async (id, options = {}) => {
+  const { updatedAt, reason = 'approved_by_reviewer', ...stepUp } = options;
   const { data } = await api.post(`/compliance/kyc/${id}/review`, {
     status: 'approved',
+    reason,
+    ...(updatedAt ? { updatedAt } : {}),
     ...buildStepUpPayload(stepUp),
   });
   return data;
 };
 
-export const rejectKyc = async (id, reason, stepUp = {}) => {
+export const rejectKyc = async (id, reason, options = {}) => {
+  const { updatedAt, ...stepUp } = options;
   const { data } = await api.post(`/compliance/kyc/${id}/review`, {
     status: 'rejected',
     reason,
+    ...(updatedAt ? { updatedAt } : {}),
+    ...buildStepUpPayload(stepUp),
+  });
+  return data;
+};
+
+export const approveKycOverride = async (approvalId, stepUp = {}) => {
+  const { data } = await api.post(`/compliance/kyc/${approvalId}/approve`, {
     ...buildStepUpPayload(stepUp),
   });
   return data;

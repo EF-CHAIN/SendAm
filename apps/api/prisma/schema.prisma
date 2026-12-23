@@ -18,9 +18,16 @@ model User {
   pinLockedUntil      DateTime?
   pendingSend         Json?
   confirmationVersion Int       @default(0)
-  welcomeSentAt       DateTime?
-  contactsJson        Json?
-  deletedAt           DateTime?
+  supportUnrecognizedCount Int   @default(0)
+  welcomeSentAt             DateTime?
+  contactsJson              Json?
+  lastCustomerInteractionAt DateTime?
+  messagingConsent          String    @default("opted_in")
+  consentSource             String?   @default("system")
+  consentUpdatedAt          DateTime? @default(now())
+  locale                    String    @default("en")
+  voiceReceiptsEnabled      Boolean   @default(false) // spoken receipts are opt-in (#1124)
+  deletedAt                 DateTime?
   deletionStatus      String?
   anonymizedAt        DateTime?
   legalHold           Boolean?  @default(false)
@@ -34,6 +41,7 @@ model User {
   kycProfile    KycProfile?
   voiceCommands VoiceCommand[]
   notifications Notification[]
+  recurringPayments RecurringPayment[]
   quotes        Quote[]
   restSessions  RestSession[]
   supportCases  SupportCase[]
@@ -48,6 +56,16 @@ model User {
   paymentIdempotencies    PaymentIdempotency[]
   paymentConfirmations    PaymentConfirmation[]
   userErasures            UserErasure[]
+
+  voiceProfile            VoiceProfile?
+  kycVerifications        KycVerification[]
+  riskAssessments         RiskAssessment[]
+  sarReports              SarReport[]
+
+  muxedSubAccounts MuxedSubAccount[]
+  depositCredits   DepositCredit[]
+
+  mnemonicExportGrants MnemonicExportGrant[]
 
   @@index([anonymizedAt])
   @@index([createdAt, id])
@@ -120,6 +138,11 @@ model Wallet {
 
   user User @relation(fields: [userId], references: [id], onDelete: Restrict)
 
+  mnemonicExportGrants MnemonicExportGrant[]
+  muxedSubAccounts MuxedSubAccount[]
+  depositCredits   DepositCredit[]
+  trustlineRequests TrustlineRequest[]
+
   // Network is part of wallet identity: the same user may hold one wallet per
   // chain per network, and testnet material can never satisfy a mainnet lookup.
   @@unique([userId, chain, network])
@@ -138,6 +161,7 @@ model Transaction {
   type                  String
   /// Canonical decimal string validated by src/utils/money.js; never serialize monetary values as floats.
   amount                String
+  regulatoryAmount      Decimal? @default(dbgenerated())
   asset                 String   @default("USDC")
   /// Issuer this service resolved `asset` to at execution time (see
   /// wallet/assetIdentity.js). Null for native XLM. Persisted so a receipt
@@ -157,6 +181,11 @@ model Transaction {
   explorerUrl           String?
   status                String   @default("pending")
   metadata              Json     @default("{}")
+  /// Set only while funds are held for a recipient to claim; null for direct payments (#1120).
+  claimExpiresAt          DateTime?
+  claimedAt               DateTime?
+  claimReminderSentAt     DateTime?
+  claimRefundNoticeSentAt DateTime?
   createdAt             DateTime @default(now())
   updatedAt             DateTime @updatedAt
 
@@ -166,15 +195,66 @@ model Transaction {
   confirmation              PaymentConfirmation?
   journalEntries            JournalEntry[]
   reconciliationCheckpoints ReconciliationCheckpoint[]
+  earnedFeeVoucher          FeeVoucher? @relation("EarnedFeeVoucher")
+  redeemedFeeVoucher        FeeVoucher? @relation("RedeemedFeeVoucher")
 
   @@index([userId, createdAt])
   @@index([status])
   @@index([rail])
   @@index([asset, createdAt])
+  @@index([claimExpiresAt])
   @@index([status, createdAt])
   @@index([createdAt, id])
   @@index([txHash])
   @@index([providerTransactionId])
+}
+
+model FeeVoucher {
+  earnedById   String   @id
+  redeemedById String?  @unique
+  userId       String
+  asset        String
+  amount       String
+  createdAt    DateTime @default(now())
+
+  earnedBy   Transaction  @relation("EarnedFeeVoucher", fields: [earnedById], references: [id], onDelete: Cascade)
+  redeemedBy Transaction? @relation("RedeemedFeeVoucher", fields: [redeemedById], references: [id], onDelete: SetNull)
+
+  @@index([userId, asset, createdAt])
+}
+
+/// Per-corridor fee schedule (#997). A rule prices in `sourceCurrency` and is
+/// matched most-specific-first (SRC:DST, SRC:*, *:DST, *:*). `baseCost` is the
+/// fixed per-payment cost (Stellar network fee + off-ramp banking charge) and is
+/// also the margin floor: `minFee` must be strictly greater than `baseCost`, so
+/// every priced payment recovers its costs and leaves a positive margin.
+model FeeRule {
+  id             String   @id @default(cuid())
+  /// ISO currency / asset code of the corridor source, or "*" for any.
+  sourceCurrency String   @default("*")
+  /// ISO currency / asset code of the corridor target, or "*" for any.
+  targetCurrency String   @default("*")
+  /// Percentage component in basis points (100 = 1%).
+  rateBps        Int      @default(100)
+  /// Fixed per-payment cost added to the percentage component.
+  baseCost       String   @default("0")
+  /// Lower clamp; must exceed `baseCost` so margins stay positive.
+  minFee         String
+  /// Upper clamp; null means uncapped.
+  maxFee         String?
+  /// Higher wins when two active rules match at the same specificity.
+  priority       Int      @default(0)
+  active         Boolean  @default(true)
+  /// Incremented on every mutation; stamped on each quote for audit.
+  version        Int      @default(1)
+  description    String?
+  createdBy      String?
+  updatedBy      String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([sourceCurrency, targetCurrency])
+  @@index([active, priority])
 }
 
 model LedgerAccount {
@@ -222,6 +302,25 @@ model LedgerPosting {
   @@index([journalEntryId])
   @@index([accountId])
   @@index([asset, createdAt])
+}
+
+model LedgerEntry {
+  id              String   @id @default(cuid())
+  debitAccountId  String
+  creditAccountId String
+  amount          String
+  currency        String
+  description     String?
+  transactionId   String?
+  reference       String?
+  metadata        Json     @default("{}")
+  createdAt       DateTime @default(now())
+
+  @@index([debitAccountId])
+  @@index([creditAccountId])
+  @@index([currency, createdAt])
+  @@index([transactionId])
+  @@index([createdAt])
 }
 
 model PaymentIdempotency {
@@ -412,6 +511,20 @@ model VoiceCommand {
   @@index([whatsappMessageId])
 }
 
+model VoiceProfile {
+  id              String   @id @default(cuid())
+  userId          String   @unique
+  embedding       Bytes    // Voice embedding vector (e.g., from speaker verification model)
+  enrollmentCount Int      @default(1)
+  lastVerifiedAt  DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
 model AuditLog {
   id           String   @id @default(cuid())
   actorType    String   @default("system")
@@ -426,6 +539,8 @@ model AuditLog {
   updatedAt    DateTime @updatedAt
   previousHash String?  @unique
   hash         String?  @unique
+  currentHash  String?  @unique
+  hashAlgorithm String  @default("legacy-hmac-sha256")
 
   @@index([actorType])
   @@index([action])
@@ -436,6 +551,12 @@ model AuditLog {
   @@index([entityType, createdAt])
   @@index([entityId, createdAt])
   @@index([actorId, createdAt])
+}
+
+model AuditChainHead {
+  id         String   @id @default("primary")
+  currentHash String?
+  updatedAt  DateTime @updatedAt
 }
 
 model AdminUser {
@@ -976,6 +1097,36 @@ model WebhookInboxEvent {
   @@index([status, receivedAt])
 }
 
+/// IP reputation cache for Geo-IP and threat intelligence lookups
+model IpReputationCache {
+  id        String   @id @default(cuid())
+  ip        String   @unique
+  data      Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([updatedAt])
+}
+
+/// Risk assessment record for transaction-level compliance decisions
+model RiskAssessment {
+  id        String   @id @default(cuid())
+  userId    String
+  score     Int
+  riskClass String
+  factors   Json
+  reasons   String[]
+  action    String
+  metadata  Json?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([score])
+  @@index([action])
+}
+
 /// Per-category messaging consent (#310). One row per (user, category); the
 /// absence of a row means "never asked", which resolves to the category
 /// default rather than to a denial.
@@ -1017,4 +1168,220 @@ model AlertDeliveryTest {
 
   @@index([completedAt])
   @@index([overallResult, completedAt])
+}
+
+/// Tier-1 BVN/NIN verification attempts (#982). The raw ID number is never
+/// stored: `idHash` is HMAC-SHA256 keyed with KYC_ID_HASH_SECRET.
+model KycVerification {
+  id                String    @id @default(cuid())
+  userId            String
+  provider          String
+  idType            String
+  idHash            String
+  idLast4           String
+  status            String    @default("pending")
+  providerReference String?
+  failureReason     String?
+  verifiedAt        DateTime?
+  metadata          Json      @default("{}")
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([idHash, status])
+  @@index([providerReference, provider])
+}
+
+/// Scheduled/recurring payment mandate (#1005). Created in `awaiting_pin` and
+/// only becomes `active` after the user confirms with their PIN. Execution is
+/// claimed per occurrence by advancing `nextRunAt`, so a run happens once.
+model RecurringPayment {
+  id                String    @id @default(cuid())
+  userId            String
+  /// Short per-user code the user quotes in WhatsApp (e.g. "pause A1B2C3").
+  reference         String
+  destination       String
+  recipientLabel    String?
+  /// Canonical decimal string validated by src/utils/money.js.
+  amount            String
+  asset             String    @default("XLM")
+  memo              String?
+  memoType          String?
+  frequency         String // daily | weekly | monthly
+  status            String    @default("awaiting_pin") // awaiting_pin | active | paused | cancelled
+  nextRunAt         DateTime
+  /// Day of month the schedule started on; monthly runs clamp to month length
+  /// without drifting (31st -> Feb 28 -> Mar 31).
+  anchorDay         Int       @default(1)
+  /// The nextRunAt value the 24h reminder was already sent for.
+  reminderSentFor   DateTime?
+  lastRunAt         DateTime?
+  lastTransactionId String?
+  failureCount      Int       @default(0)
+  pinConfirmedAt    DateTime?
+  expiresAt         DateTime? // only meaningful while awaiting_pin
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, reference])
+  @@index([status, nextRunAt])
+  @@index([userId, status])
+}
+
+model SarReport {
+  id             String    @id @default(cuid())
+  userId         String
+  reportNumber   String    @unique
+  status         String    @default("draft") // draft | under_review | filed | dismissed
+  reason         String    // e.g. STRUCTURING_DETECTED, SMURFING_SUB_THRESHOLD
+  narrative      String    // Structured regulatory narrative describing detected activity
+  transactionIds String[]  // Array of suspicious transaction IDs
+  totalAmountUsd Decimal
+  detectionRule  String
+  metadata       Json      @default("{}")
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([status])
+  @@index([detectionRule])
+}
+
+/// A one-time authorization to export a wallet's recovery material (#960).
+///
+/// Holds NO secret material: only the HASH of the out-of-band challenge code,
+/// plus the state machine that enforces PIN + out-of-band verification, an
+/// expiry window, bounded attempts and single use. The mnemonic itself is
+/// never persisted here or anywhere else.
+model MnemonicExportGrant {
+  id                 String    @id @default(cuid())
+  userId             String
+  walletId           String
+  /// pending | authorized | consumed | expired | revoked
+  status             String    @default("pending")
+  /// HMAC of the out-of-band challenge; the plaintext code is never stored.
+  challengeHash      String
+  challengeExpiresAt DateTime
+  challengeAttempts  Int       @default(0)
+  pinVerifiedAt      DateTime?
+  otpVerifiedAt      DateTime?
+  authorizedAt       DateTime?
+  consumedAt         DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  wallet Wallet @relation(fields: [walletId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status])
+  @@index([status, challengeExpiresAt])
+}
+
+/// A virtual sub-wallet addressed by a Stellar MED25519 muxed address (#958).
+///
+/// Muxed accounts do NOT create on-chain accounts: every sub-account shares
+/// the single underlying `baseAccount`, its XLM reserves and its trustlines.
+/// This table is purely the off-chain mapping from a 64-bit sub-account id to
+/// the user whose balance an inbound payment belongs to.
+model MuxedSubAccount {
+  id String @id @default(cuid())
+
+  userId   String
+  walletId String
+  /// The 64-bit muxed sub-account id, held as a decimal STRING. A JS Number
+  /// cannot represent the full uint64 range (2^53-1 < 2^64-1), so every read
+  /// and write of this value goes through BigInt. Never parse it with
+  /// Number()/parseInt().
+  muxedId String
+
+  /// The `G...` account the muxed address pools under — shared by every
+  /// sub-account on this wallet.
+  baseAccount String
+
+  network String
+
+  createdAt DateTime @default(now())
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  wallet Wallet @relation(fields: [walletId], references: [id], onDelete: Cascade)
+
+  /// A sub-account id is unique per underlying base account, which is what
+  /// makes `(baseAccount, muxedId)` a safe routing key.
+  @@unique([baseAccount, muxedId])
+  @@index([userId])
+  @@index([walletId])
+}
+
+/// One credited inbound deposit (#958).
+///
+/// `stellarPaymentId` is Horizon's paging token for the payment operation and
+/// is UNIQUE: it is the idempotency key that makes crediting a deposit
+/// exactly-once even if the poller replays a cursor, restarts mid-write, or
+/// runs on two replicas at the same time.
+model DepositCredit {
+  id String @id @default(cuid())
+
+  stellarPaymentId String @unique
+
+  userId   String
+  walletId String
+
+  /// Decimal string; null when the payment arrived on the base address rather
+  /// than a muxed sub-address.
+  muxedId String?
+
+  asset       String
+  assetIssuer String?
+  /// Canonical decimal string validated by src/utils/money.js.
+  amount      String
+  network     String
+
+  /// The double-entry journal entry this credit posted, when the ledger is
+  /// available.
+  journalEntryId String?
+
+  createdAt DateTime @default(now())
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  wallet Wallet @relation(fields: [walletId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([walletId, createdAt])
+}
+
+/// A tracked ChangeTrust submission for one asset corridor (#962).
+///
+/// `(walletId, assetCode, assetIssuer)` is UNIQUE so a trustline for a given
+/// asset identity is only ever submitted once per wallet — concurrent
+/// transfer attempts converge on the same row instead of racing two
+/// ChangeTrust operations onto the ledger.
+model TrustlineRequest {
+  id String @id @default(cuid())
+
+  walletId String
+
+  assetCode   String
+  assetIssuer String
+  network     String
+
+  /// pending | submitted | established | failed
+  status String @default("pending")
+
+  txHash    String?
+  attempts  Int     @default(0)
+  lastError String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  wallet Wallet @relation(fields: [walletId], references: [id], onDelete: Cascade)
+
+  @@unique([walletId, assetCode, assetIssuer])
+  @@index([status, updatedAt])
 }

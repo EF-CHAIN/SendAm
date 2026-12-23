@@ -1,3 +1,4 @@
+const { acceptedMessages } = require('../middlewares/dedupMessages');
 const { sendTextMessage, recordDeliveryStatus } = require('../services/whatsapp.service');
 const webhookInbox = require('../services/webhookInbox.service');
 const prismaClient = require('../common/prisma');
@@ -6,12 +7,14 @@ const { consume } = require('../services/rateLimit.service');
 const config = require('../config/env');
 const logger = require('../utils/logger');
 const { enqueue } = require('../queues/queue.service');
+const { withPriority } = require('../queues/priorityQueues');
 const prisma = require('../common/prisma');
 const { increment } = require('../observability/metrics');
 const { captureException } = require('../observability/errors');
 const { canonicalizePhoneNumber } = require('../utils/validators');
 
 const { validateWebhookEnvelope, validateInboundMessage, validateStatusEntry } = require('../whatsapp/webhook.validator');
+const { parseInteractiveInbound } = require('../whatsapp/interactivePayloads');
 
 /** Outcome labels for a single inbound message item within a batch. */
 const OUTCOMES = {
@@ -53,8 +56,18 @@ const processMessage = async ({ message, value }) => {
     return { outcome: OUTCOMES.INVALID };
   }
 
-  if (!['text', 'audio', 'voice'].includes(message.type)) {
+  // Session button/list replies (`interactive`) and template quick-reply
+  // buttons (`button`) are all forwarded as their id/payload text.
+  const interactiveReply = parseInteractiveInbound(message);
+  const isInteractiveSupported = Boolean(interactiveReply);
+  const isImageOrDoc = ['image', 'document'].includes(message.type);
+  if (!['text', 'audio', 'voice'].includes(message.type) && !isInteractiveSupported && !isImageOrDoc) {
     return { outcome: OUTCOMES.UNSUPPORTED };
+  }
+
+  if (await acceptedMessages.has(message.id)) {
+    increment('sendam_webhook_events_total', { status: 'duplicate' });
+    return { outcome: OUTCOMES.DUPLICATE };
   }
 
   // Idempotency: Meta redelivers un-acked events, so dedup on message id
@@ -84,7 +97,8 @@ const processMessage = async ({ message, value }) => {
           increment('sendam_webhook_events_total', { status: 'duplicate' });
           // A claiming row may belong to a concurrent request. Signal a
           // retryable response so the caller does not acknowledge prematurely.
-          if (existing?.status === 'claiming') return { outcome: OUTCOMES.CLAIMING_CONFLICT };
+          if (['claiming', 'failed'].includes(existing?.status)) return { outcome: OUTCOMES.CLAIMING_CONFLICT };
+          if (existing?.status && existing.status !== 'failed') await acceptedMessages.remember(message.id);
           return { outcome: OUTCOMES.DUPLICATE };
         }
       } else {
@@ -128,7 +142,7 @@ const processMessage = async ({ message, value }) => {
     return { outcome: OUTCOMES.THROTTLED };
   }
 
-  const options = message.id ? { jobId: message.id } : {};
+  const options = withPriority('webhookIntake', message.id ? { jobId: message.id } : {});
   // Meta's inbound timestamp (unix seconds) is the source of truth for
   // per-sender message ordering — see queues/ordering.service.js. It's
   // preserved through the job data rather than relying on enqueue order,
@@ -136,15 +150,20 @@ const processMessage = async ({ message, value }) => {
   // by arrival at this process instead of by what the customer actually sent
   // first.
   const providerTimestamp = message.timestamp ? Number(message.timestamp) * 1000 : undefined;
+  const inboundText = interactiveReply
+    ? (interactiveReply.id || interactiveReply.title)
+    : (message.text?.body || message.image?.caption || message.document?.caption || null);
+
   try {
     await enqueue('whatsapp-inbound', 'message.received', {
       from,
       whatsappName,
-      text: message.text?.body,
-      mediaId: message.audio?.id || message.voice?.id,
+      text: inboundText,
+      mediaId: message.audio?.id || message.voice?.id || message.image?.id || message.document?.id,
       messageType: message.type,
       whatsappMessageId: message.id,
       providerTimestamp,
+      ...(interactiveReply ? { interactive: interactiveReply } : {}),
     }, options);
   } catch (queueError) {
     increment('sendam_webhook_events_total', { status: 'failed' });
@@ -171,6 +190,7 @@ const processMessage = async ({ message, value }) => {
       data: { status: 'queued', lastError: null },
     });
   }
+  await acceptedMessages.remember(claimedMessageId);
   return { outcome: OUTCOMES.ENQUEUED };
 };
 

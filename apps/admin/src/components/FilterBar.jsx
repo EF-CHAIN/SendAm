@@ -27,6 +27,7 @@ const DATE_PRESETS = [
   { label: 'Today', range: (now) => [now, now] },
   { label: 'Yesterday', range: (now) => [daysAgo(now, 1), daysAgo(now, 1)] },
   { label: 'Last 7 Days', range: (now) => [daysAgo(now, 6), now] },
+  { label: 'Last 30 Days', range: (now) => [daysAgo(now, 29), now] },
   { label: 'Month to Date', range: (now) => [new Date(now.getFullYear(), now.getMonth(), 1), now] },
   { label: 'Year to Date', range: (now) => [new Date(now.getFullYear(), 0, 1), now] },
 ];

@@ -1,6 +1,10 @@
 const logger = require('../utils/logger');
 const { response } = require('../utils/response');
 const { reconcileStaleTransactions, listLedgerDiscrepancies } = require('./payment.reconciler');
+const { REPORT_ACTION, DRIFT_CATEGORY } = require('../jobs/reconcileLedger.job');
+
+const ALLOWED_CATEGORIES = new Set(Object.values(DRIFT_CATEGORY));
+const ALLOWED_SEVERITIES = new Set(['low', 'medium', 'high', 'critical']);
 
 const triggerReconciliation = async (req, res) => {
   try {
@@ -152,9 +156,90 @@ const resolveReconciliationMismatch = async (req, res) => {
   }
 };
 
+/**
+ * Exposes filterable structured end-of-day reconciliation & drift-triage reports
+ * for admin operations drill-down.
+ */
+const getReconciliationReports = async (req, res) => {
+  try {
+    if (!req.user?.id) {
+      return response(res, 401, { success: false, message: 'Admin authentication required' });
+    }
+
+    const {
+      reportDate,
+      category,
+      severity,
+      type,
+      limit = 20,
+    } = req.query || {};
+
+    if (category && !ALLOWED_CATEGORIES.has(String(category))) {
+      return response(res, 400, { success: false, message: `Invalid drift category: ${category}` });
+    }
+    if (severity && !ALLOWED_SEVERITIES.has(String(severity))) {
+      return response(res, 400, { success: false, message: `Invalid severity filter: ${severity}` });
+    }
+
+    const parsedLimit = Math.min(Math.max(1, parseInt(limit, 10) || 20), 100);
+    const where = {
+      action: REPORT_ACTION,
+      entityType: 'LedgerReconciliation',
+      ...(reportDate ? { entityId: String(reportDate) } : {}),
+    };
+
+    const logs = await req.app.locals.prisma.auditLog.findMany({
+      where,
+      take: parsedLimit,
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const reports = logs.map((entry) => {
+      const meta = entry.metadata || {};
+      const rawDiscrepancies = Array.isArray(meta.discrepancies) ? meta.discrepancies : [];
+      const filteredDiscrepancies = rawDiscrepancies.filter((item) => {
+        if (category && item.triage?.category !== category) return false;
+        if (severity && item.triage?.severity !== severity) return false;
+        if (type && item.type !== type) return false;
+        return true;
+      });
+
+      return {
+        id: entry.id,
+        reportDate: meta.reportDate || entry.entityId,
+        createdAt: entry.createdAt,
+        complete: Boolean(meta.complete),
+        accountsScanned: meta.accountsScanned ?? 0,
+        totalDiscrepancyCount: meta.discrepancyCount ?? rawDiscrepancies.length,
+        filteredDiscrepancyCount: filteredDiscrepancies.length,
+        triageSummary: meta.triageSummary || null,
+        discrepancies: filteredDiscrepancies,
+      };
+    });
+
+    return response(res, 200, {
+      success: true,
+      data: {
+        reportCount: reports.length,
+        filters: {
+          reportDate: reportDate || null,
+          category: category || null,
+          severity: severity || null,
+          type: type || null,
+        },
+        reports,
+      },
+    });
+  } catch (err) {
+    logger.error('Error fetching reconciliation reports', err.message);
+    return response(res, 500, { success: false, message: 'Failed to fetch reconciliation reports' });
+  }
+};
+
 module.exports = {
   triggerReconciliation,
   getLedgerDiscrepancies,
   listReconciliationCheckpoints,
   resolveReconciliationMismatch,
+  getReconciliationReports,
 };

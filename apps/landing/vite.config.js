@@ -1,20 +1,57 @@
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
+import fs from 'node:fs';
 import path from 'node:path';
 import { visualizer } from 'rollup-plugin-visualizer';
 import { VitePWA } from 'vite-plugin-pwa';
 import offlinePage from './build/offlinePage.js';
 import criticalCss from './build/criticalCss.js';
 import { renderAboveTheFold } from './build/renderShell.js';
+import { enforceEntryChunkBudget, splitVendorChunks } from '../../scripts/vite-bundle-budget.mjs';
+
+const MAX_ENTRY_CHUNK_KB = 250;
 
 const alias = {
   '@': path.resolve(__dirname, './src'),
   '@shared': path.resolve(__dirname, '../../packages/shared/src'),
 };
 
+function stripMockServiceWorker(outDir = 'dist') {
+  return {
+    name: 'strip-mock-service-worker',
+    apply: 'build',
+    closeBundle() {
+      const target = path.resolve(__dirname, outDir, 'mockServiceWorker.js');
+      if (fs.existsSync(target)) {
+        fs.unlinkSync(target);
+      }
+    },
+  };
+}
+
 // https://vite.dev/config/
-export default defineConfig({
-  plugins: [react(), offlinePage(), visualizer(), criticalCss({
+export default defineConfig(({ command, mode }) => {
+  const env = loadEnv(mode, __dirname, '');
+  if (
+    command === 'build' &&
+    mode === 'production' &&
+    env.VITE_ENABLE_TRACK_PAGE === 'true' &&
+    !env.VITE_API_BASE_URL
+  ) {
+    throw new Error(
+      'Missing VITE_API_BASE_URL for production landing build with VITE_ENABLE_TRACK_PAGE=true.'
+    );
+  }
+
+  return {
+  plugins: [react(), offlinePage(), stripMockServiceWorker(), visualizer({
+    filename: path.resolve(__dirname, 'dist/stats.html'),
+    title: 'SendAm Landing Bundle Analysis',
+    template: 'treemap',
+    gzipSize: true,
+    brotliSize: true,
+    open: false,
+  }), enforceEntryChunkBudget({ maxEntryKb: MAX_ENTRY_CHUNK_KB }), criticalCss({
     // Inline the CSS used by the navbar + hero; load the rest of Tailwind async.
     renderMarkup: () => renderAboveTheFold({ root: __dirname, alias, plugins: [react()] }),
   }), VitePWA({
@@ -27,6 +64,7 @@ export default defineConfig({
     filename: 'sw.js',
     injectManifest: {
       globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+      globIgnores: ['stats.html', 'mockServiceWorker.js'],
       rollupFormat: 'iife',
     },
     includeAssets: ['favicon.svg', 'icons/*.png', 'icons/*.svg'],
@@ -114,6 +152,14 @@ export default defineConfig({
       type: 'module',
     },
   })],
+  build: {
+    chunkSizeWarningLimit: MAX_ENTRY_CHUNK_KB,
+    rollupOptions: {
+      output: {
+        manualChunks: splitVendorChunks,
+      },
+    },
+  },
   resolve: {
     dedupe: ['react', 'react-dom'],
     alias,
@@ -136,4 +182,5 @@ export default defineConfig({
     css: false,
     exclude: ['**/node_modules/**', '**/e2e/**', '**/dist/**'],
   },
+  };
 });

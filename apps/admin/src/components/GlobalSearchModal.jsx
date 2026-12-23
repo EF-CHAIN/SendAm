@@ -33,6 +33,9 @@ export default function GlobalSearchModal({ isOpen, onClose, initialResults }) {
 
   const workerRef = useRef(null);
   const inputRef = useRef(null);
+  const modalRef = useRef(null);
+  const previousFocusRef = useRef(null);
+  const wasOpenRef = useRef(false);
   const cachedRecordsRef = useRef([]);
 
   // Initialize Web Worker and pre-index transactions, users, and wallets
@@ -106,14 +109,24 @@ export default function GlobalSearchModal({ isOpen, onClose, initialResults }) {
     };
   }, []);
 
-  // Autofocus input when modal opens
+  // Autofocus input when modal opens and restore focus to trigger when it closes
   useEffect(() => {
-    if (isOpen) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- reset search state each time the modal opens
+    if (isOpen && !wasOpenRef.current) {
+      previousFocusRef.current = document.activeElement;
       setQuery("");
       setResults(initialResults || []);
       setSelectedIndex(0);
-      setTimeout(() => inputRef.current?.focus(), 50);
+      const timer = setTimeout(() => inputRef.current?.focus(), 0);
+      wasOpenRef.current = true;
+      return () => clearTimeout(timer);
+    }
+    if (!isOpen && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const trigger = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (trigger && typeof trigger.focus === "function") {
+        trigger.focus();
+      }
     }
   }, [isOpen, initialResults]);
 
@@ -184,10 +197,39 @@ export default function GlobalSearchModal({ isOpen, onClose, initialResults }) {
     return items;
   }, [categorizedResults]);
 
-  // Keyboard navigation inside modal
+  // Keyboard navigation and focus trapping inside modal
   const handleKeyDown = (e) => {
     if (e.key === "Escape") {
+      e.preventDefault();
+      const trigger = previousFocusRef.current;
       onClose();
+      if (trigger && typeof trigger.focus === "function") {
+        trigger.focus();
+      }
+    } else if (e.key === "Tab") {
+      const container = modalRef.current;
+      if (!container) return;
+      const focusable = Array.from(
+        container.querySelectorAll(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+      if (focusable.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (focusable.length === 1) {
+        e.preventDefault();
+        first.focus();
+      } else if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
       setSelectedIndex((prev) =>
@@ -227,6 +269,11 @@ export default function GlobalSearchModal({ isOpen, onClose, initialResults }) {
 
   if (!isOpen) return null;
 
+  const activeOptionId =
+    flattenedResults.length > 0 && flattenedResults[selectedIndex]
+      ? `global-search-option-${selectedIndex}`
+      : undefined;
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-start justify-center pt-16 sm:pt-24 px-4 bg-black/50 backdrop-blur-sm"
@@ -236,13 +283,25 @@ export default function GlobalSearchModal({ isOpen, onClose, initialResults }) {
       data-testid="global-search-modal"
       onKeyDown={handleKeyDown}
     >
-      <div className="w-full max-w-2xl bg-white dark:bg-gray-800 rounded-xl shadow-2xl border border-gray-200 dark:border-gray-700 overflow-hidden flex flex-col">
+      <div
+        ref={modalRef}
+        className="w-full max-w-2xl bg-white dark:bg-gray-800 rounded-xl shadow-2xl border border-gray-200 dark:border-gray-700 overflow-hidden flex flex-col"
+      >
+        <h2 id="global-search-title" className="sr-only">
+          Global Search
+        </h2>
         {/* Search Input Bar */}
         <div className="flex items-center px-4 py-3 border-b border-gray-200 dark:border-gray-700 gap-3">
-          <Search className="w-5 h-5 text-gray-400" />
+          <Search className="w-5 h-5 text-gray-400" aria-hidden="true" />
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-expanded={flattenedResults.length > 0}
+            aria-controls="global-search-listbox"
+            aria-autocomplete="list"
+            aria-activedescendant={activeOptionId}
+            aria-label="Search users, transactions, and Stellar accounts"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search users, transactions, and Stellar accounts..."
@@ -250,23 +309,27 @@ export default function GlobalSearchModal({ isOpen, onClose, initialResults }) {
             data-testid="global-search-input"
           />
           {loading ? (
-            <Loader2 className="w-4 h-4 text-indigo-500 animate-spin" />
+            <Loader2 className="w-4 h-4 text-indigo-500 animate-spin" aria-hidden="true" />
           ) : query ? (
             <button
               type="button"
+              aria-label="Clear search"
               onClick={() => setQuery("")}
               className="text-gray-400 hover:text-gray-600"
             >
-              <X className="w-4 h-4" />
+              <X className="w-4 h-4" aria-hidden="true" />
             </button>
           ) : null}
-          <kbd className="hidden sm:inline-block px-2 py-0.5 text-xs text-gray-400 bg-gray-100 dark:bg-gray-700 rounded border border-gray-200 dark:border-gray-600">
+          <kbd className="hidden sm:inline-block px-2 py-0.5 text-xs text-gray-500 dark:text-gray-300 bg-gray-100 dark:bg-gray-700 rounded border border-gray-200 dark:border-gray-600">
             ESC
           </kbd>
         </div>
 
         {/* Categorized Search Results / Empty State */}
         <div
+          id="global-search-listbox"
+          role="listbox"
+          aria-label="Search results"
           className="max-h-96 overflow-y-auto p-2"
           data-testid="global-search-results"
         >
@@ -314,6 +377,9 @@ export default function GlobalSearchModal({ isOpen, onClose, initialResults }) {
                         return (
                           <li
                             key={id || globalIndex}
+                            id={`global-search-option-${globalIndex}`}
+                            role="option"
+                            aria-selected={isSelected}
                             onClick={() => handleSelectRecord(record)}
                             onMouseEnter={() => setSelectedIndex(globalIndex)}
                             className={`p-3 rounded-lg flex items-center justify-between cursor-pointer transition-colors ${
@@ -513,11 +579,39 @@ export default function GlobalSearchModal({ isOpen, onClose, initialResults }) {
         </div>
 
         {/* Footer Meta */}
-        <div className="px-4 py-2 bg-gray-50 dark:bg-gray-900 border-t border-gray-100 dark:border-gray-700 flex items-center justify-between text-xs text-gray-400">
-          <div className="flex items-center gap-3">
-            <span>↑↓ Navigate</span>
-            <span>↵ Select</span>
-            <span>ESC Close</span>
+        <div
+          className="px-4 py-2 bg-gray-50 dark:bg-gray-900 border-t border-gray-100 dark:border-gray-700 flex items-center justify-between text-xs text-gray-500 dark:text-gray-400"
+          data-testid="global-search-shortcuts"
+        >
+          <div className="flex items-center gap-3 flex-wrap">
+            <span>
+              <kbd className="px-1 py-0.5 rounded bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[10px]">
+                ↑↓
+              </kbd>{" "}
+              Navigate
+            </span>
+            <span>
+              <kbd className="px-1 py-0.5 rounded bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[10px]">
+                ↵
+              </kbd>{" "}
+              Select
+            </span>
+            <span>
+              <kbd className="px-1 py-0.5 rounded bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[10px]">
+                ESC
+              </kbd>{" "}
+              Close
+            </span>
+            <span>
+              <kbd className="px-1 py-0.5 rounded bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[10px]">
+                ⌘K
+              </kbd>{" "}
+              /{" "}
+              <kbd className="px-1 py-0.5 rounded bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200 font-mono text-[10px]">
+                Ctrl+K
+              </kbd>{" "}
+              Open
+            </span>
           </div>
           {searchDuration !== null && (
             <span className="font-mono text-emerald-600 dark:text-emerald-400">

@@ -18,7 +18,15 @@ const stellarAllowMainnet = String(process.env.STELLAR_ALLOW_MAINNET || '').toLo
 const { profile: stellarProfile, problems: stellarNetworkProblems } = resolveNetworkProfile({
   network: rawStellarNetwork,
   horizonUrl: process.env.STELLAR_HORIZON_URL || null,
-  horizonUrls: stellarHorizonUrls,
+  // HORIZON_URL is not read to pick an endpoint, but a deployment that sets
+  // it means it, so it is held to the same network as the rest (#1101).
+  horizonUrls: [...stellarHorizonUrls, ...(process.env.HORIZON_URL ? [process.env.HORIZON_URL.trim()] : [])],
+  networkPassphrase: process.env.STELLAR_NETWORK_PASSPHRASE || null,
+  sorobanRpcUrl: process.env.SOROBAN_RPC_URL || null,
+  sorobanRpcUrls: (process.env.SOROBAN_RPC_URLS || '')
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean),
   usdcIssuer: process.env.STELLAR_USDC_ISSUER || null,
   allowMainnet: stellarAllowMainnet,
   enableFriendbot: String(process.env.STELLAR_ENABLE_FRIENDBOT || '').toLowerCase() === 'true',
@@ -34,6 +42,30 @@ module.exports = {
   encryptionKey: process.env.ENCRYPTION_KEY,
   activeKeyVersion: process.env.ACTIVE_KEY_VERSION || 'v1',
   kmsKeyVersions: process.env.KMS_KEY_VERSIONS ? JSON.parse(process.env.KMS_KEY_VERSIONS) : null,
+  kms: {
+    provider: process.env.KMS_PROVIDER || 'local',
+    aws: {
+      region: process.env.AWS_KMS_REGION || process.env.AWS_REGION || 'us-east-1',
+      keyId: process.env.AWS_KMS_KEY_ID || null,
+      endpoint: process.env.AWS_KMS_ENDPOINT || null,
+    },
+    vault: {
+      address: process.env.VAULT_ADDR || null,
+      token: process.env.VAULT_TOKEN || null,
+      namespace: process.env.VAULT_NAMESPACE || null,
+      mount: process.env.VAULT_TRANSIT_MOUNT || 'transit',
+      keyName: process.env.VAULT_TRANSIT_KEY || 'sendam-wallet-key',
+      timeoutMs: Number(process.env.VAULT_TIMEOUT_MS || 5000),
+      tokenRenewThresholdSec: Number(process.env.VAULT_TOKEN_RENEW_THRESHOLD_SEC || 300),
+    },
+  },
+  hsm: {
+    enabled: String(process.env.HSM_ENABLED || '').toLowerCase() === 'true',
+    endpoint: process.env.HSM_ENDPOINT || null,
+    apiKey: process.env.HSM_API_KEY || null,
+    timeoutMs: Number(process.env.HSM_TIMEOUT_MS || 5000),
+    maxRetries: Number(process.env.HSM_MAX_RETRIES || 2),
+  },
   // Comma-separated list of origins allowed to call the REST API. Empty means
   // "no allowlist configured" — see app.js for the dev/prod behaviour.
   corsOrigins: (process.env.CORS_ORIGINS || '')
@@ -62,6 +94,19 @@ module.exports = {
     responseTimeoutMs: Number(process.env.WHATSAPP_RESPONSE_TIMEOUT_MS || 10000),
     maxSendRetries: Number(process.env.WHATSAPP_SEND_MAX_RETRIES || 2),
     retryBaseDelayMs: Number(process.env.WHATSAPP_SEND_RETRY_BASE_DELAY_MS || 250),
+    // Approved Meta template with a single {{1}} body variable, used to deliver
+    // notifications outside the 24h customer care window (#969). Unset = no
+    // automatic fallback (free-form send, as before).
+    fallbackTemplateName: process.env.WHATSAPP_FALLBACK_TEMPLATE_NAME || null,
+    fallbackTemplateLanguage: process.env.WHATSAPP_FALLBACK_TEMPLATE_LANGUAGE || 'en',
+    // SendAm locales (en, fr, es) the fallback template is approved in. A
+    // customer whose locale is not listed gets fallbackTemplateLanguage. Unset
+    // lists only that language, so nothing unapproved is ever requested.
+    fallbackTemplateLocales: (process.env.WHATSAPP_FALLBACK_TEMPLATE_LOCALES
+      || process.env.WHATSAPP_FALLBACK_TEMPLATE_LANGUAGE || 'en')
+      .split(',')
+      .map((locale) => locale.trim().toLowerCase())
+      .filter(Boolean),
   },
   limits: {
     maxSendAmount: Number(process.env.MAX_SEND_AMOUNT || 1000),
@@ -106,6 +151,15 @@ module.exports = {
     // in production for transport encryption.
     sentinelHosts: process.env.REDIS_SENTINEL_HOSTS || '',
     sentinelMasterName: process.env.REDIS_SENTINEL_MASTER_NAME || '',
+    sentinelPassword: process.env.REDIS_SENTINEL_PASSWORD,
+    // Cluster topology: REDIS_CLUSTER_NODES="host1:6379,host2:6379". Takes
+    // precedence over Sentinel. BullMQ keys use a {bull} hash-tag prefix.
+    clusterNodes: process.env.REDIS_CLUSTER_NODES || '',
+    // Heartbeat PING: after heartbeatMaxFailures consecutive failures/timeouts
+    // the connection is force-reconnected to re-resolve the master.
+    heartbeatIntervalMs: Number(process.env.REDIS_HEARTBEAT_INTERVAL_MS || 5000),
+    heartbeatTimeoutMs: Number(process.env.REDIS_HEARTBEAT_TIMEOUT_MS || 2000),
+    heartbeatMaxFailures: Number(process.env.REDIS_HEARTBEAT_MAX_FAILURES || 3),
   },
   worker: {
     healthPort: Number(process.env.WORKER_HEALTH_PORT || 3003),
@@ -114,10 +168,21 @@ module.exports = {
     heartbeatIntervalMs: Number(process.env.WORKER_HEARTBEAT_INTERVAL_MS || 30000),
     heartbeatFreshnessMs: Number(process.env.WORKER_HEARTBEAT_FRESHNESS_MS || 90000),
     metricsIntervalMs: Number(process.env.WORKER_METRICS_INTERVAL_MS || 15000),
-    shutdownTimeoutMs: Number(process.env.WORKER_SHUTDOWN_TIMEOUT_MS || 10000),
+    // Time active jobs get to finish after SIGTERM/SIGINT before shutdown
+    // gives up waiting for them (queue intake is paused immediately).
+    drainTimeoutMs: Number(process.env.WORKER_DRAIN_TIMEOUT_MS || 30000),
+    // Hard process deadline; must exceed drainTimeoutMs to leave time to close.
+    shutdownTimeoutMs: Number(process.env.WORKER_SHUTDOWN_TIMEOUT_MS || 45000),
   },
   health: {
     timeoutMs: Number(process.env.HEALTH_CHECK_TIMEOUT_MS || 1000),
+  },
+  // PDF receipts are generated in the background and uploaded to S3 (#1014).
+  // Leave S3_RECEIPTS_BUCKET unset to disable PDF receipts; the text receipt is unaffected.
+  receipts: {
+    bucket: process.env.S3_RECEIPTS_BUCKET || '',
+    region: process.env.AWS_REGION || 'us-east-1',
+    urlTtlSeconds: Number(process.env.RECEIPT_URL_TTL_SECONDS || 24 * 60 * 60),
   },
   databasePool: {
     max: Number(process.env.DATABASE_POOL_MAX || (process.env.PROCESS_TYPE === 'worker' ? 5 : 10)),
@@ -136,6 +201,8 @@ module.exports = {
     metricsToken: process.env.METRICS_TOKEN,
     errorMonitorWebhookUrl: process.env.ERROR_MONITOR_WEBHOOK_URL,
     errorMonitorToken: process.env.ERROR_MONITOR_TOKEN,
+    // Slack/Discord/generic webhook for dead-lettered jobs; falls back to the error monitor.
+    dlqAlertWebhookUrl: process.env.DLQ_ALERT_WEBHOOK_URL,
     errorMonitorTimeoutMs: Number(process.env.ERROR_MONITOR_TIMEOUT_MS || 3000),
   },
   storage: {
@@ -161,6 +228,16 @@ module.exports = {
     horizonCircuitCooldownMs: Number(process.env.HORIZON_CIRCUIT_COOLDOWN_MS || 30000),
     usdcIssuer: process.env.STELLAR_USDC_ISSUER
       || (stellarProfile ? stellarProfile.usdcIssuer : null),
+    pathIssuers: {
+      NGN: process.env.STELLAR_NGN_ISSUER,
+      GHS: process.env.STELLAR_GHS_ISSUER,
+      // NGNT corridor (#962). Deliberately has no built-in default: the only
+      // issuer address we could find comes from a single source and there is
+      // no canonical testnet issuer, so the corridor stays unavailable until
+      // an operator verifies an issuer and sets it. See the note in
+      // config/networkProfiles.js.
+      NGNT: process.env.STELLAR_NGNT_ISSUER,
+    },
     explorerBaseUrl: stellarProfile ? stellarProfile.explorerBaseUrl : null,
     supportsFriendbot: stellarProfile ? stellarProfile.supportsFriendbot : false,
     // Fail closed: an unresolved network is never treated as mainnet, so a
@@ -174,6 +251,13 @@ module.exports = {
       challengeTtlSeconds: Number(process.env.STELLAR_AUTH_CHALLENGE_TTL_SECONDS || 300),
       sessionTtlMinutes: Number(process.env.REST_SESSION_TTL_MINUTES || 15),
     },
+    sep6Url: process.env.STELLAR_SEP6_URL || null,
+    sep24Url: process.env.STELLAR_SEP24_URL || null,
+    sep31Url: process.env.STELLAR_SEP31_URL || null,
+    sep38Url: process.env.STELLAR_SEP38_URL || null,
+    anchorWebhookSecret: process.env.STELLAR_ANCHOR_WEBHOOK_SECRET || null,
+    sep24PollIntervalMs: Number(process.env.SEP24_POLL_INTERVAL_MS || 15000),
+    sep38DefaultQuoteTtlSeconds: Number(process.env.SEP38_DEFAULT_QUOTE_TTL_SECONDS || 60),
   },
   pricing: {
     coinGeckoBaseUrl: process.env.COINGECKO_BASE_URL || 'https://api.coingecko.com/api/v3',
@@ -187,16 +271,37 @@ module.exports = {
     cacheMaxAgeMs: Number(process.env.PRICING_RATE_CACHE_MAX_AGE_MS || 60000),
     staleCacheMaxAgeMs: Number(process.env.PRICING_STALE_RATE_CACHE_MAX_AGE_MS || 300000),
     maxSourceAgeMs: Number(process.env.PRICING_PROVIDER_MAX_SOURCE_AGE_MS || 24 * 60 * 60 * 1000),
+    // Multi-provider FX aggregation (ExchangeRate-API + CoinGecko + Binance P2P).
+    // Every feed older than fxMaxRateAgeMs is rejected and operators are alerted.
+    fxAggregatorEnabled: process.env.PRICING_FX_AGGREGATOR_ENABLED !== 'false',
+    fxMaxRateAgeMs: Number(process.env.PRICING_FX_MAX_RATE_AGE_MS || 60000),
+    fxMinProviders: Number(process.env.PRICING_FX_MIN_PROVIDERS || 1),
+    fxMaxDisagreementBps: Number(process.env.PRICING_FX_MAX_DISAGREEMENT_BPS || 200),
+    maxSpreadBps: process.env.PRICING_FX_MAX_SPREAD_BPS ? Number(process.env.PRICING_FX_MAX_SPREAD_BPS) : null,
+    fxAlertWebhookUrl: process.env.PRICING_FX_ALERT_WEBHOOK_URL || process.env.ERROR_MONITOR_WEBHOOK_URL,
+    fxAlertToken: process.env.PRICING_FX_ALERT_TOKEN || process.env.ERROR_MONITOR_TOKEN,
+    fxAlertCooldownMs: Number(process.env.PRICING_FX_ALERT_COOLDOWN_MS || 60000),
+    binanceP2pEnabled: process.env.BINANCE_P2P_ENABLED !== 'false',
+    binanceP2pBaseUrl: process.env.BINANCE_P2P_BASE_URL || 'https://p2p.binance.com',
+    binanceP2pTimeoutMs: Number(process.env.BINANCE_P2P_TIMEOUT_MS || 3000),
     maxRate: process.env.PRICING_PROVIDER_MAX_RATE || '1000000000',
     spreadBasisPoints: Number(process.env.PRICING_SPREAD_BASIS_POINTS || 0),
     feePolicyVersion: process.env.PRICING_FEE_POLICY_VERSION || 'standard-v1',
-    supportedFiatCurrencies: (process.env.SUPPORTED_FIAT_CURRENCIES || 'NGN,USD,EUR,GBP')
+    // Per-corridor fee schedule (#997). Rules are stored in the FeeRule table
+    // and edited through the admin API; feeRateBps only sets the percentage
+    // component of the built-in fallback schedule used when no rule matches.
+    feeRateBps: Number(process.env.PRICING_FEE_RATE_BPS || 100),
+    feeRuleCacheTtlMs: Number(process.env.PRICING_FEE_RULE_CACHE_TTL_MS || 30000),
+    supportedFiatCurrencies: (process.env.SUPPORTED_FIAT_CURRENCIES || 'NGN,GHS,KES,USD,EUR,GBP')
       .split(',')
       .map((currency) => currency.trim().toUpperCase())
       .filter(Boolean),
   },
   compliance: {
     provider: process.env.KYC_PROVIDER || 'smileid',
+    // Opt-in IP reputation lookup for risk scoring (#992): URL template with
+    // `{ip}` returning ip-api.com-shaped JSON. Sends user IPs to that service.
+    riskIpLookupUrl: process.env.RISK_IP_LOOKUP_URL || null,
     smileId: {
       partnerId: process.env.SMILE_ID_PARTLNER_ID,
       apiKey: process.env.SMILE_ID_API_KEY,
@@ -212,15 +317,30 @@ module.exports = {
     dojah: {
       appId: process.env.DOJAH_APP_ID,
       secretKey: process.env.DOJAH_SECRET_KEY,
+      baseUrl: process.env.DOJAH_BASE_URL || (
+        process.env.NODE_ENV === 'production' ? 'https://api.dojah.io' : 'https://sandbox.dojah.io'
+      ),
+      timeoutMs: Number(process.env.DOJAH_TIMEOUT_MS || 10000),
     },
+    sanctions: {
+      apiKey: process.env.OPENSANCTIONS_API_KEY,
+      baseUrl: process.env.OPENSANCTIONS_BASE_URL || 'https://api.opensanctions.org',
+      timeoutMs: Number(process.env.OPENSANCTIONS_TIMEOUT_MS || 5000),
+    },
+    // Key for HMAC-hashing BVN/NIN numbers before storage (#982).
+    kycIdHashSecret: process.env.KYC_ID_HASH_SECRET,
     pinPepper: process.env.PIN_PEPPER,
     pinFailureLimit: Number(process.env.PIN_FAILURE_LIMIT || 5),
     pinLockoutMs: Number(process.env.PIN_LOCKOUT_MS || 10 * 60 * 1000),
   },
   voice: {
     provider: process.env.VOICE_PROVIDER || 'deepgram',
-    deepgramApiKey: process.env.DEEPERAM_APIKEY,
+    deepgramApiKey: process.env.DEEPGRAM_API_KEY,
     whisperApiKey: process.env.WHISPER_API_KEY || process.env.OPENAI_API_KEY,
+    whisperBaseUrl: process.env.WHISPER_BASE_URL || process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1',
+    whisperModel: process.env.WHISPER_MODEL || 'whisper-1',
+    whisperTimeoutMs: Number(process.env.WHISPER_TIMEOUT_MS || 30000),
+    speakerConfidenceThreshold: Number(process.env.VOICE_SPEAKER_CONFIDENCE_THRESHOLD || 0.75),
   },
   // Request body limits and timeout tuning. Limits are route-appropriate;
   // webhook/media routes may override the default. Timeouts prevent slow or

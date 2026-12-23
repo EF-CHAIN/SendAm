@@ -32,27 +32,81 @@ const { getExchangeRate } = require('../pricing/pricing.service');
 const logger = require('../utils/logger');
 const config = require('../config/env');
 const assetIdentity = require('../wallet/assetIdentity');
+const muxedAccounts = require('../wallet/muxedAccounts');
 const { setGauge } = require('../observability/metrics');
+const { t } = require('../i18n/messages');
+const { formatAmountByLocale } = require('../i18n/formatters');
+const { getRecipientDisplayCurrency } = require('../utils/validators');
+
+// ---------------------------------------------------------------------------
+// Forward-only cursor persistence
+//
+// Horizon paging tokens are monotonically increasing numeric strings. A replay
+// (duplicate poll, stale replica, re-delivered page) must never move the saved
+// cursor backwards, or already-credited payments would be fetched again. The
+// guard is evaluated inside the same transaction that writes the outbox row.
+// ---------------------------------------------------------------------------
+
+/**
+ * True when `candidate` should replace `current`. Numeric tokens (what Horizon
+ * issues) compare numerically via BigInt so the cursor is forward-only. A token
+ * that cannot be compared is accepted when it differs, so an unexpected format
+ * can never freeze a wallet's cursor.
+ */
+const isCursorAhead = (candidate, current) => {
+  if (candidate == null) return false;
+  if (current == null) return true;
+  if (candidate === current) return false;
+  try {
+    return BigInt(candidate) > BigInt(current);
+  } catch (_e) {
+    return true;
+  }
+};
+
+/**
+ * Persist `cursor` for a wallet only if it moves forward. Works with a Prisma
+ * client or an interactive-transaction client. Returns true if written.
+ */
+const persistCursorIfAhead = async (client, walletId, cursor) => {
+  const row = await client.wallet.findUnique({ where: { id: walletId }, select: { paymentCursor: true } });
+  if (!isCursorAhead(cursor, row?.paymentCursor)) return false;
+  await client.wallet.update({ where: { id: walletId }, data: { paymentCursor: cursor } });
+  return true;
+};
 
 // ---------------------------------------------------------------------------
 // Notification text — "You received 20 USDC (~₦31,000)"
-// The fiat hint is best-effort: if the exchange-rate call fails we omit it
-// rather than blocking or crashing.
+// Localized through the i18n catalog in the customer's locale (#1316). The
+// fiat hint is best-effort and in the customer's own display currency: if
+// there is no currency for them, or no rate for it, the hint is omitted —
+// it never falls back to naira.
 // ---------------------------------------------------------------------------
+
+const FIAT_HINT_FORMAT = Object.freeze({
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 0,
+  currencyDisplay: 'narrowSymbol',
+});
 
 /**
  * Format a deposit notification message.
  *
  * @param {string|number} amount   - e.g. "20.0000000"
  * @param {string}        asset    - e.g. "USDC" | "XLM" | "native"
- * @param {number|null}   fiatRate - NGN per 1 unit of asset (may be null)
+ * @param {number|null}   fiatRate - units of `options.currency` per 1 unit of
+ *   asset (may be null)
  * @param {boolean}       [trusted=true] - whether the issuer matches this
  *   service's configured issuer for `asset`. An untrusted deposit (e.g. a
  *   same-code token from an unrecognised issuer) is never worded as if it
  *   were the real, trusted asset — no fiat value is implied either (#285).
+ * @param {object}        [options]
+ * @param {string}        [options.locale='en'] - customer locale (en, fr, es)
+ * @param {string|null}   [options.currency=null] - customer display currency
+ *   (e.g. NGN, GHS, KES). Without one no fiat hint is shown.
  * @returns {string}
  */
-const formatDepositMessage = (amount, asset, fiatRate, trusted = true) => {
+const formatDepositMessage = (amount, asset, fiatRate, trusted = true, { locale = 'en', currency = null } = {}) => {
   const displayAsset = asset === 'native' ? 'XLM' : asset;
   const numericAmount = Number(amount);
 
@@ -71,19 +125,36 @@ const formatDepositMessage = (amount, asset, fiatRate, trusted = true) => {
   }
 
   if (!trusted) {
-    return `You received ${displayAmount} ${displayAsset} from an unrecognized issuer. `
-      + `This is not verified ${displayAsset} and no value has been assigned to it. `
-      + 'Contact support if you were not expecting this.';
+    return t('deposit_unrecognized_issuer', { amount: displayAmount, asset: displayAsset }, locale);
   }
 
   let hint = '';
-  if (fiatRate != null && Number.isFinite(fiatRate) && Number.isFinite(numericAmount)) {
-    const fiatValue = numericAmount * fiatRate;
-    const rounded = Math.round(fiatValue);
-    hint = ` (~₦${rounded.toLocaleString('en-US')})`;
+  const rate = fiatRate == null ? NaN : Number(fiatRate);
+  if (currency && Number.isFinite(rate) && Number.isFinite(numericAmount)) {
+    const rounded = Math.round(numericAmount * rate);
+    const value = formatAmountByLocale(rounded, currency, locale, FIAT_HINT_FORMAT);
+    hint = t('deposit_value_hint', { value }, locale);
   }
 
-  return `You received ${displayAmount} ${displayAsset}${hint}.`;
+  return t('deposit_received', { amount: displayAmount, asset: displayAsset, hint }, locale);
+};
+
+/**
+ * The locale a deposit alert is written in: the notified user's saved locale,
+ * resolved the way the WhatsApp assistant does (`user.locale || 'en'`; t()
+ * itself falls back to en for anything unsupported). The wallet row may carry
+ * its owner's locale already; anyone else (a muxed sub-account owner) is
+ * looked up. Never throws: a lookup failure means English.
+ */
+const resolveRecipientLocale = async ({ prismaClient, userId, wallet }) => {
+  if (userId && wallet?.userId === userId && wallet?.user?.locale) return wallet.user.locale;
+  if (!userId || !prismaClient?.user?.findUnique) return wallet?.user?.locale || 'en';
+  try {
+    const user = await prismaClient.user.findUnique({ where: { id: userId }, select: { locale: true } });
+    return user?.locale || 'en';
+  } catch (_err) {
+    return 'en';
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -164,8 +235,10 @@ const fetchLatestCursor = async (horizon, publicKey) => {
  * stellarPaymentId) are idempotent across restarts and replicas via the
  * unique outbox key.
  *
- * @param {object} wallet   - Prisma Wallet row (needs id, publicKey, phoneNumber, paymentCursor)
+ * @param {object} wallet   - Prisma Wallet row (needs id, publicKey, phoneNumber,
+ *   paymentCursor; optionally user.locale)
  * @param {object} deps     - { horizon, prismaClient, notify, fetchRate }
+ *   fetchRate(currency) resolves units of `currency` per 1 USDC, or null.
  */
 const pollWallet = async (wallet, deps) => {
   const { horizon, prismaClient, notify, fetchRate } = deps;
@@ -185,13 +258,22 @@ const pollWallet = async (wallet, deps) => {
     return;
   }
 
-  // Fetch fiat rate once per poll cycle (best-effort; null is fine).
-  let fiatRate = null;
-  try {
-    fiatRate = await fetchRate();
-  } catch (rateErr) {
-    logger.warn(`Deposit poller: rate fetch failed for ${publicKey}: ${rateErr.message}`);
-  }
+  // Fiat rates are fetched lazily, at most once per display currency per poll
+  // cycle (best-effort; null is fine and simply omits the hint).
+  const rateCache = new Map();
+  const rateFor = async (currency) => {
+    if (!currency || typeof fetchRate !== 'function') return null;
+    if (!rateCache.has(currency)) {
+      let rate = null;
+      try {
+        rate = await fetchRate(currency);
+      } catch (rateErr) {
+        logger.warn(`Deposit poller: ${currency} rate fetch failed for ${publicKey}: ${rateErr.message}`);
+      }
+      rateCache.set(currency, rate);
+    }
+    return rateCache.get(currency);
+  };
 
   let cursor = paymentCursor;
 
@@ -201,10 +283,7 @@ const pollWallet = async (wallet, deps) => {
 
     if (!records || records.length === 0) {
       if (nextCursor !== cursor && nextCursor != null) {
-        await prismaClient.wallet.update({
-          where: { id },
-          data: { paymentCursor: nextCursor },
-        });
+        await persistCursorIfAhead(prismaClient, id, nextCursor);
       }
       break;
     }
@@ -212,16 +291,13 @@ const pollWallet = async (wallet, deps) => {
     // Filter to inbound payment_type records only (exclude create_account, etc.)
     // and exclude outbound (where the source account is this wallet).
     const inbound = records.filter(
-      (r) => r.type === 'payment' && r.to === publicKey,
+      (r) => ['payment', 'path_payment_strict_receive', 'path_payment_strict_send'].includes(r.type) && r.to === publicKey,
     );
 
     if (inbound.length === 0) {
       // No new inbound payments on this page; advance cursor if records moved it.
       if (nextCursor !== cursor) {
-        await prismaClient.wallet.update({
-          where: { id },
-          data: { paymentCursor: nextCursor },
-        });
+        await persistCursorIfAhead(prismaClient, id, nextCursor);
         cursor = nextCursor;
         if (records.length < 200) break;
         // Continue to drain next page
@@ -251,32 +327,93 @@ const pollWallet = async (wallet, deps) => {
         );
       }
 
-      // Policy: pricing only ever applies to an asset this service trusts —
-      // an unrecognised issuer never gets a fiat value attached.
-      const effectiveFiatRate = identity.trusted ? fiatRate : null;
-
       const newCursor = record.paging_token;
       // Key by stable Stellar identity for idempotency across restarts/replicas.
       // Prefer paging_token (Horizon's canonical paging key) then id.
       const stellarPaymentId = String(record.paging_token || record.id || record.transaction_hash);
-      const message = formatDepositMessage(amount, asset, effectiveFiatRate, identity.trusted);
 
       let shouldNotify = true;
+
+      // ── Credit the user this money actually belongs to (#958) ──────────
+      //
+      // A muxed deposit arrives on the shared base account, so `to` matches
+      // this wallet and the filter above lets it through — but the money
+      // belongs to the sub-account's owner, who is usually NOT this wallet's
+      // owner. Resolve ownership and credit it exactly once (the UNIQUE
+      // DepositCredit.stellarPaymentId is what makes a replayed cursor or a
+      // second replica harmless).
+      //
+      // Crediting is best-effort with respect to the loop: a failure here is
+      // logged and the notification/cursor work still proceeds, because rule 4
+      // of this file is that one failing wallet never stalls the sweep.
+      let creditedUserId = userId || null;
+      if (prismaClient.depositCredit) {
+        try {
+          const credit = await muxedAccounts.creditDeposit({
+            record,
+            wallet: {
+              id, userId, publicKey, phoneNumber, network: wallet.network,
+            },
+            prismaClient,
+            network: config.stellar.network,
+          });
+
+          if (credit.credited) {
+            creditedUserId = credit.userId;
+          } else if (credit.duplicate) {
+            // Already credited on an earlier sweep: do not alert again.
+            shouldNotify = false;
+          } else {
+            // Not credited (unknown sub-account, untrusted asset, wrong
+            // destination...). The reason is already logged by creditDeposit.
+            logger.warn(
+              `Deposit poller: payment ${stellarPaymentId} not credited `
+              + `(${credit.reason}) for wallet ${publicKey}.`,
+            );
+            if (credit.reason === muxedAccounts.DECLINE_REASONS.UNKNOWN_SUB_ACCOUNT) {
+              // Nobody owns this yet — alerting the base wallet's owner would
+              // tell the wrong person they were paid.
+              shouldNotify = false;
+            }
+          }
+        } catch (creditErr) {
+          logger.error(
+            `Deposit poller: crediting failed for payment ${stellarPaymentId} `
+            + `on wallet ${publicKey}: ${creditErr.message}`,
+          );
+        }
+      }
+
+      // Send the alert to the resolved owner, not blindly to the base wallet.
+      const notifyTarget = await muxedAccounts.resolveNotificationTarget({
+        userId: creditedUserId,
+        wallet: { userId, phoneNumber },
+        prismaClient,
+      });
+
+      // Written for the person being notified: their locale, and a value hint
+      // in their own display currency (from their phone's country).
+      const locale = await resolveRecipientLocale({ prismaClient, userId: creditedUserId, wallet });
+      const displayCurrency = getRecipientDisplayCurrency(notifyTarget || phoneNumber);
+      // Policy: pricing only ever applies to an asset this service trusts —
+      // an unrecognised issuer never gets a fiat value attached.
+      const effectiveFiatRate = identity.trusted ? await rateFor(displayCurrency) : null;
+      const message = formatDepositMessage(amount, asset, effectiveFiatRate, identity.trusted, {
+        locale,
+        currency: displayCurrency,
+      });
 
       // Atomically write cursor AND outbox intent BEFORE sending.
       if (prismaClient.depositOutboxRecord) {
         await prismaClient.$transaction(async (tx) => {
-          await tx.wallet.update({
-            where: { id },
-            data: { paymentCursor: newCursor },
-          });
+          await persistCursorIfAhead(tx, id, newCursor);
           await tx.depositOutboxRecord.upsert({
             where: { stellarPaymentId },
             create: {
               stellarPaymentId,
               walletId: id,
-              userId: userId || null,
-              phoneNumber,
+              userId: creditedUserId,
+              phoneNumber: notifyTarget || phoneNumber,
               amount: String(amount),
               asset,
               assetIssuer: identity.issuer,
@@ -302,20 +439,19 @@ const pollWallet = async (wallet, deps) => {
           // if lookup fails, still try notify; worst case duplicate is constrained by status check in worker
         }
       } else {
-        await prismaClient.wallet.update({
-          where: { id },
-          data: { paymentCursor: newCursor },
-        });
+        await persistCursorIfAhead(prismaClient, id, newCursor);
       }
 
       if (notify && shouldNotify) {
+        const notificationType = identity.trusted ? 'deposit_received' : 'unverified_asset_received';
         try {
-          const res = await notify(phoneNumber, message, {
+          const res = await notify(notifyTarget || phoneNumber, message, {
             notification: {
-              userId: userId || null,
-              type: identity.trusted ? 'deposit_received' : 'unverified_asset_received',
+              userId: creditedUserId,
+              type: notificationType,
               referenceType: 'wallet',
               referenceId: id,
+              idempotencyKey: `whatsapp:deposit:${stellarPaymentId}:${notificationType}`,
             },
           });
 
@@ -348,13 +484,7 @@ const pollWallet = async (wallet, deps) => {
     // Advance cursor to nextCursor if it is beyond last inbound's paging_token
     // (e.g. trailing outbound records after last inbound on this page).
     if (nextCursor !== cursor) {
-      const currentCursor = (await prismaClient.wallet.findUnique({ where: { id }, select: { paymentCursor: true } }))?.paymentCursor;
-      if (currentCursor !== nextCursor) {
-        await prismaClient.wallet.update({
-          where: { id },
-          data: { paymentCursor: nextCursor },
-        });
-      }
+      await persistCursorIfAhead(prismaClient, id, nextCursor);
       cursor = nextCursor;
     }
 
@@ -382,13 +512,15 @@ const processDepositOutbox = async ({ prismaClient = prisma, notify = sendTextMe
 
   for (const record of pendingRecords) {
     const nextAttempts = record.attempts + 1;
+    const notificationType = record.trusted === false ? 'unverified_asset_received' : 'deposit_received';
     try {
       const res = await notify(record.phoneNumber, record.message, {
         notification: {
           userId: record.userId || null,
-          type: 'deposit_received',
+          type: notificationType,
           referenceType: 'wallet',
           referenceId: record.walletId,
+          idempotencyKey: `whatsapp:deposit:${record.stellarPaymentId}:${notificationType}`,
         },
       });
       const providerMsgId = res && typeof res === 'object' ? (res.messageId || res.id || null) : null;
@@ -530,6 +662,7 @@ const runDepositSweep = async (deps) => {
       where: { chain: 'stellar', publicKey: { not: null }, network: config.stellar.network },
       select: {
         id: true, userId: true, publicKey: true, phoneNumber: true, paymentCursor: true, network: true,
+        user: { select: { locale: true } },
       },
     });
   } catch (err) {
@@ -574,7 +707,8 @@ const DEFAULT_INTERVAL_MS = 30_000; // 30 s
  * @param {object}   [options.horizon]      - Horizon.Server instance (default: config)
  * @param {object}   [options.prismaClient] - Prisma client (default: shared singleton)
  * @param {Function} [options.notify]       - (phoneNumber, text) → Promise (default: whatsapp.service)
- * @param {Function} [options.fetchRate]    - () → Promise<number|null> (default: getExchangeRate NGN/USDC)
+ * @param {Function} [options.fetchRate]    - (currency) → Promise<number|null>: units of the
+ *   customer's display currency per 1 USDC (default: getExchangeRate USDC→currency)
  * @returns {{ stop: Function }}
  */
 const startDepositPoller = ({
@@ -582,7 +716,7 @@ const startDepositPoller = ({
   horizon = horizonServer,
   prismaClient = prisma,
   notify = sendTextMessage,
-  fetchRate = () => getExchangeRate({ sourceCurrency: 'USDC', targetCurrency: 'NGN' }),
+  fetchRate = (currency) => getExchangeRate({ sourceCurrency: 'USDC', targetCurrency: currency }),
 } = {}) => {
   const deps = { horizon, prismaClient, notify, fetchRate };
   let lastSuccessfulSweepAt = 0;
@@ -620,9 +754,12 @@ const startDepositPoller = ({
 };
 
 module.exports = {
+  isCursorAhead,
+  persistCursorIfAhead,
   startDepositPoller,
   // Exported for unit tests and outbox management
   formatDepositMessage,
+  resolveRecipientLocale,
   pollWallet,
   runDepositSweep,
   processDepositOutbox,

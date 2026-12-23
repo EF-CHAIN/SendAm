@@ -18,6 +18,8 @@ const {
   TransitionError,
 } = require('./kyc.transitions');
 const { getOnboardingStatus: computeOnboardingStatus } = require('./onboarding.service');
+const { verifyBvnNin: runBvnNinVerification } = require('./providers/kycProvider');
+const { verifyRegionalId: runRegionalIdVerification } = require('./providers/ghanaKenyaKyc');
 
 const getProfile = async (req, res, next) => {
   try {
@@ -52,6 +54,64 @@ const startKyc = async (req, res, next) => {
   } catch (error) {
     if (error.statusCode) return sendError(res, error.message, error.statusCode);
     next(error);
+  }
+};
+
+// POST /kyc/bvn-nin — Tier-1 BVN/NIN verification (#982, failover #1150).
+const verifyBvnNin = async (req, res, next) => {
+  try {
+    const { idType, idNumber, firstName, lastName, dob } = req.body || {};
+    const rawIdempotencyKey = typeof req.headers?.['idempotency-key'] === 'string'
+      ? req.headers['idempotency-key'].trim()
+      : '';
+    const idempotencyKey = rawIdempotencyKey || null;
+    const result = await runBvnNinVerification({
+      user: req.restUser,
+      idType,
+      idNumber,
+      firstName,
+      lastName,
+      dob,
+      idempotencyKey,
+    });
+    const status = result.status === 'pending' ? 202 : 200;
+    const message = {
+      verified: 'Identity verified',
+      already_verified: 'Identity already verified',
+      pending: 'Verification submitted',
+      rejected: 'Identity could not be verified',
+    }[result.status];
+    return sendSuccess(res, result, message, status);
+  } catch (error) {
+    if (error.statusCode) return sendError(res, error.message, error.statusCode);
+    return next(error);
+  }
+};
+
+// POST /kyc/regional — Regional KYC verification (Ghana Card & Kenya ID) (#983)
+const verifyRegionalId = async (req, res, next) => {
+  try {
+    const { country, idType, idNumber, firstName, lastName, dob } = req.body || {};
+    const result = await runRegionalIdVerification({
+      user: req.restUser,
+      country,
+      idType,
+      idNumber,
+      firstName,
+      lastName,
+      dob,
+    });
+    const status = result.status === 'pending' ? 202 : 200;
+    const message = {
+      verified: 'Identity verified',
+      already_verified: 'Identity already verified',
+      pending: 'Verification submitted',
+      rejected: 'Identity could not be verified',
+    }[result.status] || 'Verification processed';
+    return sendSuccess(res, result, message, status);
+  } catch (error) {
+    if (error.statusCode) return sendError(res, error.message, error.statusCode);
+    return next(error);
   }
 };
 
@@ -296,7 +356,7 @@ const setPin = async (req, res, next) => {
     await prisma.user.update({
       where: { id: user.id },
       data: {
-        pinHash: hashPin(req.body.pin),
+        pinHash: await hashPin(req.body.pin),
         pinSetAt: new Date(),
       },
     });
@@ -323,6 +383,8 @@ const getOnboardingStatus = async (req, res, next) => {
 };
 
 module.exports = {
+  verifyBvnNin,
+  verifyRegionalId,
   getProfile,
   getOwnProfile,
   startKyc,

@@ -54,7 +54,8 @@ describe('Versioned KMS Envelope Encryption & Key Rotation (#148)', () => {
     });
 
     assert.equal(report.scannedCount, 2);
-    assert.equal(report.rotatedCount, 1);
+    assert.equal(report.wouldRotateCount, 1);
+    assert.equal(report.rotatedCount, 0);
     assert.equal(report.alreadyCurrentCount, 1);
     assert.equal(updated.length, 0); // dry-run does not write
   });

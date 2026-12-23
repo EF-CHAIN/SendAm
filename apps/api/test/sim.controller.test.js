@@ -144,3 +144,65 @@ test('GET /api/sim/messages/:phone rejects a malformed since value', async () =>
     assert.equal(res.status, 400);
   });
 });
+
+test('POST /api/sim/message returns interactive payloads in messages and stores them', async () => {
+  const sampleInteractive = {
+    type: 'list',
+    body: { text: 'Pick a contact' },
+    action: {
+      button: 'Choose',
+      sections: [{ rows: [{ id: 'contact:abc:1', title: 'Alice', description: '...1234' }] }],
+    },
+  };
+  const interactivePipeline = async (phoneNumber, _name, _text, { notify }) => {
+    await notify(phoneNumber, 'Pick a contact:\n1. Alice', { interactive: sampleInteractive });
+  };
+
+  await withServer(buildApp(interactivePipeline), async (baseUrl) => {
+    const phoneNumber = '+2348000000005';
+    const res = await fetch(`${baseUrl}/api/sim/message`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ phoneNumber, text: 'send 10 usdc to alice' }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.deepEqual(body.replies, ['Pick a contact:\n1. Alice']);
+    assert.deepEqual(body.messages, [
+      { text: 'Pick a contact:\n1. Alice', interactive: sampleInteractive },
+    ]);
+
+    const listRes = await fetch(`${baseUrl}/api/sim/messages/${encodeURIComponent(phoneNumber)}`);
+    const { messages } = await listRes.json();
+    assert.deepEqual(messages[1].interactive, sampleInteractive);
+  });
+});
+
+test('POST /api/sim/message forwards interactiveReplyId to pipeline while storing display text', async () => {
+  let receivedText = null;
+  const capturePipeline = async (phoneNumber, _name, text, { notify }) => {
+    receivedText = text;
+    await notify(phoneNumber, `selected: ${text}`);
+  };
+
+  await withServer(buildApp(capturePipeline), async (baseUrl) => {
+    const phoneNumber = '+2348000000006';
+    const res = await fetch(`${baseUrl}/api/sim/message`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        phoneNumber,
+        text: 'Alice',
+        interactiveReplyId: 'contact:abc:1',
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(receivedText, 'contact:abc:1');
+    const body = await res.json();
+    assert.deepEqual(body.replies, ['selected: contact:abc:1']);
+
+    const listRes = await fetch(`${baseUrl}/api/sim/messages/${encodeURIComponent(phoneNumber)}`);
+    const { messages } = await listRes.json();
+    assert.equal(messages[0].text, 'Alice');
+  });
+});

@@ -75,13 +75,30 @@ async function preflightDestination({ stellarService, destination, asset, memo, 
 }
 
 /**
+ * Read-only lookup for an existing wallet tied to a phone number.
+ * Never creates a user, wallet, funding transaction, or trustline.
+ */
+async function findExistingWalletByPhone({ prisma, phoneNumber }) {
+  if (!prisma?.user?.findUnique) return null;
+  const user = await prisma.user.findUnique({ where: { phoneNumber } });
+  if (!user) return null;
+  if (prisma.wallet?.findFirst) {
+    return prisma.wallet.findFirst({
+      where: { userId: user.id },
+      orderBy: { createdAt: 'asc' },
+    });
+  }
+  return null;
+}
+
+/**
  * Resolves recipient identifiers in the following precedence order:
  * 1. Saved contacts (name lookup)
- * 2. Phone numbers (creates or fetches user wallet)
+ * 2. Phone numbers (creates/fetches wallet when provision=true, or read-only lookup when provision=false)
  * 3. @names
  * 4. Raw G... Stellar addresses
  */
-const createRecipientResolver = ({ prisma, walletService }) => {
+const createRecipientResolver = ({ prisma, walletService, provision = true }) => {
   const service = typeof walletService === 'function' ? walletService() : walletService;
 
   return async (user, recipient) => {
@@ -92,20 +109,27 @@ const createRecipientResolver = ({ prisma, walletService }) => {
     const savedAlias = await prisma.alias.findUnique({
       where: { userId_alias: { userId: user.id, alias: normalized } },
     });
-    if (savedAlias) {
-      return { destination: savedAlias.target, label: normalized };
-    }
+    const target = savedAlias?.target || raw;
 
-    // 2. Phone number — create or fetch wallet for that phone number.
-    if (service && isValidPhoneNumber(raw)) {
-      const canonicalPhone = canonicalizePhoneNumber(raw);
+    // 2. Phone number.
+    if (isValidPhoneNumber(target) && (service || !provision)) {
+      const canonicalPhone = canonicalizePhoneNumber(target);
+      const label = savedAlias ? normalized : canonicalPhone;
+      if (!provision) {
+        const existing = await findExistingWalletByPhone({ prisma, phoneNumber: canonicalPhone });
+        return {
+          destination: existing?.publicKey || null,
+          recipientPhoneNumber: canonicalPhone,
+          label,
+        };
+      }
       const wallet = await service.createOrGetWallet({ phoneNumber: canonicalPhone });
-      return { destination: wallet.publicKey, label: canonicalPhone };
+      return { destination: wallet.publicKey, label };
     }
 
     // 3. Raw address (or unresolvable name)
-    return { destination: raw, label: raw };
+    return { destination: target, label: savedAlias ? normalized : raw };
   };
 };
 
-module.exports = { createRecipientResolver, preflightDestination };
+module.exports = { createRecipientResolver, preflightDestination, findExistingWalletByPhone };

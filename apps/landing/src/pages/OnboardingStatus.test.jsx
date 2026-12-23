@@ -130,4 +130,39 @@ describe('OnboardingStatus Page', () => {
 
     expect(api.get).toHaveBeenCalledTimes(1);
   });
+
+  it('shows a signed-out state with no checklist and stops polling on 401', async () => {
+    vi.useFakeTimers();
+    const err401 = new Error('Unauthorized');
+    err401.response = { status: 401 };
+    api.get.mockRejectedValue(err401);
+
+    render(<OnboardingStatus />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId('onboarding-signed-out')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /start on whatsapp/i })).toBeInTheDocument();
+    expect(screen.queryByText('Account created')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('polling-countdown')).not.toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(25000);
+    });
+    expect(api.get).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows labelled sample data on 401 only in dev mock mode', async () => {
+    vi.stubEnv('DEV', true);
+    vi.stubEnv('VITE_USE_MSW', 'true');
+    const err401 = new Error('Unauthorized');
+    err401.response = { status: 401 };
+    api.get.mockRejectedValueOnce(err401);
+
+    render(<OnboardingStatus />);
+    expect(await screen.findByTestId('onboarding-sample-data-banner')).toHaveTextContent(/sample data/i);
+    expect(screen.getByText('Account created')).toBeInTheDocument();
+    vi.unstubAllEnvs();
+  });
 });
