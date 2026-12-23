@@ -364,7 +364,8 @@ const sendOutsideWindow = async ({ locale = 'fr', findUnique, ...options } = {})
 test('a fr user gets the fr template when it is approved in fr, after one read', async () => {
   const { code, reads } = await sendOutsideWindow();
   assert.equal(code, 'fr');
-  assert.deepEqual(reads, [{ where: { id: 'u1' }, select: { locale: true } }]);
+  // The delivery-mode check reads the user too; only the language reads count.
+  assert.deepEqual(reads.filter((read) => read.select.locale), [{ where: { id: 'u1' }, select: { locale: true } }]);
 });
 
 test('a user whose language is not approved, unknown or unset gets the default', async () => {
@@ -404,7 +405,7 @@ test('a failed locale read still sends, in the default language', async () => {
 test('an explicit template keeps the language its caller chose', async () => {
   const { code, reads } = await sendOutsideWindow({ templateName: 'other', templateLanguage: 'es' });
   assert.equal(code, 'es');
-  assert.equal(reads.length, 0);
+  assert.equal(reads.filter((read) => read.select.locale).length, 0);
 });
 
 test('sim mode stores the template language', async () => {
