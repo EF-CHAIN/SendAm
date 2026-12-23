@@ -233,6 +233,15 @@ to `public` (or any value other than `testnet`):
 | `STELLAR_NETWORK` | `testnet` | `public` |
 | `STELLAR_HORIZON_URL` | `https://horizon-testnet.stellar.org` | Must be set to a public Horizon URL |
 | `STELLAR_USDC_ISSUER` | Testnet issuer | Must be Circle's mainnet issuer: `GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN` |
+| `STELLAR_NETWORK_PASSPHRASE` | unset (optional) | If set, must be `Public Global Stellar Network ; September 2015` |
+| `SOROBAN_RPC_URL`, `SOROBAN_RPC_URLS` | `https://soroban-testnet.stellar.org` | Must be mainnet RPC endpoints, over HTTPS |
+
+Startup checks these against each other and refuses to boot when they disagree: a
+passphrase that is not the selected network's, a Horizon host of the other network, or a
+Soroban RPC endpoint that is the other network's known host or names it in its hostname
+(`testnet` or `futurenet` on mainnet; `mainnet`, `pubnet` or `futurenet` on testnet). Every
+mismatch is listed in one error. Mainnet RPC is run by many providers, so a provider whose
+hostname does not name a network cannot be checked this way.
 
 ### Rollback
 

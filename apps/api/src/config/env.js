@@ -18,7 +18,15 @@ const stellarAllowMainnet = String(process.env.STELLAR_ALLOW_MAINNET || '').toLo
 const { profile: stellarProfile, problems: stellarNetworkProblems } = resolveNetworkProfile({
   network: rawStellarNetwork,
   horizonUrl: process.env.STELLAR_HORIZON_URL || null,
-  horizonUrls: stellarHorizonUrls,
+  // HORIZON_URL is not read to pick an endpoint, but a deployment that sets
+  // it means it, so it is held to the same network as the rest (#1101).
+  horizonUrls: [...stellarHorizonUrls, ...(process.env.HORIZON_URL ? [process.env.HORIZON_URL.trim()] : [])],
+  networkPassphrase: process.env.STELLAR_NETWORK_PASSPHRASE || null,
+  sorobanRpcUrl: process.env.SOROBAN_RPC_URL || null,
+  sorobanRpcUrls: (process.env.SOROBAN_RPC_URLS || '')
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean),
   usdcIssuer: process.env.STELLAR_USDC_ISSUER || null,
   allowMainnet: stellarAllowMainnet,
   enableFriendbot: String(process.env.STELLAR_ENABLE_FRIENDBOT || '').toLowerCase() === 'true',
