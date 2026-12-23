@@ -175,6 +175,44 @@ jobs:
       # react-test-renderer) needs no emulator or live services.
       - run: npm test --workspace=apps/chat-sim -- --ci
 
+  local-setup:
+    # #1289: a fresh clone with only Node and Docker must reach a healthy API
+    # with `npm install && npm run setup:local && npm run dev:api`.
+    name: Local setup from a fresh checkout
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Fresh checkout has no .env files
+        run: test ! -e apps/api/.env && test ! -e apps/admin/.env && test ! -e apps/landing/.env
+      - run: npm run setup:local
+      - name: Running it again is safe and leaves the .env files untouched
+        run: |
+          sha256sum apps/api/.env apps/admin/.env apps/landing/.env > "$RUNNER_TEMP/env.sha"
+          npm run setup:local
+          sha256sum --check "$RUNNER_TEMP/env.sha"
+      - name: Start the API and check /health/live and /health
+        run: |
+          npm run dev:api > "$RUNNER_TEMP/api.log" 2>&1 &
+          for path in /health/live /health; do
+            code=000
+            for _ in $(seq 1 60); do
+              code="$(curl -s -o "$RUNNER_TEMP/body" -w '%{http_code}' "http://localhost:3002$path" || true)"
+              [ "$code" = 200 ] && break
+              sleep 2
+            done
+            echo "$path -> $code $(cat "$RUNNER_TEMP/body" 2>/dev/null)"
+            if [ "$code" != 200 ]; then cat "$RUNNER_TEMP/api.log"; exit 1; fi
+          done
+      - name: Stop the local services
+        if: always()
+        run: docker compose down -v
+
   accessibility-audit:
     name: WCAG 2.2 AAA audit
     runs-on: ubuntu-latest

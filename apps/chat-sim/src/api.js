@@ -83,3 +83,74 @@ export async function fetchMessages(phoneNumber, since) {
     throw new ApiError(`Failed to fetch messages: ${error.message}`);
   }
 }
+
+/**
+ * Preset simulator personas for end-to-end two-party flow testing (#1187).
+ */
+export const PRESET_PERSONAS = Object.freeze([
+  {
+    id: 'sender',
+    label: 'Sender',
+    shortLabel: 'Sender',
+    phoneNumber: '+2348000000001',
+    registered: true,
+  },
+  {
+    id: 'registered_recipient',
+    label: 'Recipient',
+    shortLabel: 'Recipient',
+    phoneNumber: '+2348000000002',
+    registered: true,
+  },
+  {
+    id: 'unregistered_recipient',
+    label: 'Unregistered Recipient',
+    shortLabel: 'Unreg. Recip.',
+    phoneNumber: '+2348000000003',
+    registered: false,
+  },
+]);
+
+export function getPersonaByPhone(phoneNumber, personas = PRESET_PERSONAS) {
+  if (!phoneNumber) return null;
+  return personas.find((p) => p.phoneNumber === phoneNumber) || null;
+}
+
+/**
+ * Switch active simulator persona while preserving each persona's isolated
+ * message history and disabled quick-reply map (#1187).
+ */
+export function switchPersonaThread({
+  activePhone,
+  targetPhone,
+  currentMessages = [],
+  currentDisabledReplies = {},
+  threadsByPhone = {},
+}) {
+  if (!targetPhone || targetPhone === activePhone) {
+    return {
+      activePhone: activePhone || targetPhone || null,
+      messages: [...currentMessages],
+      disabledReplies: { ...currentDisabledReplies },
+      threadsByPhone: { ...threadsByPhone },
+      switched: false,
+    };
+  }
+
+  const nextThreads = { ...threadsByPhone };
+  if (activePhone) {
+    nextThreads[activePhone] = {
+      messages: [...currentMessages],
+      disabledReplies: { ...currentDisabledReplies },
+    };
+  }
+
+  const restored = nextThreads[targetPhone] || { messages: [], disabledReplies: {} };
+  return {
+    activePhone: targetPhone,
+    messages: [...restored.messages],
+    disabledReplies: { ...restored.disabledReplies },
+    threadsByPhone: nextThreads,
+    switched: true,
+  };
+}

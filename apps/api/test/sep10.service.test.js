@@ -377,3 +377,141 @@ describe('SEP-10 Web Authentication Service & Routes (#942, #943)', () => {
     });
   });
 });
+
+describe('SEP-10 Single-Flight Refresh & Clock-Skew Guard (#1106)', () => {
+  const makeJwt = (expSeconds, sub = clientKeypair.publicKey()) => sep10.signJwt(
+    { sub, iat: expSeconds - 900, exp: expSeconds },
+    mockConfig.stellar.auth.jwtSecret,
+  );
+
+  test('decodeJwtExp extracts numeric exp and returns null for malformed tokens', () => {
+    const exp = 1800000000;
+    assert.equal(sep10.decodeJwtExp(makeJwt(exp)), exp);
+    assert.equal(sep10.decodeJwtExp('not-a-jwt'), null);
+    assert.equal(sep10.decodeJwtExp('a.b.c'), null);
+    assert.equal(sep10.decodeJwtExp(null), null);
+  });
+
+  test('shouldRefreshJwt triggers within 60s window and honors clockSkewSeconds', () => {
+    const nowMs = 1_700_000_000_000;
+    const nowSec = Math.floor(nowMs / 1000);
+
+    assert.equal(sep10.shouldRefreshJwt(makeJwt(nowSec + 120), { nowMs }), false);
+    assert.equal(sep10.shouldRefreshJwt(makeJwt(nowSec + 60), { nowMs }), true);
+    assert.equal(sep10.shouldRefreshJwt(makeJwt(nowSec + 59), { nowMs }), true);
+    assert.equal(sep10.shouldRefreshJwt(makeJwt(nowSec + 65), { nowMs, clockSkewSeconds: 0 }), false);
+    assert.equal(sep10.shouldRefreshJwt(makeJwt(nowSec + 65), { nowMs, clockSkewSeconds: 10 }), true);
+    assert.equal(sep10.shouldRefreshJwt('malformed', { nowMs }), true);
+  });
+
+  test('5 simultaneous calls near expiry issue exactly 1 challenge request', async () => {
+    let clockMs = 1_700_000_000_000;
+    const now = () => clockMs;
+    const domain = 'anchor.example.com';
+    const account = clientKeypair.publicKey();
+
+    // Prime cache with a token valid for 10 minutes
+    let challengeCalls = 0;
+    const initialToken = makeJwt(Math.floor(clockMs / 1000) + 600, account);
+    const refreshedToken = makeJwt(Math.floor(clockMs / 1000) + 1500, account);
+
+    const authenticate = async () => {
+      challengeCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return challengeCalls === 1 ? initialToken : refreshedToken;
+    };
+
+    const first = await sep10.getOrRefreshToken({ domain, account, authenticate, now });
+    assert.equal(first.token, initialToken);
+    assert.equal(first.fromCache, false);
+    assert.equal(challengeCalls, 1);
+
+    // Still outside 60s buffer -> cache hit, no extra challenge
+    clockMs += 500 * 1000; // 100s left
+    const cached = await sep10.getOrRefreshToken({ domain, account, authenticate, now });
+    assert.equal(cached.token, initialToken);
+    assert.equal(cached.fromCache, true);
+    assert.equal(challengeCalls, 1);
+
+    // Advance into 60s proactive refresh window (30s left) and fire 5 simultaneous calls
+    clockMs += 70 * 1000;
+    const results = await Promise.all([
+      sep10.getOrRefreshToken({ domain, account, authenticate, now }),
+      sep10.getOrRefreshToken({ domain, account, authenticate, now }),
+      sep10.getOrRefreshToken({ domain, account, authenticate, now }),
+      sep10.getOrRefreshToken({ domain, account, authenticate, now }),
+      sep10.getOrRefreshToken({ domain, account, authenticate, now }),
+    ]);
+
+    assert.equal(challengeCalls, 2, 'Expected exactly 1 additional challenge request across 5 concurrent callers');
+    for (const res of results) {
+      assert.equal(res.token, refreshedToken);
+    }
+  });
+
+  test('clears in-flight entry after failure so later calls retry cleanly', async () => {
+    const nowMs = 1_700_000_000_000;
+    const domain = 'anchor.example.com';
+    const account = clientKeypair.publicKey();
+    let attempts = 0;
+
+    const flakyAuth = async () => {
+      attempts += 1;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      if (attempts === 1) {
+        throw new Error('anchor unavailable');
+      }
+      return makeJwt(Math.floor(nowMs / 1000) + 900, account);
+    };
+
+    const firstWave = await Promise.allSettled([
+      sep10.getOrRefreshToken({ domain, account, authenticate: flakyAuth, now: () => nowMs }),
+      sep10.getOrRefreshToken({ domain, account, authenticate: flakyAuth, now: () => nowMs }),
+    ]);
+    assert.equal(attempts, 1);
+    assert.equal(firstWave[0].status, 'rejected');
+    assert.equal(firstWave[1].status, 'rejected');
+
+    const recovered = await sep10.getOrRefreshToken({
+      domain,
+      account,
+      authenticate: flakyAuth,
+      now: () => nowMs,
+    });
+    assert.equal(attempts, 2);
+    assert.equal(recovered.fromCache, false);
+    assert.ok(recovered.token);
+  });
+
+  test('isolates single-flight cache and refresh per (domain, account)', async () => {
+    const nowMs = 1_700_000_000_000;
+    const exp = Math.floor(nowMs / 1000) + 900;
+    const accountA = clientKeypair.publicKey();
+    const accountB = attackerKeypair.publicKey();
+    const calls = [];
+
+    const authenticate = async ({ domain, account }) => {
+      calls.push(`${domain}::${account}`);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return makeJwt(exp, `${domain}:${account}`);
+    };
+
+    const [a1, b1, a2] = await Promise.all([
+      sep10.getOrRefreshToken({ domain: 'anchor-a.example.com', account: accountA, authenticate, now: () => nowMs }),
+      sep10.getOrRefreshToken({ domain: 'anchor-a.example.com', account: accountB, authenticate, now: () => nowMs }),
+      sep10.getOrRefreshToken({ domain: 'anchor-b.example.com', account: accountA, authenticate, now: () => nowMs }),
+    ]);
+
+    assert.equal(calls.length, 3);
+    assert.notEqual(a1.token, b1.token);
+    assert.notEqual(a1.token, a2.token);
+
+    sep10.invalidateCachedToken('anchor-a.example.com', accountA);
+    await sep10.getOrRefreshToken({ domain: 'anchor-a.example.com', account: accountA, authenticate, now: () => nowMs });
+    assert.equal(calls.length, 4);
+
+    const cachedB = await sep10.getOrRefreshToken({ domain: 'anchor-a.example.com', account: accountB, authenticate, now: () => nowMs });
+    assert.equal(cachedB.fromCache, true);
+    assert.equal(calls.length, 4);
+  });
+});
