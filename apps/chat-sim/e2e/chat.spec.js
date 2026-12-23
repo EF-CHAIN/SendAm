@@ -24,6 +24,13 @@ async function mockApi(page, { delayMs = 0, failWith = null } = {}) {
   const posted = [];
   await page.route('**/api/sim/**', async (route) => {
     const request = route.request();
+    if (request.method() === 'GET' && request.url().includes('/api/sim/transfers/')) {
+      // The inspector follows the real transfer: it exists once a PIN was sent.
+      const paid = posted.some((p) => /^\d{4,6}$/.test(p.text));
+      const now = new Date().toISOString();
+      const transfer = { id: 't1', amount: '10', asset: 'USDC', status: 'success', txHash: 'abc123', createdAt: now, updatedAt: now };
+      return route.fulfill({ json: { transfers: paid ? [transfer] : [] } });
+    }
     if (request.method() === 'GET') {
       // Polling endpoint: nothing async to deliver.
       return route.fulfill({ json: { messages: [] } });
@@ -89,7 +96,7 @@ test.describe('Chat simulator: text messaging and payment flow', () => {
 
     // 1. Greeting
     await sendText(page, 'hi');
-    await expect(page.getByTestId('bubble-user').filter({ hasText: /^hi$/ })).toBeVisible();
+    await expect(page.getByTestId('bubble-user').filter({ has: page.getByText('hi', { exact: true }) })).toBeVisible();
     await expect(page.getByTestId('bubble-bot').filter({ hasText: 'Welcome to SendAm' })).toBeVisible();
     await expect(badge(page)).toHaveText('Idle');
 
@@ -115,7 +122,7 @@ test.describe('Chat simulator: text messaging and payment flow', () => {
 
     await sendText(page, 'hi');
     // Outgoing bubble is shown immediately, the composer is locked, typing indicator is up.
-    await expect(page.getByTestId('bubble-user').filter({ hasText: /^hi$/ })).toBeVisible();
+    await expect(page.getByTestId('bubble-user').filter({ has: page.getByText('hi', { exact: true }) })).toBeVisible();
     await expect(page.getByText('SendAm is typing')).toBeVisible();
     await expect(page.getByTestId('send-button')).toContainText('...');
 
@@ -242,6 +249,7 @@ test.describe('Chat simulator: session handling', () => {
     await sendText(page, 'hi');
     await expect(page.getByTestId('bubble-bot').filter({ hasText: 'Welcome to SendAm' })).toBeVisible();
 
+    page.once('dialog', (dialog) => dialog.accept());
     await page.getByTestId('reset-session-button').click();
     await expect(page.getByText('Enter your phone number')).toBeVisible();
 
