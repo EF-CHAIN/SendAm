@@ -1,12 +1,15 @@
-'use strict';
-
 /**
  * Minimal deterministic fixture script for E2E_REAL_API=1 Playwright tests.
  * Uses Prisma directly into a throwaway database; does not depend on seed.js.
  */
-const { PrismaClient } = require('@prisma/client');
+import { createRequire } from 'node:module';
 
-const prisma = new PrismaClient();
+// The admin app is an ES module; Prisma and its Postgres adapter belong to the API.
+const require = createRequire(new URL('../../../api/package.json', import.meta.url));
+const { PrismaClient } = require('@prisma/client');
+const { PrismaPg } = require('@prisma/adapter-pg');
+
+const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
 
 async function main() {
   const user1 = await prisma.user.upsert({
