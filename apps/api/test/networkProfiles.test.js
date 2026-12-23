@@ -194,6 +194,128 @@ const loadEnv = (env) => {
   return JSON.parse(out);
 };
 
+// --- #1101: the passphrase and the Soroban RPC must be the selected network's ---
+
+const TESTNET_PASSPHRASE = 'Test SDF Network ; September 2015';
+const MAINNET_PASSPHRASE = 'Public Global Stellar Network ; September 2015';
+
+test('a matching passphrase and RPC endpoint resolve cleanly on both networks', () => {
+  assert.deepEqual(resolveNetworkProfile({
+    network: 'testnet',
+    horizonUrl: 'https://horizon-testnet.stellar.org',
+    networkPassphrase: TESTNET_PASSPHRASE,
+    sorobanRpcUrl: 'https://soroban-testnet.stellar.org',
+  }).problems, []);
+  assert.deepEqual(resolveNetworkProfile({
+    ...mainnetOk,
+    networkPassphrase: MAINNET_PASSPHRASE,
+    sorobanRpcUrl: 'https://mainnet.sorobanrpc.com',
+    sorobanRpcUrls: ['https://rpc.example-provider.io/stellar'],
+  }).problems, []);
+});
+
+test('the testnet passphrase is refused on mainnet, and named as such', () => {
+  const { problems } = resolveNetworkProfile({ ...mainnetOk, networkPassphrase: TESTNET_PASSPHRASE });
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /STELLAR_NETWORK_PASSPHRASE does not match Stellar Public Network/);
+  assert.match(problems[0], /That is the Stellar Testnet passphrase/);
+});
+
+test('the mainnet passphrase is refused on testnet', () => {
+  const { problems } = resolveNetworkProfile({ network: 'testnet', networkPassphrase: MAINNET_PASSPHRASE });
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /does not match Stellar Testnet/);
+  assert.match(problems[0], /That is the Stellar Public Network \(mainnet\) passphrase/);
+});
+
+test('a passphrase that belongs to no known network is refused and quoted back', () => {
+  const { problems } = resolveNetworkProfile({ network: 'testnet', networkPassphrase: 'Test SDF Network; September 2015' });
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /got "Test SDF Network; September 2015"/);
+  assert.doesNotMatch(problems[0], /That is the/);
+});
+
+test('the passphrase is compared exactly: case and inner spacing matter, outer whitespace does not', () => {
+  const bad = (networkPassphrase) => resolveNetworkProfile({ network: 'testnet', networkPassphrase }).problems.length;
+  assert.equal(bad(TESTNET_PASSPHRASE.toLowerCase()), 1);
+  assert.equal(bad('Test SDF Network ;  September 2015'), 1);
+  assert.equal(bad(`  ${TESTNET_PASSPHRASE}\n`), 0);
+});
+
+test('an unset or blank passphrase is not a problem: the profile supplies it', () => {
+  for (const networkPassphrase of [undefined, null, '', '   ']) {
+    assert.deepEqual(resolveNetworkProfile({ network: 'testnet', networkPassphrase }).problems, []);
+  }
+});
+
+test('a testnet Soroban RPC endpoint is refused on mainnet', () => {
+  const { problems } = resolveNetworkProfile({ ...mainnetOk, sorobanRpcUrl: 'https://soroban-testnet.stellar.org' });
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /Soroban RPC URL https:\/\/soroban-testnet\.stellar\.org belongs to Stellar Testnet/);
+});
+
+test('a mainnet Soroban RPC endpoint is refused on testnet', () => {
+  const { problems } = resolveNetworkProfile({ network: 'testnet', sorobanRpcUrl: 'https://mainnet.sorobanrpc.com' });
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /belongs to Stellar Public Network/);
+});
+
+test('a Horizon host of the other network is refused as a Soroban RPC endpoint too', () => {
+  const { problems } = resolveNetworkProfile({ network: 'testnet', sorobanRpcUrl: 'https://horizon.stellar.org' });
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /belongs to Stellar Public Network/);
+});
+
+test('a provider host that names the other network is refused, by label and not by substring', () => {
+  const onMainnet = (sorobanRpcUrl) => resolveNetworkProfile({ ...mainnetOk, sorobanRpcUrl }).problems;
+  assert.match(onMainnet('https://stellar-testnet.provider.example/rpc')[0], /names "testnet" in its host/);
+  assert.match(onMainnet('https://rpc-futurenet.stellar.org')[0], /names "futurenet"/);
+  // A path or a longer word is not a host label.
+  assert.deepEqual(onMainnet('https://rpc.provider.example/testnet'), []);
+  assert.deepEqual(onMainnet('https://contestnet.example.org'), []);
+
+  const onTestnet = (sorobanRpcUrl) => resolveNetworkProfile({ network: 'testnet', sorobanRpcUrl }).problems;
+  assert.match(onTestnet('https://soroban-rpc.mainnet.provider.example')[0], /names "mainnet"/);
+  assert.match(onTestnet('https://stellar-pubnet.provider.example')[0], /names "pubnet"/);
+  assert.deepEqual(onTestnet('http://localhost:8000/soroban/rpc'), []);
+});
+
+test('every failover Soroban RPC URL is checked, not just the primary', () => {
+  const { problems } = resolveNetworkProfile({
+    ...mainnetOk,
+    sorobanRpcUrl: 'https://mainnet.sorobanrpc.com',
+    sorobanRpcUrls: ['https://soroban-testnet.stellar.org', 'not a url'],
+  });
+  assert.equal(problems.length, 2);
+  assert.match(problems[0], /belongs to Stellar Testnet/);
+  assert.match(problems[1], /Soroban RPC URL "not a url" is not a valid URL/);
+});
+
+test('mainnet Soroban RPC must use HTTPS; a local testnet endpoint may use HTTP', () => {
+  const { problems } = resolveNetworkProfile({ ...mainnetOk, sorobanRpcUrl: 'http://mainnet.sorobanrpc.com' });
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /must use HTTPS/);
+  assert.deepEqual(resolveNetworkProfile({ network: 'testnet', sorobanRpcUrl: 'http://127.0.0.1:8000' }).problems, []);
+});
+
+test('a mixed-up deployment reports the passphrase, Horizon and RPC mismatches together', () => {
+  const { problems } = resolveNetworkProfile({
+    network: 'mainnet',
+    allowMainnet: true,
+    horizonUrl: 'https://horizon-testnet.stellar.org',
+    networkPassphrase: TESTNET_PASSPHRASE,
+    sorobanRpcUrl: 'https://soroban-testnet.stellar.org',
+  });
+  assert.equal(problems.length, 3);
+  assert.throws(
+    () => assertNetworkProfile({
+      ...mainnetOk,
+      networkPassphrase: TESTNET_PASSPHRASE,
+    }),
+    /Invalid Stellar network configuration:\n {2}- STELLAR_NETWORK_PASSPHRASE does not match/,
+  );
+});
+
 test('env.js fails closed: an unrecognised network is never treated as mainnet', () => {
   const result = loadEnv({ STELLAR_NETWORK: 'testent', STELLAR_ALLOW_MAINNET: '' });
   // Before #284 this selected the public network passphrase.
@@ -208,6 +330,10 @@ test('env.js resolves a confirmed mainnet deployment', () => {
     STELLAR_HORIZON_URL: 'https://horizon.stellar.org',
     STELLAR_USDC_ISSUER: MAINNET_USDC_ISSUER,
     HORIZON_URLS: '',
+    HORIZON_URL: '',
+    STELLAR_NETWORK_PASSPHRASE: '',
+    SOROBAN_RPC_URL: '',
+    SOROBAN_RPC_URLS: '',
   });
   assert.equal(result.network, 'public');
   assert.equal(result.isMainnet, true);
@@ -219,4 +345,69 @@ test('env.js defaults the USDC issuer from the resolved profile', () => {
   const result = loadEnv({ STELLAR_NETWORK: 'testnet', STELLAR_USDC_ISSUER: '', HORIZON_URLS: '' });
   assert.equal(result.issuer, TESTNET_USDC_ISSUER);
   assert.equal(result.problems, 0);
+});
+
+// The four variables #1101 names, as a deployment sets them. Each case starts
+// from a clean slate so a developer's own shell cannot change the count.
+const cleanStellarEnv = {
+  STELLAR_NETWORK: 'testnet',
+  STELLAR_ALLOW_MAINNET: '',
+  STELLAR_HORIZON_URL: '',
+  HORIZON_URL: '',
+  HORIZON_URLS: '',
+  STELLAR_USDC_ISSUER: '',
+  STELLAR_NETWORK_PASSPHRASE: '',
+  SOROBAN_RPC_URL: '',
+  SOROBAN_RPC_URLS: '',
+  STELLAR_ENABLE_FRIENDBOT: '',
+};
+
+test('env.js reports a testnet passphrase and RPC endpoint on a mainnet deployment', () => {
+  const result = loadEnv({
+    ...cleanStellarEnv,
+    STELLAR_NETWORK: 'mainnet',
+    STELLAR_ALLOW_MAINNET: 'true',
+    STELLAR_HORIZON_URL: 'https://horizon.stellar.org',
+    STELLAR_NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015',
+    SOROBAN_RPC_URL: 'https://soroban-testnet.stellar.org',
+  });
+  assert.equal(result.problems, 2);
+  // The passphrase the service signs with is still the selected network's.
+  assert.equal(result.passphrase, 'Public Global Stellar Network ; September 2015');
+});
+
+test('env.js checks HORIZON_URL and every SOROBAN_RPC_URLS entry', () => {
+  const result = loadEnv({
+    ...cleanStellarEnv,
+    HORIZON_URL: 'https://horizon.stellar.org',
+    SOROBAN_RPC_URLS: 'https://soroban-testnet.stellar.org, https://mainnet.sorobanrpc.com',
+  });
+  assert.equal(result.problems, 2);
+});
+
+test('env.js accepts a consistent testnet deployment that sets all four', () => {
+  const result = loadEnv({
+    ...cleanStellarEnv,
+    STELLAR_HORIZON_URL: 'https://horizon-testnet.stellar.org',
+    HORIZON_URL: 'https://horizon-testnet.stellar.org',
+    STELLAR_NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015',
+    SOROBAN_RPC_URL: 'https://soroban-testnet.stellar.org',
+  });
+  assert.equal(result.problems, 0);
+});
+
+test('boot refuses a mismatched deployment: validateEnv carries the problems', () => {
+  const script = "const c = require('./src/config/env'); const { validateEnv } = require('./src/config/validateEnv');"
+    + 'let message = ""; try { validateEnv(c); } catch (e) { message = e.message; }'
+    + 'process.stdout.write(JSON.stringify({ message }));';
+  const out = execFileSync(process.execPath, ['-e', script], {
+    cwd: path.join(__dirname, '..'),
+    env: {
+      ...process.env,
+      ...cleanStellarEnv,
+      STELLAR_NETWORK_PASSPHRASE: 'Public Global Stellar Network ; September 2015',
+    },
+    encoding: 'utf8',
+  });
+  assert.match(JSON.parse(out).message, /STELLAR_NETWORK_PASSPHRASE does not match Stellar Testnet/);
 });
