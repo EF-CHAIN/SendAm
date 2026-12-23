@@ -6,6 +6,8 @@ const {
   fetchAggregatedRate,
   median,
   disagreementBps,
+  filterOutliers,
+  isCircuitOpen,
   resetFxAggregatorState,
   FxAggregatorError,
   FX_ERROR_CODES,
@@ -21,6 +23,7 @@ beforeEach(() => {
     fxMaxRateAgeMs: 60000,
     fxMinProviders: 1,
     fxMaxDisagreementBps: 10000,
+    maxSpreadBps: null,
     fxAlertWebhookUrl: null,
     fxAlertCooldownMs: 0,
     maxRetries: 0,
@@ -198,4 +201,124 @@ test('reports FX_OPEN_CIRCUIT when every provider circuit is open', async () => 
     () => fetchAggregatedRate({ sourceCurrency: 'USD', targetCurrency: 'EUR', providers: [failing] }),
     { code: FX_ERROR_CODES.OPEN_CIRCUIT }
   );
+});
+
+test('discards a 10x corrupted outlier exceeding maxSpreadBps and trips its breaker after repeated outliers', async () => {
+  const now = new Date();
+  config.pricing.circuitThreshold = 2;
+  let corruptedCalls = 0;
+
+  const makeProviders = () => [
+    provider('exchange', async () => ({ provider: 'exchange', rate: '1600', fetchedAt: now, sourceTimestamp: now })),
+    provider('coingecko', async () => ({ provider: 'coingecko', rate: '1608', fetchedAt: now, sourceTimestamp: now })),
+    provider('corrupted', async () => {
+      corruptedCalls += 1;
+      return { provider: 'corrupted', rate: '16000', fetchedAt: now, sourceTimestamp: now };
+    }),
+  ];
+
+  const first = await fetchAggregatedRate({
+    sourceCurrency: 'USD',
+    targetCurrency: 'NGN',
+    providers: makeProviders(),
+    maxSpreadBps: 200,
+    now,
+  });
+
+  assert.equal(first.rate, '1604');
+  assert.equal(first.providerCount, 2);
+  assert.equal(first.discardedOutliers.length, 1);
+  assert.equal(first.discardedOutliers[0].provider, 'corrupted');
+  assert.equal(isCircuitOpen('corrupted'), false);
+
+  // Second consecutive outlier trips the circuit breaker for the corrupted provider
+  const second = await fetchAggregatedRate({
+    sourceCurrency: 'USD',
+    targetCurrency: 'NGN',
+    providers: makeProviders(),
+    maxSpreadBps: 200,
+    now,
+  });
+  assert.equal(second.rate, '1604');
+  assert.equal(isCircuitOpen('corrupted'), true);
+  assert.equal(corruptedCalls, 2);
+
+  // Third call skips the tripped provider completely while degrading cleanly on the 2 healthy providers
+  const third = await fetchAggregatedRate({
+    sourceCurrency: 'USD',
+    targetCurrency: 'NGN',
+    providers: makeProviders(),
+    maxSpreadBps: 200,
+    now,
+  });
+  assert.equal(third.rate, '1604');
+  assert.equal(third.providerCount, 2);
+  assert.equal(corruptedCalls, 2, 'tripped outlier provider must be skipped while circuit is open');
+});
+
+test('rejects quotes with FX_SPREAD_DIVERGENCE when all providers diverge beyond maxSpreadBps', async () => {
+  const now = new Date();
+
+  // All 3 providers disagree widely (100 vs 150 vs 220)
+  await assert.rejects(
+    () => fetchAggregatedRate({
+      sourceCurrency: 'USD',
+      targetCurrency: 'NGN',
+      providers: [
+        provider('p1', async () => ({ provider: 'p1', rate: '100', fetchedAt: now, sourceTimestamp: now })),
+        provider('p2', async () => ({ provider: 'p2', rate: '150', fetchedAt: now, sourceTimestamp: now })),
+        provider('p3', async () => ({ provider: 'p3', rate: '220', fetchedAt: now, sourceTimestamp: now })),
+      ],
+      maxSpreadBps: 200,
+      now,
+    }),
+    (err) => err instanceof FxAggregatorError && err.code === FX_ERROR_CODES.SPREAD_DIVERGENCE
+  );
+
+  // 1 of 3 fails and the remaining 2 disagree beyond maxSpreadBps
+  await assert.rejects(
+    () => fetchAggregatedRate({
+      sourceCurrency: 'USD',
+      targetCurrency: 'GHS',
+      providers: [
+        provider('down', async () => { throw new Error('timeout'); }),
+        provider('p1', async () => ({ provider: 'p1', rate: '12.0', fetchedAt: now, sourceTimestamp: now })),
+        provider('p2', async () => ({ provider: 'p2', rate: '15.0', fetchedAt: now, sourceTimestamp: now })),
+      ],
+      maxSpreadBps: 200,
+      now,
+    }),
+    { code: FX_ERROR_CODES.SPREAD_DIVERGENCE }
+  );
+});
+
+test('degrades cleanly when 1 of 3 providers fails and remaining 2 agree within maxSpreadBps', async () => {
+  const now = new Date();
+  const quote = await fetchAggregatedRate({
+    sourceCurrency: 'USD',
+    targetCurrency: 'KES',
+    providers: [
+      provider('down', async () => { throw new Error('network error'); }),
+      provider('p1', async () => ({ provider: 'p1', rate: '129.0', fetchedAt: now, sourceTimestamp: now })),
+      provider('p2', async () => ({ provider: 'p2', rate: '130.0', fetchedAt: now, sourceTimestamp: now })),
+    ],
+    maxSpreadBps: 200,
+    now,
+  });
+
+  assert.equal(quote.rate, '129.5');
+  assert.equal(quote.providerCount, 2);
+  assert.equal(quote.discardedOutliers.length, 0);
+  assert.ok(quote.disagreementBps <= 200);
+});
+
+test('filterOutliers returns clean diagnostics for agreeing and diverging sets', () => {
+  const clean = filterOutliers(
+    [{ provider: 'a', rate: '100' }, { provider: 'b', rate: '100.5' }, { provider: 'c', rate: '900' }],
+    150
+  );
+  assert.equal(clean.diverged, false);
+  assert.equal(clean.inliers.length, 2);
+  assert.equal(clean.outliers.length, 1);
+  assert.equal(clean.outliers[0].provider, 'c');
 });

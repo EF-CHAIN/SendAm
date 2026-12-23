@@ -7,6 +7,11 @@ import {
   PRESET_AMOUNTS,
   getExchangeRate,
 } from '@/lib/currencyConstants.js';
+import {
+  SENDAM_FEE_RATE,
+  TRADITIONAL_FEE_RATE,
+  TRADITIONAL_FEE_PERCENT,
+} from '@/lib/quote.js';
 
 // Every currency the calculator can display, so a swapped corridor can resolve
 // its flags and symbols even when a code leaves its original list.
@@ -28,14 +33,14 @@ export default function CurrencyCalculator() {
 
   const parsedAmount = Math.max(0, parseFloat(amount) || 0);
 
-  // SendAm fee is flat 1%
-  const sendAmFeePercent = 1;
-  const sendAmFee = parsedAmount * 0.01;
+  // Illustrative example service fee derived from SENDAM_FEE_RATE
+  const sendAmFeePercent = SENDAM_FEE_RATE * 100;
+  const sendAmFee = parsedAmount * SENDAM_FEE_RATE;
   const netSendAmount = Math.max(0, parsedAmount - sendAmFee);
 
   // Traditional bank wire / money transfer fees typically range from 6% to 8%
-  const traditionalFeePercent = 7;
-  const traditionalFee = parsedAmount * 0.07;
+  const traditionalFeePercent = TRADITIONAL_FEE_PERCENT;
+  const traditionalFee = parsedAmount * TRADITIONAL_FEE_RATE;
 
   // Rate lookup, with the reverse direction derived for swapped corridors
   const currentRate = getExchangeRate(sourceCurrency, targetCurrency);
@@ -98,7 +103,7 @@ export default function CurrencyCalculator() {
           See how much your recipient gets
         </h2>
         <p className="mt-4 text-base text-slate-600 sm:text-lg">
-          No hidden bank spreads or surprise wire charges. Pay a flat 1% SendAm fee and settle in seconds on Stellar.
+          Estimate cross-border transfers across supported corridors. Example rates and fees are illustrative; your final quote is shown in WhatsApp before you confirm.
         </p>
       </div>
 
@@ -196,11 +201,16 @@ export default function CurrencyCalculator() {
             </div>
 
             {/* Exchange rate display */}
-            <div className="flex items-center gap-2 text-xs font-medium text-slate-500 bg-slate-50 rounded-xl p-3 border border-slate-100">
-              <RefreshCw size={14} className="text-primary shrink-0" aria-hidden="true" />
-              <span>
-                1 {sourceCurrency} = {rateLabel} {targetCurrency}
-              </span>
+            <div className="space-y-1.5 bg-slate-50 rounded-xl p-3 border border-slate-100">
+              <div className="flex items-center gap-2 text-xs font-medium text-slate-600">
+                <RefreshCw size={14} className="text-primary shrink-0" aria-hidden="true" />
+                <span>
+                  Indicative rate: 1 {sourceCurrency} = {rateLabel} {targetCurrency}
+                </span>
+              </div>
+              <p className="text-[11px] leading-snug text-slate-500">
+                Rates are examples, not live quotes. The final rate and fee are shown in WhatsApp before you confirm.
+              </p>
             </div>
           </div>
 
@@ -255,7 +265,7 @@ export default function CurrencyCalculator() {
             {/* Breakdown summary */}
             <div className="rounded-xl border border-slate-100 bg-slate-50/80 p-3.5 space-y-2 text-xs">
               <div className="flex justify-between text-slate-600">
-                <span>SendAm Fee ({sendAmFeePercent}%)</span>
+                <span>Example service fee ({sendAmFeePercent}%)</span>
                 <span className="font-semibold text-slate-800">{currentSource.symbol}{sendAmFee.toFixed(2)}</span>
               </div>
               <div className="flex justify-between text-slate-600">
@@ -306,13 +316,13 @@ export default function CurrencyCalculator() {
                         </dd>
                       </div>
                       <div className="flex justify-between text-slate-600">
-                        <dt>SendAm service fee ({sendAmFeePercent}%)</dt>
+                        <dt>Example service fee ({sendAmFeePercent}%)</dt>
                         <dd className="font-semibold text-slate-800">
                           −{currentSource.symbol}{sendAmFee.toFixed(2)}
                         </dd>
                       </div>
                       <div className="flex justify-between text-slate-600">
-                        <dt>Stellar network fee (covered by SendAm)</dt>
+                        <dt>Stellar network base fee</dt>
                         <dd className="font-semibold text-slate-800">&lt;{currentSource.symbol}0.0001</dd>
                       </div>
                       <div className="flex justify-between pt-2 border-t border-slate-200 text-slate-700 font-semibold">
@@ -322,7 +332,7 @@ export default function CurrencyCalculator() {
                         </dd>
                       </div>
                       <div className="flex justify-between text-slate-600">
-                        <dt>Guaranteed FX rate</dt>
+                        <dt>Indicative rate</dt>
                         <dd className="font-semibold text-slate-800">
                           1 {sourceCurrency} = {currentRate.toLocaleString()} {targetCurrency}
                         </dd>
@@ -335,9 +345,9 @@ export default function CurrencyCalculator() {
                       </div>
                     </dl>
                     <p className="pt-2 text-[11px] leading-snug text-slate-400">
-                      The Stellar network base fee (under {currentSource.symbol}0.0001 per transaction) is paid
-                      by SendAm, so it is never deducted from your transfer. The FX rate is locked when you
-                      send — no recipient-side spread.
+                      Stellar network base fees are typically under {currentSource.symbol}0.0001 per transaction.
+                      Rates and fees shown here are examples, not live quotes — the final rate and fee are
+                      shown in WhatsApp before you confirm.
                     </p>
                   </div>
                 </div>

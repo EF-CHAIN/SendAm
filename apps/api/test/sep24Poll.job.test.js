@@ -583,3 +583,201 @@ describe('SEP-24 status alerts are localized (#1316)', () => {
     }
   });
 });
+
+describe('SEP-24 monotonic guards, adaptive backoff & ledger reconciliation (#1382)', () => {
+  test('blocks active-stage and terminal regressive transitions without overwriting state', async () => {
+    transactionsStore.set('tx-mono', {
+      id: 'tx-mono',
+      userId: 'user-mono',
+      user: { id: 'user-mono', phoneNumber: '+2348011112222', locale: 'en' },
+      type: 'deposit',
+      amount: '100',
+      asset: 'USDC',
+      rail: 'sep24',
+      status: 'processing',
+      providerTransactionId: 'anc-mono',
+      metadata: {
+        sep24: { anchorTransactionId: 'anc-mono', anchorStatus: 'pending_stellar', kind: 'deposit', assetCode: 'USDC' },
+      },
+    });
+
+    // Active-stage regression: pending_stellar -> pending_anchor
+    const regressActive = await sep24PollJob.applySep24StatusUpdate({
+      transaction: transactionsStore.get('tx-mono'),
+      anchorTransaction: { id: 'anc-mono', status: 'pending_anchor' },
+      source: 'poll',
+    });
+    assert.equal(regressActive.updated, false);
+    assert.equal(regressActive.ignoredRegression, true);
+    assert.equal(regressActive.ignoredTerminal, false);
+    assert.equal(transactionsStore.get('tx-mono').metadata.sep24.anchorStatus, 'pending_stellar');
+    assert.equal(notificationsSent.length, 0);
+
+    // Forward transition: pending_stellar -> completed
+    const completed = await sep24PollJob.applySep24StatusUpdate({
+      transaction: transactionsStore.get('tx-mono'),
+      anchorTransaction: { id: 'anc-mono', status: 'completed', amount_out: '100' },
+      source: 'poll',
+    });
+    assert.equal(completed.updated, true);
+    assert.equal(transactionsStore.get('tx-mono').status, 'success');
+
+    // Terminal regression: completed -> pending_anchor
+    const regressTerminal = await sep24PollJob.applySep24StatusUpdate({
+      transaction: transactionsStore.get('tx-mono'),
+      anchorTransaction: { id: 'anc-mono', status: 'pending_anchor' },
+      source: 'webhook',
+    });
+    assert.equal(regressTerminal.updated, false);
+    assert.equal(regressTerminal.ignoredRegression, true);
+    assert.equal(regressTerminal.ignoredTerminal, true);
+    assert.equal(transactionsStore.get('tx-mono').metadata.sep24.anchorStatus, 'completed');
+  });
+
+  test('computes adaptive poll intervals (fast <10m, medium >=10m, slow >=60m, error backoff capped)', () => {
+    const startMs = Date.parse('2026-12-20T00:00:00.000Z');
+
+    // < 10 minutes: fast 15s
+    assert.equal(
+      sep24PollJob.computeAdaptivePollIntervalMs({ createdAt: startMs, nowMs: startMs + 2 * 60 * 1000 }),
+      sep24PollJob.ADAPTIVE_POLL_FAST_MS,
+    );
+    // >= 10 minutes: slower 60s
+    assert.equal(
+      sep24PollJob.computeAdaptivePollIntervalMs({ createdAt: startMs, nowMs: startMs + 10 * 60 * 1000 }),
+      sep24PollJob.ADAPTIVE_POLL_MEDIUM_MS,
+    );
+    // >= 60 minutes: slow 300s
+    assert.equal(
+      sep24PollJob.computeAdaptivePollIntervalMs({ createdAt: startMs, nowMs: startMs + 65 * 60 * 1000 }),
+      sep24PollJob.ADAPTIVE_POLL_SLOW_MS,
+    );
+    // Error backoff doubles and caps at maxMs
+    assert.equal(
+      sep24PollJob.computeAdaptivePollIntervalMs({ createdAt: startMs, nowMs: startMs + 60_000, consecutiveErrors: 2 }),
+      sep24PollJob.ADAPTIVE_POLL_FAST_MS * 4,
+    );
+    assert.equal(
+      sep24PollJob.computeAdaptivePollIntervalMs({ createdAt: startMs, nowMs: startMs + 65 * 60 * 1000, consecutiveErrors: 5 }),
+      sep24PollJob.ADAPTIVE_POLL_MAX_MS,
+    );
+  });
+
+  test('runSep24PollSweep enforces adaptive backoff when polling stalled transactions', async () => {
+    await withAnchorAndWebhookServers(async ({ anchorUrl }) => {
+      let nowMs = Date.parse('2026-12-20T00:00:00.000Z');
+      transactionsStore.set('tx-backoff', {
+        id: 'tx-backoff',
+        userId: 'user-bo',
+        user: { id: 'user-bo', phoneNumber: '+2348011112222', locale: 'en' },
+        type: 'deposit',
+        amount: '100',
+        asset: 'USDC',
+        rail: 'sep24',
+        status: 'pending',
+        createdAt: new Date(nowMs).toISOString(),
+        providerTransactionId: 'anc-bo',
+        metadata: {
+          sep24: {
+            anchorTransactionId: 'anc-bo',
+            anchorStatus: 'pending_user_transfer_start',
+            kind: 'deposit',
+            assetCode: 'USDC',
+            transferServerUrl: anchorUrl,
+          },
+        },
+      });
+      anchorTxStates.set('anc-bo', { id: 'anc-bo', status: 'pending_user_transfer_start' });
+
+      // First sweep polls immediately (<10m -> schedules nextPollAt +15s)
+      const s1 = await sep24PollJob.runSep24PollSweep({ prismaClient: mockPrisma, now: () => nowMs });
+      assert.equal(s1.polled, 1);
+      assert.equal(s1.skippedBackoff, 0);
+      assert.equal(transactionsStore.get('tx-backoff').metadata.sep24.pollIntervalMs, 15_000);
+
+      // 5s later: still within 15s fast window -> skipped
+      nowMs += 5_000;
+      const s2 = await sep24PollJob.runSep24PollSweep({ prismaClient: mockPrisma, now: () => nowMs });
+      assert.equal(s2.polled, 0);
+      assert.equal(s2.skippedBackoff, 1);
+
+      // Advance past 10m threshold -> due immediately, next interval slows to 60s
+      nowMs += 11 * 60 * 1000;
+      const s3 = await sep24PollJob.runSep24PollSweep({ prismaClient: mockPrisma, now: () => nowMs });
+      assert.equal(s3.polled, 1);
+      assert.equal(s3.skippedBackoff, 0);
+      assert.equal(transactionsStore.get('tx-backoff').metadata.sep24.pollIntervalMs, 60_000);
+
+      // 30s later: skipped because slower 60s interval applies after 10m
+      nowMs += 30_000;
+      const s4 = await sep24PollJob.runSep24PollSweep({ prismaClient: mockPrisma, now: () => nowMs });
+      assert.equal(s4.polled, 0);
+      assert.equal(s4.skippedBackoff, 1);
+    });
+  });
+
+  test('applySep24StatusUpdate reconciles completed withdrawal into double-entry ledger idempotently', async () => {
+    const ledgerEntries = [];
+    const prismaWithLedger = {
+      ...mockPrisma,
+      ledgerEntry: {
+        findFirst: async ({ where }) => ledgerEntries.find((e) => e.reference === where.reference) || null,
+        create: async ({ data }) => {
+          const entry = { id: `le-poll-${ledgerEntries.length + 1}`, ...data };
+          ledgerEntries.push(entry);
+          return entry;
+        },
+      },
+    };
+
+    transactionsStore.set('tx-wd-rec', {
+      id: 'tx-wd-rec',
+      userId: 'user-wd',
+      user: { id: 'user-wd', phoneNumber: '+2348011112222', locale: 'en' },
+      type: 'withdrawal',
+      amount: '75',
+      asset: 'USDC',
+      rail: 'sep24',
+      status: 'processing',
+      providerTransactionId: 'anc-wd-rec',
+      metadata: {
+        sep24: { anchorTransactionId: 'anc-wd-rec', anchorStatus: 'pending_anchor', kind: 'withdrawal', assetCode: 'USDC' },
+      },
+    });
+
+    const outcome = await sep24PollJob.applySep24StatusUpdate({
+      transaction: transactionsStore.get('tx-wd-rec'),
+      anchorTransaction: {
+        id: 'anc-wd-rec',
+        kind: 'withdrawal',
+        status: 'completed',
+        amount_in: '75',
+        amount_out: '74.5',
+        stellar_transaction_id: 'stellar-wd-tx-1',
+      },
+      source: 'poll',
+      prismaClient: prismaWithLedger,
+    });
+
+    assert.equal(outcome.updated, true);
+    assert.equal(outcome.ledgerReconciliation.reconciled, true);
+    assert.equal(ledgerEntries.length, 1);
+    assert.equal(ledgerEntries[0].debitAccountId, 'user:user-wd');
+    assert.equal(ledgerEntries[0].creditAccountId, 'clearing:offramp_suspense');
+    assert.equal(ledgerEntries[0].amount, '74.5000000');
+    assert.equal(transactionsStore.get('tx-wd-rec').metadata.sep24.ledgerReconciled, true);
+
+    // Direct re-invocation of reconcileCompletedSep24ToLedger must be a strict idempotent no-op
+    const retry = await sep24PollJob.reconcileCompletedSep24ToLedger({
+      transaction: transactionsStore.get('tx-wd-rec'),
+      anchorTransactionId: 'anc-wd-rec',
+      kind: 'withdrawal',
+      assetCode: 'USDC',
+      amount: '74.5',
+      prismaClient: prismaWithLedger,
+    });
+    assert.equal(retry.reconciled, false);
+    assert.equal(retry.alreadyReconciled, true);
+    assert.equal(ledgerEntries.length, 1);
+  });
+});

@@ -22,12 +22,16 @@ const injectMock = (relFromSrc, factory) => {
 };
 
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 let findManyCalls = 0;
 let profilesToReturn = [];
 let findManyError = null;
 const notifications = [];
 const logs = [];
+const kycUpdates = [];
+const userUpdates = [];
+const audits = [];
 
 injectMock('common/prisma', () => ({
   kycProfile: {
@@ -36,7 +40,10 @@ injectMock('common/prisma', () => ({
       if (findManyError) throw findManyError;
       return profilesToReturn;
     },
-    update: async (args) => ({ id: args.where.id, ...args.data }),
+    update: async (args) => {
+      kycUpdates.push(args);
+      return { id: args.where.id, ...args.data };
+    },
   },
   notification: {
     create: async (args) => {
@@ -45,11 +52,17 @@ injectMock('common/prisma', () => ({
     },
   },
   user: {
-    update: async (args) => ({ id: args.where.id, ...args.data }),
+    update: async (args) => {
+      userUpdates.push(args);
+      return { id: args.where.id, ...args.data };
+    },
   },
 }));
 injectMock('common/audit.service', () => ({
-  writeAuditLog: async () => ({ id: 'audit_1' }),
+  writeAuditLog: async (entry) => {
+    audits.push(entry);
+    return { id: 'audit_1' };
+  },
 }));
 injectMock('utils/logger', () => ({
   info: (...args) => logs.push(['info', ...args]),
@@ -82,6 +95,20 @@ const dueProfile = () => ({
   user: { id: 'user_1', phoneNumber: '+2349000000001', kycTier: 1, anonymizedAt: null },
 });
 
+const expiryProfile = ({ id = 'kyc_expiring', userId = 'user_exp', kycTier = 2, daysUntilExpiry = 30, metadata = {}, status = 'approved', tier = 2 } = {}) => ({
+  id,
+  status,
+  tier,
+  sanctionsStatus: 'clear',
+  lastScreenedAt: new Date(),
+  updatedAt: new Date(),
+  metadata: {
+    ...(daysUntilExpiry === null ? {} : { kycExpiresAt: new Date(Date.now() + daysUntilExpiry * DAY_MS).toISOString() }),
+    ...metadata,
+  },
+  user: { id: userId, phoneNumber: '+2349000000002', kycTier, anonymizedAt: null },
+});
+
 let poller = null;
 
 beforeEach(() => {
@@ -91,6 +118,9 @@ beforeEach(() => {
   findManyError = null;
   notifications.length = 0;
   logs.length = 0;
+  kycUpdates.length = 0;
+  userUpdates.length = 0;
+  audits.length = 0;
   config.compliance = {};
   poller = null;
 });
@@ -225,5 +255,159 @@ describe('startVerificationExpiryPoller — delegation to the expiry sweep', () 
     assert.equal(findManyCalls, 2);
     assert.equal(notifications.length, 1);
     assert.equal(logsFor('verification_expiry_poller_error').length, 1);
+  });
+});
+
+describe('pre-expiry KYC renewal reminders', () => {
+  test('enqueues a 30-day renewal reminder and stamps the reminder window', async () => {
+    profilesToReturn = [expiryProfile({ daysUntilExpiry: 30 })];
+
+    poller = startVerificationExpiryPoller({ intervalMs: 1000 });
+    await flush();
+
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].type, 'verification_reminder.renewal_30d');
+    assert.equal(notifications[0].recipient, '+2349000000002');
+    assert.equal(notifications[0].referenceId, 'kyc_expiring');
+    assert.equal(notifications[0].status, 'queued');
+    assert.match(notifications[0].body, /30 days/);
+    assert.match(notifications[0].body, /VERIFY/);
+    assert.match(notifications[0].idempotencyKey, /^verification_expiry:kyc_expiring:30d:/);
+    assert.equal(kycUpdates.length, 1);
+    assert.equal(kycUpdates[0].data.metadata.lastReminderType, 'renewal_30d');
+    assert.equal(kycUpdates[0].data.metadata.renewalReminders['30d'].expiresAt, profilesToReturn[0].metadata.kycExpiresAt);
+    assert.ok(audits.some((entry) => entry.action === 'verification.reminder.sent' && entry.metadata.reminderType === 'renewal_30d'));
+  });
+
+  test('enqueues a 7-day renewal reminder for the final window', async () => {
+    profilesToReturn = [expiryProfile({ daysUntilExpiry: 7 })];
+
+    poller = startVerificationExpiryPoller({ intervalMs: 1000 });
+    await flush();
+
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].type, 'verification_reminder.renewal_7d');
+    assert.match(notifications[0].body, /7 days/);
+    assert.match(notifications[0].body, /VERIFY/);
+    assert.equal(kycUpdates[0].data.metadata.renewalReminders['7d'].reminderType, 'renewal_7d');
+  });
+
+  test('does not send a pre-expiry reminder more than 30 days before expiry', async () => {
+    profilesToReturn = [expiryProfile({ daysUntilExpiry: 31 })];
+
+    poller = startVerificationExpiryPoller({ intervalMs: 1000 });
+    await flush();
+
+    assert.equal(notifications.length, 0);
+    assert.equal(kycUpdates.length, 0);
+  });
+
+  test('each reminder window fires at most once per verification record', async () => {
+    const profile = expiryProfile({ daysUntilExpiry: 6 });
+    profilesToReturn = [profile];
+
+    poller = startVerificationExpiryPoller({ intervalMs: 1000 });
+    await flush();
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].type, 'verification_reminder.renewal_7d');
+
+    mock.timers.tick(1000);
+    await flush();
+    assert.equal(notifications.length, 1);
+    assert.equal(logsFor('verification_expiry_sweep_summary').length, 1);
+
+    mock.timers.tick(1000);
+    await flush();
+    assert.equal(notifications.length, 1);
+  });
+
+  test('skips a window already recorded for the same expiry date', async () => {
+    const expiresAt = new Date(Date.now() + 20 * DAY_MS).toISOString();
+    profilesToReturn = [expiryProfile({
+      daysUntilExpiry: null,
+      metadata: {
+        kycExpiresAt: expiresAt,
+        renewalReminders: {
+          '30d': { sentAt: new Date().toISOString(), expiresAt, reminderType: 'renewal_30d' },
+        },
+      },
+    })];
+
+    poller = startVerificationExpiryPoller({ intervalMs: 1000 });
+    await flush();
+
+    assert.equal(notifications.length, 0);
+    assert.equal(kycUpdates.length, 0);
+  });
+
+  test('allows a reminder window again after the verification expiry date changes', async () => {
+    const profile = expiryProfile({ daysUntilExpiry: 25 });
+    profilesToReturn = [profile];
+
+    poller = startVerificationExpiryPoller({ intervalMs: 1000 });
+    await flush();
+    assert.equal(notifications.length, 1);
+
+    const updatedExpiry = new Date(Date.now() + 29 * DAY_MS).toISOString();
+    profile.metadata.kycExpiresAt = updatedExpiry;
+    mock.timers.tick(1000);
+    await flush();
+
+    assert.equal(notifications.length, 2);
+    assert.equal(notifications[1].type, 'verification_reminder.renewal_30d');
+    assert.match(notifications[1].idempotencyKey, new RegExp(updatedExpiry.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  });
+
+  test('downgrades an expired account to Tier 0 and records the enforcement', async () => {
+    profilesToReturn = [expiryProfile({ daysUntilExpiry: 0, kycTier: 2, tier: 2 })];
+
+    poller = startVerificationExpiryPoller({ intervalMs: 1000 });
+    await flush();
+
+    assert.equal(notifications.length, 0);
+    assert.equal(kycUpdates.length, 1);
+    assert.equal(kycUpdates[0].where.id, 'kyc_expiring');
+    assert.equal(kycUpdates[0].data.tier, 0);
+    assert.equal(kycUpdates[0].data.status, undefined);
+    assert.equal(profilesToReturn[0].status, 'approved');
+    assert.equal(kycUpdates[0].data.metadata.expiryReason, 'kyc_document_expired');
+    assert.equal(kycUpdates[0].data.metadata.previousTier, 2);
+    assert.ok(kycUpdates[0].data.metadata.expiryDowngradedAt);
+
+    assert.equal(userUpdates.length, 1);
+    assert.deepEqual(userUpdates[0], { where: { id: 'user_exp' }, data: { kycTier: 0 } });
+
+    assert.ok(audits.some((entry) => entry.action === 'verification.expiry.downgraded'));
+    assert.equal(logsFor('verification_expiry_downgraded').length, 1);
+    assert.equal(logsFor('verification_expiry_sweep_summary').length, 1);
+  });
+
+  test('expired account downgrade is idempotent on later sweeps', async () => {
+    profilesToReturn = [expiryProfile({ daysUntilExpiry: -1, kycTier: 2, tier: 2 })];
+
+    poller = startVerificationExpiryPoller({ intervalMs: 1000 });
+    await flush();
+    assert.equal(kycUpdates.length, 1);
+    assert.equal(userUpdates.length, 1);
+
+    mock.timers.tick(1000);
+    await flush();
+
+    assert.equal(kycUpdates.length, 1);
+    assert.equal(userUpdates.length, 1);
+    assert.equal(logsFor('verification_expiry_sweep_summary').length, 1);
+  });
+
+  test('exposes expiry helpers from the job module', () => {
+    const jobs = require('../src/jobs/verification.expiry.jobs');
+    const days = 12;
+    const expiresAt = new Date(Date.now() + days * DAY_MS).toISOString();
+    const profile = { metadata: { kycExpiresAt: expiresAt } };
+
+    assert.equal(jobs.resolveKycExpiry(profile).toISOString(), expiresAt);
+    assert.equal(jobs.getKycReminderWindow(profile).windowKey, '30d');
+    assert.equal(jobs.hasRenewalReminderBeenSent(profile, 30, expiresAt), false);
+    assert.equal(typeof jobs.runVerificationExpirySweep, 'function');
+    assert.equal(typeof jobs.runVerificationExpiryJob, 'function');
   });
 });

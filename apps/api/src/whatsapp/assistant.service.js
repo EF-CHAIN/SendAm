@@ -23,7 +23,7 @@ const {
 
 const { matchContacts } = require('../services/contactMatcher');
 const { sendMetaMessage } = require('../services/whatsappMedia');
-const { sendVoiceReceipt } = require('../voice/voiceReceipt');
+const { parseVoiceReceiptCommand, sendVoiceReceipt } = require('../voice/voiceReceipt');
 const { parseRegionalIntent } = require('../voice/intentParser');
 const {
   processPinVerification,
@@ -511,7 +511,9 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
   // falls back to the FSM session (#975).
   const explicitStep = ['AWAITING_CONTACT', 'AWAITING_DISAMBIGUATION', 'AWAITING_RECIPIENT']
     .includes(user.pendingSend?.step);
-  if (!user.pendingSend?.destination && !explicitStep) {
+  // A phone-number recipient has no destination until after the PIN, when the
+  // wallet is provisioned.
+  if (!user.pendingSend?.destination && !user.pendingSend?.recipientPhoneNumber && !explicitStep) {
     const fsmSession = await conversationFsm.getSession(phoneNumber).catch(() => null);
     if (fsmSession && fsmSession.context && fsmSession.context.destination) {
       user.pendingSend = fsmSession.context;
@@ -670,7 +672,7 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
       });
       await notify(
         phoneNumber,
-        `Could not prepare a wallet for ${pending.recipientPhoneNumber}. No payment was sent. Please try again.`
+        t('wallet_prepare_failed', { recipient: pending.recipientPhoneNumber }, locale)
       );
       return true;
     }
@@ -705,9 +707,11 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
 
   const voiceReceipt = notify === sendTextMessage
     ? sendVoiceReceipt({
-        phoneNumber, transaction: result.transaction, label: pending.alias, ledgerConfirmed: result.ledgerConfirmed,
-      }).catch(() => {
-        logger.warn('whatsapp_voice_receipt_failed', { transactionId: result.transaction.id });
+        phoneNumber,
+        transaction: result.transaction,
+        voiceReceiptsEnabled: user.voiceReceiptsEnabled,
+        locale,
+        ledgerConfirmed: result.ledgerConfirmed,
       })
     : Promise.resolve();
   await notify(phoneNumber, receiptMsg, {
@@ -741,17 +745,45 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
   }
 
   // Language/locale selection command (#192)
-  const langMatch = normalized.match(/^(?:lang|language|locale)\s+([a-z]{2})$/i);
+  const langMatch = normalized.match(/^(?:lang|language|langue|idioma)\s+([a-zàáâãäåæçèéêëìíîïñòóôõöøùúûüýÿ]+)$/i);
   if (langMatch) {
     await resetUnrecognizedCount({ prisma: db, user });
     const requestedLang = langMatch[1].toLowerCase();
-    const newLocale = SUPPORTED_LOCALES.includes(requestedLang) ? requestedLang : 'en';
-    const updatedUser = await db.user.update({
-      where: { id: user.id },
-      data: { locale: newLocale },
-    });
-    user.locale = updatedUser.locale;
-    await notify(phoneNumber, t('lang_updated', { language: newLocale }, newLocale));
+    const localeMap = new Map([
+      ['en', 'en'],
+      ['english', 'en'],
+      ['fr', 'fr'],
+      ['french', 'fr'],
+      ['français', 'fr'],
+      ['francais', 'fr'],
+      ['es', 'es'],
+      ['spanish', 'es'],
+      ['español', 'es'],
+      ['espanol', 'es'],
+    ]);
+    const newLocale = localeMap.get(requestedLang) || (SUPPORTED_LOCALES.includes(requestedLang) ? requestedLang : null);
+    if (newLocale) {
+      const updatedUser = await db.user.update({
+        where: { id: user.id },
+        data: { locale: newLocale },
+      });
+      user.locale = updatedUser.locale;
+      const localeNames = { en: 'English', fr: 'Français', es: 'Español' };
+      await notify(phoneNumber, t('lang_updated', { language: localeNames[newLocale] }, newLocale));
+    } else {
+      const localeNames = { en: 'English', fr: 'Français', es: 'Español' };
+      const supportedList = SUPPORTED_LOCALES.map(l => localeNames[l]).join(', ');
+      await notify(phoneNumber, t('lang_unsupported', { languages: supportedList }, user.locale));
+    }
+    return;
+  }
+
+  // Spoken receipt preference (#1124)
+  const voiceReceiptsEnabled = parseVoiceReceiptCommand(text);
+  if (voiceReceiptsEnabled !== null) {
+    await resetUnrecognizedCount({ prisma: db, user });
+    await db.user.update({ where: { id: user.id }, data: { voiceReceiptsEnabled } });
+    await notify(phoneNumber, t(voiceReceiptsEnabled ? 'voice_receipts_on' : 'voice_receipts_off', {}, locale));
     return;
   }
 
@@ -779,7 +811,7 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
   // the PIN reply that activates a schedule. A pending one-off send keeps
   // priority for bare PIN replies.
   if (await handleRecurringMessage({
-    phoneNumber, user, text, notify, prisma: db, hasPendingSend: Boolean(user.pendingSend?.destination),
+    phoneNumber, user, text, notify, prisma: db, hasPendingSend: Boolean(user.pendingSend?.destination || user.pendingSend?.recipientPhoneNumber),
   })) {
     await resetUnrecognizedCount({ prisma: db, user });
     return;
