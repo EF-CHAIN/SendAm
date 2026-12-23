@@ -57,11 +57,23 @@ const startKyc = async (req, res, next) => {
   }
 };
 
-// POST /kyc/bvn-nin — Tier-1 BVN/NIN verification (#982).
+// POST /kyc/bvn-nin — Tier-1 BVN/NIN verification (#982, failover #1150).
 const verifyBvnNin = async (req, res, next) => {
   try {
     const { idType, idNumber, firstName, lastName, dob } = req.body || {};
-    const result = await runBvnNinVerification({ user: req.restUser, idType, idNumber, firstName, lastName, dob });
+    const rawIdempotencyKey = typeof req.headers?.['idempotency-key'] === 'string'
+      ? req.headers['idempotency-key'].trim()
+      : '';
+    const idempotencyKey = rawIdempotencyKey || null;
+    const result = await runBvnNinVerification({
+      user: req.restUser,
+      idType,
+      idNumber,
+      firstName,
+      lastName,
+      dob,
+      idempotencyKey,
+    });
     const status = result.status === 'pending' ? 202 : 200;
     const message = {
       verified: 'Identity verified',

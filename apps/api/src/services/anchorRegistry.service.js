@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const axios = require('axios');
 const logger = require('../utils/logger');
+const { createStellarTomlPinMonitor } = require('./stellarToml.service');
 
 const ANCHOR_STATUS = Object.freeze({
   ACTIVE: 'active',
@@ -233,6 +234,10 @@ class AnchorRegistry {
       : DEFAULT_DEGRADED_SCORE_THRESHOLD;
     this.now = typeof now === 'function' ? now : () => Date.now();
     this.anchors = new Map();
+    // Reports a stellar.toml that is not the pinned one, or whose SIGNING_KEY
+    // changed since the last probe (#1103). It only reports: routing is still
+    // decided by `tomlHashValid` below.
+    this.tomlPins = createStellarTomlPinMonitor({ now: this.now });
     this._timer = null;
   }
 
@@ -281,6 +286,8 @@ class AnchorRegistry {
         expectedHash: record.expectedTomlHash,
         observedHash: record.tomlObservedHash,
         hashValid: record.tomlHashValid,
+        signingKey: record.tomlSigningKey ?? null,
+        signingKeyDrift: record.tomlSigningKeyDrift ? { ...record.tomlSigningKeyDrift } : null,
         lastProbedAt: record.tomlLastProbedAt ? new Date(record.tomlLastProbedAt).toISOString() : null,
         freshnessMs: health.tomlFreshnessMs,
       },
@@ -345,6 +352,7 @@ class AnchorRegistry {
   }
 
   unregisterAnchor(id) {
+    this.tomlPins.forget(id);
     return this.anchors.delete(id);
   }
 
@@ -425,6 +433,18 @@ class AnchorRegistry {
       : normalizeSha256Hex(observedHash);
 
     record.tomlObservedHash = computedHash;
+    if (rawToml != null) {
+      try {
+        const observation = this.tomlPins.observe(record.id, rawToml, { expectedHash: record.expectedTomlHash });
+        record.tomlSigningKey = observation.signingKey;
+        if (observation.signingKeyDrift) {
+          record.tomlSigningKeyDrift = { ...observation.signingKeyDrift, detectedAt: new Date(observation.observedAt).toISOString() };
+        }
+      } catch (err) {
+        // A malformed pin. The hash comparison below fails closed on it; say why.
+        logger.error('stellar_toml_pin_invalid', { anchorId: record.id, error: err.message });
+      }
+    }
     record.tomlLastProbedAt = Number.isFinite(Number(timestamp)) ? Number(timestamp) : this.now();
 
     if (verified === false) {

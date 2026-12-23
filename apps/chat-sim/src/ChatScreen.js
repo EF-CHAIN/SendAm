@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import QRCode from '@ttsalpha/qrcode';
 import {
   Alert,
@@ -21,6 +21,11 @@ import MessageList, {
   parseQuickReplies,
 } from './MessageList';
 import EmojiPicker from './EmojiPicker';
+import {
+  PRESET_PERSONAS,
+  getPersonaByPhone,
+  switchPersonaThread,
+} from './api';
 import usePolling from './usePolling';
 import {
   PaymentStateMachine,
@@ -28,7 +33,7 @@ import {
   PaymentEvent,
 } from './engine/paymentStateMachine';
 import { voiceService } from './engine/voiceService';
-import { API_BASE_URL } from './config';
+import { ApiError, sendMessage } from './api';
 import { buildSep7PaymentUri, isValidSep7Uri, normalizeSep7Uri } from './paymentRequest';
 import { WHATSAPP_THEMES } from './theme';
 
@@ -234,6 +239,7 @@ export const MessageStatus = {
   SENT: 'sent',
   DELIVERED: 'delivered',
   READ: 'read',
+  FAILED: 'failed',
 };
 
 const STATUS_PRIORITY = {
@@ -268,7 +274,23 @@ export default function ChatScreen() {
   const recordTimerRef = useRef(null);
   const recordedPress = useRef(false);
   const [disabledReplies, setDisabledReplies] = useState({});
+  const personaThreadsRef = useRef({});
   const timersRef = useRef(new Set());
+
+  const handleSwitchPersona = useCallback((targetPhone) => {
+    const result = switchPersonaThread({
+      activePhone: phoneNumber,
+      targetPhone,
+      currentMessages: messages,
+      currentDisabledReplies: disabledReplies,
+      threadsByPhone: personaThreadsRef.current,
+    });
+    if (!result.switched) return;
+    personaThreadsRef.current = result.threadsByPhone;
+    setMessages(result.messages);
+    setDisabledReplies(result.disabledReplies);
+    setPhoneNumber(result.activePhone);
+  }, [phoneNumber, messages, disabledReplies]);
 
   // Clean up all active timers on unmount
   useEffect(() => {
@@ -508,7 +530,7 @@ export default function ChatScreen() {
   function updateMessageStatus(id, newStatus) {
     setMessages((prev) =>
       prev.map((m) => {
-        if (m.id !== id) return m;
+        if (m.clientId !== id) return m;
         const currentPriority = STATUS_PRIORITY[m.status] ?? -1;
         const newPriority = STATUS_PRIORITY[newStatus] ?? -1;
         if (newPriority > currentPriority) {
@@ -650,27 +672,32 @@ export default function ChatScreen() {
     const duration = recordSeconds || 1;
     setRecordSeconds(0);
 
-    const voiceId = `v-${Date.now()}`;
-    const formatted = `0:${duration < 10 ? '0' : ''}${duration}`;
-    const voiceMsg = {
-      id: voiceId,
-      sender: 'user',
-      type: 'voice',
-      isVoice: true,
-      duration,
-      text: `🎤 Voice note (${formatted})`,
-    };
-
-    setMessages((prev) => [...prev, voiceMsg]);
-
-    // Send Nigerian Pidgin / English voice intent to SendAm bot
+    // The simulator records no audio, so the note's transcript is whatever was
+    // dictated into the message box, or a sample intent when that is empty.
+    // It goes to /api/sim/voice, which runs the API voice pipeline (#1281).
     const sampleVoiceIntents = [
       'Abeg send 5000 Naira to +2348000000002',
       'Send 10 USDC to +2348000000003',
       'Pay 2500 NGN to +2348000000004 for fuel',
     ];
-    const transcript = sampleVoiceIntents[messages.length % sampleVoiceIntents.length];
-    handleSend(transcript, true);
+    const transcript = inputText.trim() || sampleVoiceIntents[messages.length % sampleVoiceIntents.length];
+
+    const voiceId = `v-${Date.now()}`;
+    const formatted = `0:${duration < 10 ? '0' : ''}${duration}`;
+    const voiceMsg = {
+      id: voiceId,
+      clientId: voiceId,
+      sender: 'user',
+      type: 'voice',
+      isVoice: true,
+      duration,
+      transcript,
+      status: MessageStatus.PENDING,
+      text: `🎤 Voice note (${formatted}): ${transcript}`,
+    };
+
+    setMessages((prev) => [...prev, voiceMsg]);
+    handleSend(transcript, voiceId, { voice: true });
   }
 
   function cancelVoiceRecording() {
@@ -689,8 +716,9 @@ export default function ChatScreen() {
     handleSend();
   }
 
-  async function handleSend(customText, skipUserBubble = false, options = {}) {
-    const { interactiveReplyId } = options;
+  // `bubbleId` is set when the caller already added the user's bubble.
+  async function handleSend(customText, bubbleId = null, options = {}) {
+    const { interactiveReplyId, voice = false } = options;
     const attachment = customText === undefined ? previewAttachment : null;
     const text = (customText !== undefined ? customText : attachment ? captionText : inputText).trim();
     if ((!text && !attachment) || sending) return;
@@ -698,12 +726,14 @@ export default function ChatScreen() {
     const quotedReply = replyTo
       ? { id: replyTo.id, text: replyTo.text, sender: replyTo.sender }
       : null;
-    const userMsgId = `u-${Date.now()}`;
+    const userMsgId = bubbleId || `u-${Date.now()}`;
     const timestamp = new Date().toISOString();
 
-    if (!skipUserBubble) {
+    if (!bubbleId) {
       setMessages((prev) => [...prev, {
         id: userMsgId,
+        // Polling replaces `id` with the server's, so sends are tracked by this.
+        clientId: userMsgId,
         text,
         attachment: attachment || undefined,
         sender: 'user',
@@ -717,13 +747,6 @@ export default function ChatScreen() {
     setInputSelection({ start: 0, end: 0 });
     setEmojiPickerOpen(false);
     setReplyTo(null);
-    setSending(true);
-
-    // Schedule micro-delays for receipt progression:
-    // Clock -> Single grey tick (~300ms)
-    // Single grey tick -> Double grey ticks (~600ms)
-    scheduleStatus(userMsgId, MessageStatus.SENT, 300);
-    scheduleStatus(userMsgId, MessageStatus.DELIVERED, 600);
 
     // If current state machine is awaiting PIN and user enters a 4-6 digit PIN
     if (
@@ -750,20 +773,46 @@ export default function ChatScreen() {
       }
     }
 
+    await deliverMessage(userMsgId, userMessageText);
+  }
+
+  function handleRetry(message) {
+    if (sending) return;
+    setMessages((prev) => prev.map((m) => (m.clientId === message.clientId
+      // Dropping createdAt lets polling match the resent row to this bubble.
+      ? { ...m, status: MessageStatus.PENDING, sendError: undefined, createdAt: undefined }
+      : m)));
+    deliverMessage(message.clientId, message.sendError.text);
+  }
+
+  // Sends `text` for the user message `clientId` and shows the outcome on it.
+  async function deliverMessage(clientId, text) {
+    setSending(true);
+
+    // Schedule micro-delays for receipt progression:
+    // Clock -> Single grey tick (~300ms)
+    // Single grey tick -> Double grey ticks (~600ms)
+    const statusTimers = [
+      scheduleStatus(clientId, MessageStatus.SENT, 300),
+      scheduleStatus(clientId, MessageStatus.DELIVERED, 600),
+    ];
+
     try {
       if (networkProfile.offline) {
-        throw new Error('Network error: Device is offline');
+        throw new ApiError('Network error: Device is offline');
       }
 
       if (networkProfile.delayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, networkProfile.delayMs));
       }
 
-      const requestBody = { phoneNumber, text: userMessageText };
-      if (typeof interactiveReplyId === 'string' && interactiveReplyId.trim()) {
+      const requestBody = voice
+        ? { phoneNumber, transcript: userMessageText }
+        : { phoneNumber, text: userMessageText };
+      if (!voice && typeof interactiveReplyId === 'string' && interactiveReplyId.trim()) {
         requestBody.interactiveReplyId = interactiveReplyId.trim();
       }
-      const response = await fetch(`${API_BASE_URL}/api/sim/message`, {
+      const response = await fetch(`${API_BASE_URL}/api/sim/${voice ? 'voice' : 'message'}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),
@@ -777,7 +826,7 @@ export default function ChatScreen() {
         : (data.replies ?? []);
 
       // Bot replied: mark user message as read (double blue ticks)
-      updateMessageStatus(userMsgId, MessageStatus.READ);
+      updateMessageStatus(clientId, MessageStatus.READ);
       appendBotReplies(replies);
       if (
         machineSnapshot.state === 'AUTHORIZING' ||
@@ -791,14 +840,18 @@ export default function ChatScreen() {
         });
       }
     } catch (error) {
-      const errorReply = `Couldn't reach SendAm: ${error.message}`;
-      const errTimestamp = new Date().toISOString();
-      setMessages((prev) => [
-        ...prev,
-        { id: `err-${Date.now()}`, text: errorReply, sender: 'bot', timestamp: errTimestamp },
-      ]);
+      statusTimers.forEach((id) => {
+        clearTimeout(id);
+        timersRef.current.delete(id);
+      });
+      // `text` is what Retry resends: a voice note or an attachment without a
+      // caption sends something other than its bubble text.
+      const sendError = { message: error.message, correlationId: error.correlationId, text };
+      setMessages((prev) => prev.map((m) => (
+        m.clientId === clientId ? { ...m, status: MessageStatus.FAILED, sendError } : m
+      )));
       if (voiceSynthesizeEnabled) {
-        voiceService.speak(errorReply);
+        voiceService.speak(error.message);
       }
     } finally {
       setSending(false);
@@ -1184,6 +1237,39 @@ export default function ChatScreen() {
           >
             <Text className="text-xs font-semibold">{networkProfile.badgeLabel}</Text>
           </View>
+          <View
+            testID="persona-switcher-pill"
+            className="flex-row items-center rounded-full border border-emerald-200 bg-emerald-50/70 p-0.5 gap-0.5"
+          >
+            {PRESET_PERSONAS.map((persona) => {
+              const isActive = phoneNumber === persona.phoneNumber;
+              return (
+                <Pressable
+                  key={persona.id}
+                  testID={`persona-option-${persona.id}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Switch persona to ${persona.label}`}
+                  onPress={() => handleSwitchPersona(persona.phoneNumber)}
+                  className={`px-2 py-0.5 rounded-full ${
+                    isActive ? 'bg-emerald-600' : 'bg-transparent'
+                  }`}
+                >
+                  <Text
+                    className={`text-[11px] font-semibold ${
+                      isActive ? 'text-white' : 'text-emerald-800'
+                    }`}
+                  >
+                    {persona.shortLabel}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          {getPersonaByPhone(phoneNumber) ? (
+            <Text className="text-[11px] text-gray-500">
+              ({getPersonaByPhone(phoneNumber).label})
+            </Text>
+          ) : null}
         </View>
         <View className="flex-row items-center gap-2">
           <Pressable
@@ -1535,6 +1621,7 @@ export default function ChatScreen() {
           disabledReplies={disabledReplies}
           sending={sending}
           onReply={setReplyTo}
+          onRetry={handleRetry}
           searchQuery={searchOpen ? searchQuery : ''}
           activeMatchId={searchOpen ? activeMatchId : null}
           darkMode={darkMode}

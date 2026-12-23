@@ -32,6 +32,11 @@ const {
   runKeyRotationJob,
   registerKeyRotationJob,
 } = require('../src/jobs/keyRotation.job');
+const {
+  rotateWalletKeys,
+  parseArgs,
+  redactSecrets,
+} = require('../scripts/rotate-wallet-keys');
 
 registerKeyVersion('v1', KEY_V1);
 registerKeyVersion('v2', KEY_V2);
@@ -222,5 +227,193 @@ describe('Automated Resumable Key Rotation Worker (#956)', () => {
 
     assert.equal(registeredName, KEY_ROTATION_JOB_NAME);
     assert.equal(typeof registeredHandler, 'function');
+  });
+});
+
+describe('Wallet Key Rotation CLI Script (#1214)', () => {
+  const createScriptWalletPrisma = (count, { initialVersion = 'v1', corruptIds = new Set(), tamperOnUpdate = false } = {}) => {
+    const sampleSecret = 'SAEXAMPLESECRETKEYVALUE123456789012345678901234567890123';
+    const baseEncrypted = encrypt(sampleSecret, initialVersion);
+    const wallets = [];
+
+    for (let i = 1; i <= count; i += 1) {
+      const id = `sw_${String(i).padStart(4, '0')}`;
+      wallets.push({
+        id,
+        publicKey: `G_PUB_${id}`,
+        encryptedSecretKey: corruptIds.has(id) ? 'malformed-ciphertext' : baseEncrypted,
+        keyVersion: initialVersion,
+      });
+    }
+
+    const byId = new Map(wallets.map((w) => [w.id, w]));
+    let updateCalls = 0;
+
+    const prisma = {
+      wallet: {
+        findMany: async ({ where = {} } = {}) => {
+          const idIn = where.id?.in ? new Set(where.id.in) : null;
+          return wallets
+            .filter((w) => {
+              if (where.encryptedSecretKey?.not === null && w.encryptedSecretKey == null) return false;
+              if (idIn && !idIn.has(w.id)) return false;
+              return true;
+            })
+            .map((w) => ({ ...w }));
+        },
+        update: async ({ where, data }) => {
+          const row = byId.get(where.id);
+          if (!row) throw new Error(`Wallet ${where.id} not found`);
+          Object.assign(row, data);
+          if (tamperOnUpdate && where.id === 'sw_0001') {
+            row.encryptedSecretKey = 'v2:00:00:corrupted';
+          }
+          updateCalls += 1;
+          return { ...row };
+        },
+      },
+    };
+
+    return { prisma, wallets, sampleSecret, getUpdateCalls: () => updateCalls };
+  };
+
+  test('supports --dry-run preview without mutating wallets', async () => {
+    const { prisma, wallets, getUpdateCalls } = createScriptWalletPrisma(25);
+    wallets[0].keyVersion = 'v2';
+    wallets[0].encryptedSecretKey = encrypt('SAEXAMPLESECRETKEYVALUE123456789012345678901234567890123', 'v2');
+
+    const report = await rotateWalletKeys({
+      prisma,
+      targetVersion: 'v2',
+      batchSize: 10,
+      dryRun: true,
+    });
+
+    assert.equal(report.dryRun, true);
+    assert.equal(report.scannedCount, 25);
+    assert.equal(report.alreadyCurrentCount, 1);
+    assert.equal(report.wouldRotateCount, 24);
+    assert.equal(report.rotatedCount, 0);
+    assert.equal(report.batchesProcessed, 0);
+    assert.equal(report.estimatedBatches, 3);
+    assert.deepEqual(report.versionBreakdown, { v1: 24, v2: 1 });
+    assert.equal(report.verification.enabled, false);
+    assert.equal(report.verification.passed, true);
+    assert.equal(getUpdateCalls(), 0);
+  });
+
+  test('rotates in batches and runs post-rotation sample decrypt verification', async () => {
+    const { prisma, wallets, sampleSecret, getUpdateCalls } = createScriptWalletPrisma(25);
+
+    const report = await rotateWalletKeys({
+      prisma,
+      targetVersion: 'v2',
+      batchSize: 10,
+      dryRun: false,
+      verifySampleSize: 5,
+    });
+
+    assert.equal(report.dryRun, false);
+    assert.equal(report.scannedCount, 25);
+    assert.equal(report.wouldRotateCount, 25);
+    assert.equal(report.rotatedCount, 25);
+    assert.equal(report.failedCount, 0);
+    assert.equal(report.batchesProcessed, 3);
+    assert.equal(getUpdateCalls(), 25);
+    assert.equal(report.verification.enabled, true);
+    assert.equal(report.verification.sampledCount, 5);
+    assert.equal(report.verification.verifiedCount, 5);
+    assert.equal(report.verification.failedCount, 0);
+    assert.equal(report.verification.passed, true);
+    assert.ok(wallets.every((w) => w.keyVersion === 'v2' && decrypt(w.encryptedSecretKey) === sampleSecret));
+
+    // Ensure report never contains decrypted secrets or master keys
+    const serialized = JSON.stringify(report);
+    assert.equal(serialized.includes(sampleSecret), false);
+    assert.equal(serialized.includes(KEY_V1), false);
+    assert.equal(serialized.includes(KEY_V2), false);
+  });
+
+  test('is idempotent on re-runs after rotation completes', async () => {
+    const { prisma, getUpdateCalls } = createScriptWalletPrisma(12);
+
+    const first = await rotateWalletKeys({
+      prisma,
+      targetVersion: 'v2',
+      batchSize: 5,
+      dryRun: false,
+      verifySampleSize: 4,
+    });
+    assert.equal(first.rotatedCount, 12);
+    assert.equal(first.batchesProcessed, 3);
+    assert.equal(first.verification.passed, true);
+    assert.equal(getUpdateCalls(), 12);
+
+    const second = await rotateWalletKeys({
+      prisma,
+      targetVersion: 'v2',
+      batchSize: 5,
+      dryRun: false,
+      verifySampleSize: 4,
+    });
+    assert.equal(second.scannedCount, 12);
+    assert.equal(second.alreadyCurrentCount, 12);
+    assert.equal(second.wouldRotateCount, 0);
+    assert.equal(second.rotatedCount, 0);
+    assert.equal(second.batchesProcessed, 0);
+    assert.equal(second.failedCount, 0);
+    assert.equal(second.verification.sampledCount, 0);
+    assert.equal(second.verification.passed, true);
+    assert.equal(getUpdateCalls(), 12);
+  });
+
+  test('detects post-rotation verification failure when persisted ciphertext is corrupted', async () => {
+    const { prisma } = createScriptWalletPrisma(5, { tamperOnUpdate: true });
+
+    const report = await rotateWalletKeys({
+      prisma,
+      targetVersion: 'v2',
+      batchSize: 5,
+      dryRun: false,
+      verifySampleSize: 5,
+    });
+
+    assert.equal(report.rotatedCount, 5);
+    assert.equal(report.verification.enabled, true);
+    assert.equal(report.verification.sampledCount, 5);
+    assert.equal(report.verification.verifiedCount, 4);
+    assert.equal(report.verification.failedCount, 1);
+    assert.equal(report.verification.passed, false);
+    assert.equal(report.verification.errors[0].walletId, 'sw_0001');
+  });
+
+  test('redacts Stellar secret keys and master keys from errors and reports', async () => {
+    const secret = 'SAEXAMPLESECRETKEYVALUE123456789012345678901234567890123';
+    const rawMsg = `Decrypt failed for ${secret} using master key ${KEY_V2}`;
+    const redacted = redactSecrets(rawMsg, [KEY_V2]);
+
+    assert.equal(redacted.includes(secret), false);
+    assert.equal(redacted.includes(KEY_V2), false);
+    assert.ok(redacted.includes('[REDACTED_SECRET]'));
+  });
+
+  test('parses CLI flags including --dry-run, --batch-size, and --verify-sample', () => {
+    const opts = parseArgs([
+      '--dry-run',
+      '--batch-size=50',
+      '--target-version', 'v2',
+      '--verify-sample=15',
+    ]);
+    assert.equal(opts.dryRun, true);
+    assert.equal(opts.batchSize, 50);
+    assert.equal(opts.targetVersion, 'v2');
+    assert.equal(opts.verifySampleSize, 15);
+
+    const noVerify = parseArgs(['--no-verify', '--batch-size', '25']);
+    assert.equal(noVerify.verifySampleSize, 0);
+    assert.equal(noVerify.batchSize, 25);
+
+    assert.throws(() => parseArgs(['--batch-size=0']), /positive integer/);
+    assert.throws(() => parseArgs(['--verify-sample=-1']), /non-negative integer/);
   });
 });
