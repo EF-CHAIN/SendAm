@@ -10,11 +10,25 @@ SendAm maps a WhatsApp phone number to a Stellar wallet and lets users send, rec
 
 - WhatsApp conversational payment assistant.
 - Voice note payment intents with transcription.
-- Phone number as wallet identity — every user gets a Stellar wallet.
+- Phone number as wallet identity: every user gets a Stellar wallet.
 - Direct custody: keys generated and encrypted (AES-256-GCM) locally, not managed by a third-party provider.
 - Stellar as the settlement layer, built for cross-border payment corridors.
 - KYC, PIN verification, audit logs, limits, and risk scoring.
 - BullMQ background processing for webhook, voice, receipt, and settlement jobs.
+
+## What Works Today
+
+| Feature | Status | Evidence |
+| --- | --- | --- |
+| WhatsApp bot (send, receive, balance, contacts, history, receipts) | Live | Webhook and assistant code in [webhook.routes.js](apps/api/src/routes/webhook.routes.js) and [assistant.service.js](apps/api/src/whatsapp/assistant.service.js). No public number is configured: `VITE_WHATSAPP_NUMBER` is empty in [apps/landing/.env.example](apps/landing/.env.example), and [links.js](apps/landing/src/lib/links.js) falls back to the generic WhatsApp link. |
+| Chat simulator (local dev harness) | Live | Local dev harness documented in [apps/chat-sim/README.md](apps/chat-sim/README.md) and [docs/CHAT-SIM.md](docs/CHAT-SIM.md). |
+| Stellar network (testnet) | Testnet | `STELLAR_NETWORK=testnet` and the testnet Horizon URL are set in [apps/api/.env.example](apps/api/.env.example); [networkProfiles.js](apps/api/src/config/networkProfiles.js) defines the testnet profile and [stellar.adapter.js](apps/api/src/wallet/stellar.adapter.js) uses it. |
+| USDC trustlines | Testnet | `establishTrustline` in [stellar.adapter.js](apps/api/src/wallet/stellar.adapter.js) and [trustlines.js](apps/api/src/wallet/trustlines.js); [apps/api/.env.example](apps/api/.env.example) sets the testnet USDC issuer. |
+| Soroban contracts | Not built | Contract source is in [contracts/README.md](contracts/README.md), but the `SOROBAN_*_CONTRACT_ID` values in [apps/api/.env.example](apps/api/.env.example) are empty and [soroban.js](apps/api/src/config/soroban.js) resolves them to `null`, so no contract is deployed or configured. |
+| KYC provider (Smile ID, Dojah) | Testnet | [smileId.provider.js](apps/api/src/compliance/smileId.provider.js) and [dojah.js](apps/api/src/compliance/providers/dojah.js) target sandbox/test endpoints outside production and production URLs when `NODE_ENV=production` ([env.js](apps/api/src/config/env.js)); without the credentials left blank in [apps/api/.env.example](apps/api/.env.example), both fail with HTTP 503. |
+| Admin dashboard data | Simulated | [LiveActivityTicker.jsx](apps/admin/src/components/LiveActivityTicker.jsx) generates sample activity and [CorridorChart.jsx](apps/admin/src/components/CorridorChart.jsx) falls back to generated corridor data because `getStats` in [admin.controller.js](apps/api/src/controllers/admin.controller.js) does not return `corridorAnalytics`; the summary cards read counts from `GET /api/admin/stats`. |
+| Landing calculator and corridors | Simulated | Static rates in [currencyConstants.js](apps/landing/src/lib/currencyConstants.js) drive [calculator.js](apps/landing/src/lib/calculator.js), and corridor rows are fixed data in [corridors.js](apps/landing/src/lib/corridors.js). |
+| Payout to local currency | Testnet | SEP-24 interactive withdrawal routes in [sep24.routes.js](apps/api/src/routes/sep24.routes.js), client in [sep24.client.js](apps/api/src/services/sep24.client.js), SEP-6 mobile money withdrawal in [sep6.client.js](apps/api/src/services/sep6.client.js), and polling in [sep24Poll.job.js](apps/api/src/jobs/sep24Poll.job.js); `STELLAR_SEP24_URL` and `STELLAR_SEP6_URL` are read in [env.js](apps/api/src/config/env.js) but are not set in [apps/api/.env.example](apps/api/.env.example), so no anchor is configured. |
 
 > Contributor & AI-agent quick reference: see [`AGENTS.md`](AGENTS.md) for workspace commands, Cargo crates, environment setup, and security invariants.
 
@@ -27,6 +41,7 @@ SendAm/
     landing/   Vite + React public site
     admin/     Vite + React admin dashboard
     chat-sim/  WhatsApp chat simulator for local development (dev-only)
+  contracts/   Soroban smart contracts (attestation, common, escrow, oracle, settlement, smart-wallet)
   packages/
     shared/    Shared frontend utilities and UI
 ```
@@ -201,12 +216,12 @@ SendAm has no button IDs yet, so the "action id" for every flow is a **plain-tex
 | Receive address | `receive` | `processMessage()` |
 | Transaction history | `history`, `transactions` | `processMessage()` |
 | Prepare a transfer | `send` / `pay` / `transfer <amount> [asset] <recipient>` | `parsePaymentIntent()` |
-| Locale / account language switch | `lang <code>`, `language <code>`, `locale <code>` (`en`, `fr`, `es`) | `processMessage()` |
+| Locale / account language switch | `lang <code>`, `language <code>`, `langue <code>`, `idioma <code>` (`en`/`english`, `fr`/`french`/`français`/`francais`, `es`/`spanish`/`español`/`espanol`) | `processMessage()` |
 | Consent opt-out / opt-in | `STOP` / `START` keywords | `parseConsentCommand()` |
 
 Two flows that are often assumed to be buttons are worth calling out:
 
-- **KYC trigger** — there is no chat command or action id for KYC. Verification is started through `POST /api/compliance/kyc/start`, which has no per-user authentication and is disabled in production by default (see the security notes below).
+- **KYC trigger** — there is no chat command or action id for KYC. Verification is started through `POST /api/compliance/kyc/start`, which runs `requireRestSession` and acts on `req.restUser`; it is disabled in production by default (see the security notes below).
 - **Account switch** — SendAm has a single wallet per user; the closest command is the locale switch above. There is no multi-account switcher in the assistant.
 
 ### Fallback behavior without interactive support
@@ -229,7 +244,6 @@ POST /api/pricing/quote
 
 GET  /api/compliance/kyc/:phone
 POST /api/compliance/kyc/start
-POST /api/compliance/kyc/:id/review
 POST /api/compliance/pin
 
 GET  /api/admin/stats
@@ -263,7 +277,7 @@ POST /webhook
 
 Use `apps/api/.env.example` as the source of truth. The local `apps/api/.env` has been expanded with blank keys for Redis, R2, pricing, KYC, ramps, and voice providers so secrets can be filled in later.
 
-> The REST wallet API (`/api/wallet/*`) is unauthenticated and is disabled in production unless `ENABLE_WALLET_REST_API=true`. Outside production it defaults to enabled for local testing. WhatsApp is the real, signature-verified surface.
+> The REST wallet API (`/api/wallet/*`) requires an authenticated REST session (`requireRestSession`) and is disabled in production unless `ENABLE_WALLET_REST_API=true`. Outside production it defaults to enabled for local testing. WhatsApp is the real, signature-verified surface.
 
 ### Frontend build-time variables (Vercel)
 
@@ -291,6 +305,11 @@ Notes for the deployment checklist:
 - `VITE_WS_URL` is read by the admin websocket client but is **not** present in
   `apps/admin/.env.example`. Leave it unset unless the API's websocket is served from a different
   host or path than `<admin-host>:3002/ws`; the default already matches the local API port.
+  The API serves that socket itself (`apps/api/src/realtime/adminFeedServer.js`): the client
+  sends `{"type":"auth","token":"…"}` as its first message (the token is never put in the URL),
+  needs the `admin.read` permission, and is closed if it has not authenticated within 5 seconds.
+  Transaction events cross from the worker to the API over Redis pub/sub when `REDIS_URL` is
+  set, and stay in-process otherwise.
 - No analytics variable is consumed by the frontend today — a repo-wide search for `VITE_*` in
   application source returns only the four variables above. Adding one (for example a Vercel
   Analytics or Sentry DSN) requires a code change first; setting the variable alone does nothing.
@@ -437,7 +456,7 @@ Two things that trip people up:
 - ~~Split background workers from the API process in deployment~~ — **Done.** The root `Procfile` declares separate `web` and `worker` processes; see [`docs/BACKGROUND-WORKERS.md`](docs/BACKGROUND-WORKERS.md) for the rollout order.
 - Expand automated test coverage for the payment orchestrator, voice, and compliance flows (webhook and auth integration tests exist — see [`ROADMAP.md`](ROADMAP.md#test-coverage)).
 - Wire alerting (`queueAlerting.service.js`, [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md)) to a real on-call channel and add audit review workflows. Admin accounts and role-based permissions (`AdminUser`, `AdminRole`) are already built.
-- Build real per-user authentication for the compliance PIN and KYC-start endpoints — they're gated off in production by default (`ENABLE_WALLET_REST_API`, same as the wallet REST API) until then, so they have no working production path yet.
+- Enable the compliance PIN and KYC-start endpoints in production: they now authenticate with `requireRestSession` and act on `req.restUser`, but remain behind the disabled `ENABLE_WALLET_REST_API` flag.
 
 ### Run The Tests
 
@@ -490,7 +509,7 @@ Landing app (`apps/landing`):
 
 ```text
 /                 Landing page
-/onboarding       Onboarding readiness checkpoints and identity status
+/onboarding       Onboarding readiness checkpoints and identity status (requires authenticated REST session)
 *                 404 page for any unmatched URL
 ```
 
@@ -538,11 +557,11 @@ This project is a work-in-progress platform expansion. Some hardening is already
 - KYC tiers with daily/single-transaction limits and risk scoring, enforced on every payment via the Payment Orchestrator.
 - CORS restricted to a configured origin allowlist in production.
 - PostgreSQL-backed rate limiting (shared across instances): per-IP on the REST API and per-sender on the WhatsApp webhook.
-- The unauthenticated REST wallet API, plus `POST /api/compliance/pin` and `POST /api/compliance/kyc/start` (which have the same phone-number-only identity model), are all disabled in production by default (`ENABLE_WALLET_REST_API`); WhatsApp is the signature-verified product surface.
+- `POST /api/compliance/pin` and `POST /api/compliance/kyc/start` now run `requireRestSession` and act on `req.restUser`; they are still behind `ENABLE_WALLET_REST_API`.
 
 Still required before a real-money launch:
 
-- Build real per-user authentication for `POST /api/compliance/pin` and `POST /api/compliance/kyc/start` so they can be enabled in production — right now they're only usable with the flag on, which means no user can self-serve a PIN or start KYC in production at all.
+- Decide the production rollout of `ENABLE_WALLET_REST_API`: compliance PIN and KYC-start now require a REST session (`requireRestSession`) and act on `req.restUser`, but the flag keeps them off in production by default.
 - Add secure, managed secret/key management (KMS/HSM) instead of a single static `ENCRYPTION_KEY` for wallet private keys; support key rotation.
 - Add audit-log coverage for all sensitive admin and compliance actions, plus monitoring/alerting.
 - Expand the automated test suite to cover the payment orchestrator, wallet, webhook, voice, and compliance flows.

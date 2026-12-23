@@ -39,6 +39,7 @@ mockPrisma.$transaction = async (fn) => fn(mockPrisma);
 require.cache[require.resolve('../src/common/prisma')] = { exports: mockPrisma };
 
 const kyc = require('../src/compliance/providers/kycProvider');
+const { createKycFailoverRouter, defaultKycFailoverRouter, CIRCUIT_STATES } = require('../src/compliance/providers/monitoring');
 
 const USER = { id: 'user-1', phoneNumber: '+2348000000001', kycTier: 0 };
 const BVN = '22212345678';
@@ -55,6 +56,7 @@ const dojahFails = (status) => async () => {
 const auditActions = () => state.audits.map((a) => a.action);
 
 beforeEach(() => {
+  defaultKycFailoverRouter.reset();
   state.auditHead = null;
   state.profile = null;
   state.userUpdates = [];
@@ -193,5 +195,72 @@ describe('verifyBvnNin with Dojah (#982)', () => {
       );
     }
     assert.equal(state.httpCalls.length, 0);
+  });
+
+  test('verifyBvnNin fails over to secondary on primary outage, recovers, and enforces daily limit (#1150)', async () => {
+    let fakeNow = 1_700_200_000_000;
+    const router = createKycFailoverRouter({
+      minSamples: 2,
+      errorRateThreshold: 0.5,
+      cooldownMs: 60_000,
+      clock: () => fakeNow,
+    });
+
+    let dojahOnline = false;
+    let dojahCalls = 0;
+    let smileCalls = 0;
+
+    const deps = {
+      failoverRouter: router,
+      httpGet: async (url, opts) => {
+        dojahCalls += 1;
+        if (!dojahOnline) {
+          throw Object.assign(new Error('HTTP 503'), { response: { status: 503, data: { error: 'down' } } });
+        }
+        return dojahReturns({ first_name: 'Chinedu', last_name: 'Okafor', date_of_birth: '1990-05-14', reference: 'dj-rec-1' })(url, opts);
+      },
+      startKycVerification: async ({ idempotencyKey, allowFallback }) => {
+        smileCalls += 1;
+        assert.equal(allowFallback, true);
+        return { providerReference: `smile-${idempotencyKey}` };
+      },
+    };
+
+    // 1 & 2: Dojah down -> failover to SmileID; 2nd failure opens Dojah circuit
+    const first = await kyc.verifyBvnNin({ user: USER, ...APPLICANT, idempotencyKey: 'bvn-idem-1' }, deps);
+    assert.deepEqual(first, { status: 'pending', tier: 0 });
+    assert.equal(state.verifications[0].provider, 'smileid');
+    assert.equal(state.verifications[0].metadata.usedFallback, true);
+    assert.equal(state.verifications[0].metadata.idempotencyKey, 'bvn-idem-1');
+
+    const second = await kyc.verifyBvnNin({ user: USER, ...APPLICANT, idempotencyKey: 'bvn-idem-2' }, deps);
+    assert.deepEqual(second, { status: 'pending', tier: 0 });
+    assert.equal(router.getHealth('dojah').state, CIRCUIT_STATES.OPEN);
+    assert.equal(dojahCalls, 2);
+
+    // 3: Circuit OPEN -> bypasses Dojah directly to SmileID
+    const third = await kyc.verifyBvnNin({ user: USER, ...APPLICANT, idempotencyKey: 'bvn-idem-3' }, deps);
+    assert.deepEqual(third, { status: 'pending', tier: 0 });
+    assert.equal(dojahCalls, 2, 'must bypass open primary circuit');
+    assert.equal(smileCalls, 3);
+
+    // 4: Daily attempt limit guard stops requests before touching either provider
+    state.attemptCount = kyc.MAX_ATTEMPTS_PER_DAY;
+    await assert.rejects(
+      kyc.verifyBvnNin({ user: USER, ...APPLICANT, idempotencyKey: 'bvn-idem-limit' }, deps),
+      (e) => e.statusCode === 429 && e.code === 'KYC_TOO_MANY_ATTEMPTS',
+    );
+    assert.equal(dojahCalls, 2);
+    assert.equal(smileCalls, 3);
+
+    // 5: Cooldown elapsed & Dojah back online -> recovers to CLOSED on primary
+    state.attemptCount = 0;
+    fakeNow += 65_000;
+    dojahOnline = true;
+    const recovered = await kyc.verifyBvnNin({ user: USER, ...APPLICANT, idempotencyKey: 'bvn-idem-4' }, deps);
+    assert.deepEqual(recovered, { status: 'verified', tier: 1 });
+    assert.equal(router.getHealth('dojah').state, CIRCUIT_STATES.CLOSED);
+    assert.equal(state.verifications.at(-1).provider, 'dojah');
+    assert.equal(state.verifications.at(-1).metadata.idempotencyKey, 'bvn-idem-4');
   });
 });

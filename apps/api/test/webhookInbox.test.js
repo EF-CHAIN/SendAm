@@ -13,6 +13,7 @@ const makeDb = ({ failCreate = null } = {}) => {
     if (typeof where.status === 'string' && row.status !== where.status) return false;
     if (where.status?.in && !where.status.in.includes(row.status)) return false;
     if (where.nextAttemptAt?.lte && !(row.nextAttemptAt <= where.nextAttemptAt.lte)) return false;
+    if (where.claimedAt?.lte && (!row.claimedAt || !(new Date(row.claimedAt) <= where.claimedAt.lte))) return false;
     return true;
   };
 
@@ -247,4 +248,155 @@ test('stats report backlog depth and the age of the oldest unprocessed event', a
   assert.equal(stats.pending, 1);
   assert.equal(stats.backlog, 1);
   assert.ok(stats.oldestPendingAgeMs > 0);
+});
+
+test('concurrent duplicate webhook deliveries execute downstream handler exactly once (#1164)', async () => {
+  const db = makeDb();
+  const now = new Date('2026-12-23T10:00:00Z');
+  let handlerCalls = 0;
+
+  const eventInput = {
+    provider: 'kyc-smileid',
+    eventType: 'kyc.callback',
+    eventKey: 'kyc:job-999:completed',
+    payload: { jobId: 'job-999', passed: true },
+    eventTimestamp: Math.floor(now.getTime() / 1000) - 10,
+    now,
+  };
+
+  const results = await Promise.all(
+    Array.from({ length: 10 }, () =>
+      inbox.processWebhookOnce(db, eventInput, async () => {
+        handlerCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return { ok: true };
+      }),
+    ),
+  );
+
+  assert.equal(handlerCalls, 1, 'exactly one concurrent worker must execute handler');
+  assert.equal(results.filter((r) => r.processed).length, 1);
+  assert.equal(results.filter((r) => r.duplicate).length, 9);
+  assert.equal(db.rows.size, 1);
+  assert.equal([...db.rows.values()][0].status, inbox.STATUS.PROCESSED);
+});
+
+test('atomic SQL INSERT ON CONFLICT DO NOTHING path claims once and rejects stale replay timestamps (#1164)', async () => {
+  const db = makeDb();
+  const seenKeys = new Set();
+  db.$queryRaw = async (_strings, provider, eventType, eventKey, payloadJson, status, claimedAt) => {
+    const k = `${provider}:${eventKey}`;
+    if (seenKeys.has(k)) return [];
+    seenKeys.add(k);
+    const row = await db.webhookInboxEvent.create({
+      data: {
+        provider,
+        eventType,
+        eventKey,
+        payload: JSON.parse(payloadJson),
+        status,
+        attempts: 1,
+        claimedAt,
+      },
+    });
+    return [row];
+  };
+
+  const now = new Date('2026-12-23T10:00:00Z');
+  // Stale timestamp outside 5-minute replay window is rejected before touching DB
+  const stale = await inbox.processWebhookOnce(
+    db,
+    {
+      provider: 'meta',
+      eventType: 'status',
+      eventKey: 'old-evt-1',
+      payload: { id: 'old' },
+      eventTimestamp: Math.floor(now.getTime() / 1000) - 600,
+      now,
+    },
+    () => { throw new Error('must not run for stale replay'); },
+  );
+  assert.equal(stale.staleReplay, true);
+  assert.equal(stale.processed, false);
+  assert.equal(db.rows.size, 0);
+
+  // Fresh timestamp succeeds once and deduplicates second delivery via SQL ON CONFLICT
+  const freshTs = Math.floor(now.getTime() / 1000) - 30;
+  let calls = 0;
+  const first = await inbox.processWebhookOnce(
+    db,
+    { provider: 'meta', eventType: 'status', eventKey: 'fresh-1', payload: { id: 'f1' }, eventTimestamp: freshTs, now },
+    async () => { calls += 1; },
+  );
+  const second = await inbox.processWebhookOnce(
+    db,
+    { provider: 'meta', eventType: 'status', eventKey: 'fresh-1', payload: { id: 'f1' }, eventTimestamp: freshTs, now },
+    async () => { calls += 1; },
+  );
+
+  assert.equal(first.processed, true);
+  assert.equal(second.duplicate, true);
+  assert.equal(calls, 1);
+});
+
+test('stuck processing claims are safely reclaimed after staleClaimTimeoutMs and recoverable (#1164)', async () => {
+  const db = makeDb();
+  const t0 = new Date('2026-12-23T10:00:00Z');
+
+  // Pod A claims the event and crashes before finishing
+  const initialClaim = await inbox.claimInboundEventAtomic(db, {
+    provider: 'meta',
+    eventType: 'status',
+    eventKey: 'stuck-1',
+    payload: { id: 'wamid.stuck' },
+    now: t0,
+  });
+  assert.equal(initialClaim.claimed, true);
+
+  // While lease is active (30s later), Pod B cannot reclaim it
+  const tooEarly = await inbox.claimInboundEventAtomic(db, {
+    provider: 'meta',
+    eventType: 'status',
+    eventKey: 'stuck-1',
+    payload: { id: 'wamid.stuck' },
+    now: new Date(t0.getTime() + 30_000),
+    staleClaimTimeoutMs: 120_000,
+  });
+  assert.equal(tooEarly.claimed, false);
+  assert.equal(tooEarly.duplicate, true);
+
+  // Once lease expires (130s later), Pod B reclaims and finishes processing
+  let ran = 0;
+  const recovered = await inbox.processWebhookOnce(
+    db,
+    {
+      provider: 'meta',
+      eventType: 'status',
+      eventKey: 'stuck-1',
+      payload: { id: 'wamid.stuck' },
+      now: new Date(t0.getTime() + 130_000),
+      staleClaimTimeoutMs: 120_000,
+    },
+    async () => { ran += 1; },
+  );
+  assert.equal(recovered.processed, true);
+  assert.equal(recovered.reclaimed, true);
+  assert.equal(ran, 1);
+
+  // Also test batch recovery of stuck rows for drainInbox
+  const t1 = new Date('2026-12-23T11:00:00Z');
+  await inbox.claimInboundEventAtomic(db, {
+    provider: 'meta',
+    eventType: 'status',
+    eventKey: 'stuck-2',
+    payload: { id: 'wamid.stuck2' },
+    now: t1,
+  });
+  const sweep = await inbox.recoverStuckEvents(db, {
+    now: new Date(t1.getTime() + 180_000),
+    staleClaimTimeoutMs: 120_000,
+  });
+  assert.equal(sweep.recovered, 1);
+  const drained = await inbox.drainInbox(db, () => {}, { now: new Date(t1.getTime() + 181_000) });
+  assert.equal(drained.processed, 1);
 });
