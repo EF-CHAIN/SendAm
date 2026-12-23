@@ -108,6 +108,17 @@ app.use((err, req, res, next) => {
   next(err);
 });
 
+// JSON and form bodies. The webhook, SEP-24 and auth routers mount their own
+// parsers (signature capture, their own limits), so they are left alone here.
+const ROUTES_WITH_OWN_PARSER = ['/webhook', '/api/sep24', '/auth', '/api/auth'];
+const jsonParser = express.json({ limit: '100kb', verify: (req, _res, buf) => { req.rawBody = buf; } });
+const urlencodedParser = express.urlencoded({ extended: true, limit: '100kb' });
+app.use((req, res, next) => {
+  const ownsParsing = ROUTES_WITH_OWN_PARSER.some((prefix) => req.path === prefix || req.path.startsWith(`${prefix}/`));
+  if (ownsParsing) return next();
+  return jsonParser(req, res, (err) => (err ? next(err) : urlencodedParser(req, res, next)));
+});
+
 // Access logs: the verbose, colorized 'dev' format is great locally but unfit
 // for production log aggregation. Use the standard Apache 'combined' format in
 // production so hosted log drains get parseable, complete request lines.

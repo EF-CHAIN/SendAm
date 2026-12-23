@@ -27,7 +27,7 @@ test.describe('admin console against real local API', () => {
       await page.getByLabel(/current password/i).fill(BOOTSTRAP_PASSWORD);
       await page.getByLabel(/^new password/i).fill(NEW_PASSWORD);
       await page.getByLabel(/confirm/i).fill(NEW_PASSWORD);
-      await page.getByRole('button', { name: /save|update|change password/i }).click();
+      await page.getByRole('button', { name: /set password|save|update|change password/i }).click();
       await page.waitForURL(/\/$/);
     }
 
