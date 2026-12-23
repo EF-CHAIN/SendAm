@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 
 process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
 
-const { t, SUPPORTED_LOCALES } = require('../src/i18n/messages');
+const { t, catalog, SUPPORTED_LOCALES } = require('../src/i18n/messages');
 const { formatDateByLocale, formatAmountByLocale, getTimeZoneForPhone } = require('../src/i18n/formatters');
 
 test('t returns correct translations and replaces template params', () => {
@@ -67,7 +67,6 @@ test('getTimeZoneForPhone maps corridor countries and falls back to UTC', () => 
 });
 
 // #1316: deposit and SEP-24 anchor status alerts.
-const { catalog } = require('../src/i18n/messages');
 
 const BACKGROUND_ALERT_KEYS = [
   'deposit_received',
@@ -147,4 +146,68 @@ test('formatAmountByLocale accepts fiat overrides for a rounded value hint', () 
   assert.equal(formatAmountByLocale('1000.50', 'USD', 'en'), '$1,000.50');
   // Numbers (not only strings) are accepted for crypto assets too.
   assert.equal(formatAmountByLocale(500, 'XLM', 'en'), '500 XLM');
+});
+
+test('formatAmountByLocale deterministically formats NGN, GHS, KES, XOF, USD, EUR, and USDC across en, fr, es', () => {
+  const fiatCases = [
+    { currency: 'NGN', en: 'NGN\u00a01,000.50', fr: '1\u202f000,50\u00a0NGN', es: '1000,50\u00a0NGN' },
+    { currency: 'GHS', en: 'GHS\u00a01,000.50', fr: '1\u202f000,50\u00a0GHS', es: '1000,50\u00a0GHS' },
+    { currency: 'KES', en: 'KES\u00a01,000.50', fr: '1\u202f000,50\u00a0KES', es: '1000,50\u00a0KES' },
+    { currency: 'XOF', en: 'F\u202fCFA\u00a01,000.50', fr: '1\u202f000,50\u00a0F\u202fCFA', es: '1000,50\u00a0XOF' },
+    { currency: 'USD', en: '$1,000.50', fr: '1\u202f000,50\u00a0$US', es: '1000,50\u00a0US$' },
+    { currency: 'EUR', en: '\u20ac1,000.50', fr: '1\u202f000,50\u00a0\u20ac', es: '1000,50\u00a0\u20ac' },
+  ];
+
+  for (const { currency, en, fr, es } of fiatCases) {
+    assert.equal(formatAmountByLocale('1000.50', currency, 'en'), en, `${currency} en`);
+    assert.equal(formatAmountByLocale('1000.50', currency, 'fr'), fr, `${currency} fr`);
+    assert.equal(formatAmountByLocale('1000.50', currency, 'es'), es, `${currency} es`);
+    // Lowercase currency codes should normalize deterministically.
+    assert.equal(formatAmountByLocale('1000.50', currency.toLowerCase(), 'en'), en, `${currency} lowercase en`);
+  }
+
+  // USDC across all supported locales
+  assert.equal(formatAmountByLocale('1000.50', 'USDC', 'en'), '1,000.50 USDC');
+  assert.equal(formatAmountByLocale('1000.50', 'USDC', 'fr'), '1\u202f000,50 USDC');
+  assert.equal(formatAmountByLocale('1000.50', 'USDC', 'es'), '1000,50 USDC');
+});
+
+test('formatAmountByLocale formats decimal strings accurately without float rounding drift', () => {
+  // IEEE 754 float64 rounds 999999999999999.99 to 1000000000000000.
+  assert.equal(formatAmountByLocale('999999999999999.99', 'USD', 'en'), '$999,999,999,999,999.99');
+  assert.equal(formatAmountByLocale('999999999999999.99', 'EUR', 'en'), '\u20ac999,999,999,999,999.99');
+  assert.equal(formatAmountByLocale('999999999999999.99', 'NGN', 'en'), 'NGN\u00a0999,999,999,999,999.99');
+
+  // 7-decimal Stellar precision for USDC without float64 truncation.
+  assert.equal(formatAmountByLocale('1000000000000.0000001', 'USDC', 'en'), '1,000,000,000,000.0000001 USDC');
+  assert.equal(formatAmountByLocale('0.0000001', 'USDC', 'en'), '0.0000001 USDC');
+  assert.equal(formatAmountByLocale('12.3456', 'GHS', 'en'), 'GHS\u00a012.3456');
+  assert.equal(formatAmountByLocale('12.3456', 'KES', 'en'), 'KES\u00a012.3456');
+  assert.equal(formatAmountByLocale('12.3456', 'XOF', 'en'), 'F\u202fCFA\u00a012.3456');
+});
+
+test('formatAmountByLocale and formatDateByLocale gracefully fall back to en for missing or unknown locales', () => {
+  const expectedUsdEn = formatAmountByLocale('1250.75', 'USD', 'en');
+  const expectedNgnEn = formatAmountByLocale('50000.00', 'NGN', 'en');
+  const expectedUsdcEn = formatAmountByLocale('250.50', 'USDC', 'en');
+
+  for (const invalidLocale of [undefined, null, '', 'de', 'pt-BR', 'unknown', 'toString']) {
+    assert.equal(formatAmountByLocale('1250.75', 'USD', invalidLocale), expectedUsdEn);
+    assert.equal(formatAmountByLocale('50000.00', 'NGN', invalidLocale), expectedNgnEn);
+    assert.equal(formatAmountByLocale('250.50', 'USDC', invalidLocale), expectedUsdcEn);
+  }
+
+  const sampleDate = new Date('2026-08-26T12:00:00Z');
+  const expectedDateEn = formatDateByLocale(sampleDate, 'en');
+  for (const invalidLocale of [undefined, null, '', 'de', 'unknown', 'toString']) {
+    assert.equal(formatDateByLocale(sampleDate, invalidLocale), expectedDateEn);
+  }
+});
+
+test('formatAmountByLocale handles invalid or non-finite inputs safely', () => {
+  assert.equal(formatAmountByLocale('not-a-number', 'USD', 'en'), 'not-a-number USD');
+  assert.equal(formatAmountByLocale('', 'NGN', 'en'), ' NGN');
+  assert.equal(formatAmountByLocale('   ', 'EUR', 'en'), '    EUR');
+  assert.equal(formatAmountByLocale(Infinity, 'USDC', 'en'), 'Infinity USDC');
+  assert.equal(formatAmountByLocale(null, 'KES', 'en'), 'null KES');
 });
