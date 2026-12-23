@@ -37,7 +37,7 @@ async function main() {
   });
 
   await prisma.wallet.upsert({
-    where: { publicKey: 'GE2EALICE11111111111111111111111111111111111111111111111' },
+    where: { userId_chain_network: { userId: user1.id, chain: 'stellar', network: 'testnet' } },
     update: {},
     create: {
       userId: user1.id,
@@ -52,7 +52,7 @@ async function main() {
   });
 
   await prisma.wallet.upsert({
-    where: { publicKey: 'GE2EBOB2222222222222222222222222222222222222222222222222' },
+    where: { userId_chain_network: { userId: user2.id, chain: 'stellar', network: 'testnet' } },
     update: {},
     create: {
       userId: user2.id,
