@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- API fee bumps take their per-operation fee from the 75th percentile of fees charged in Horizon `/fee_stats`, cached for 15 seconds, held under `STELLAR_FEE_BUMP_MAX_FEE_STROOPS`, and falling back to `STELLAR_BASE_FEE_STROOPS` when Horizon cannot be asked (#1104).
 - Smart wallet contract: per-signer spend caps over a rolling 24-hour window (`add_capped_signer`, `set_spend_cap`, `transfer`), tracked in persistent storage, and an emergency `freeze()` by a guardian or an uncapped signer that stops all outgoing calls until an uncapped signer unfreezes (#1095).
 - Oracle contract: up to five publishers per asset pair post their own quotes with `submit_quote`, and `get_median_rate` returns their median after leaving out quotes older than `max_age_secs` (by the ledger clock) and quotes further than `max_deviation_bps` from the rest; it gives no price when too few are fresh or they disagree (#1094).
 - Contracts: `sendam-contract-common` has a two-step admin handoff, `propose_admin` then `accept_admin`, with `cancel_admin_transfer`, `get_pending_admin` and typed events, so a mistyped address can no longer lock a contract's upgrades. `set_admin` now clears an open offer (#1093).
