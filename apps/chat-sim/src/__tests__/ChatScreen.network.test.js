@@ -205,7 +205,9 @@ describe('ChatScreen failed sends', () => {
     (n) => typeof n.type === 'string' && n.props.testID === `bubble-${sender}`
   ).length;
   const text = () => JSON.stringify(renderer.toJSON());
-  const bodies = () => global.fetch.mock.calls.map(([, init]) => JSON.parse(init.body));
+  const bodies = () => global.fetch.mock.calls
+    .filter(([, init]) => init?.body)
+    .map(([, init]) => JSON.parse(init.body));
   const press = (testID) => act(async () => { renderer.root.findByProps({ testID }).props.onPress(); });
   const send = async (value) => {
     await act(async () => {
@@ -297,8 +299,8 @@ describe('ChatScreen failed sends', () => {
 
     await press('retry-button');
     const [first, second] = bodies();
-    expect(first.text).not.toContain('Voice note');
-    expect(second.text).toBe(first.text);
+    expect(first.transcript).not.toContain('Voice note');
+    expect(second.transcript).toBe(first.transcript);
     expect(has('send-failure')).toBe(false);
   });
 });

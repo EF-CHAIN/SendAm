@@ -42,7 +42,6 @@ const { processMessage } = require('../src/whatsapp/assistant.service');
 const PHONE = '+2348000001267';
 const DESTINATION = 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7';
 
-const PIN_NOTICE = /PIN entered|Code PIN saisi/;
 const PIN_NOTICE_PREFIXES = ['en', 'fr', 'es'].map(
   (locale) => catalog[locale].pin_security_notice.split('{masked}')[0],
 );

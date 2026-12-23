@@ -10,7 +10,8 @@ import { isMockMode } from '@shared/mockMode.js';
 import { initTheme } from './lib/theme.js';
 
 async function enableMocking() {
-  if (!isMockMode()) {
+  // The literal DEV check lets the build drop the mock bundle from production.
+  if (!import.meta.env.DEV || !isMockMode()) {
     return;
   }
   const { startMockWorker } = await import('./mocks/browser.js');

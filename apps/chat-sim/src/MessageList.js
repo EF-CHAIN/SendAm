@@ -228,6 +228,15 @@ function VoiceBubble({ item, isUser }) {
               </Pressable>
             )}
           </View>
+          {transcript && !transcriptExpanded && (
+            <Text
+              testID="voice-transcript"
+              numberOfLines={1}
+              className={`mt-1 text-[11px] italic ${isUser ? 'text-green-50' : 'text-gray-700'}`}
+            >
+              {transcript}
+            </Text>
+          )}
           {transcript && transcriptExpanded && (
             <View
               testID="voice-transcript-panel"

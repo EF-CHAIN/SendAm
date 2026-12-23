@@ -37,20 +37,28 @@ async function handleResponse(response) {
  * @param {string} phoneNumber - The sender's phone number identity (e.g., '+2348000000001')
  * @param {string} text - The command or message body text
  * @param {string} [name='Simulated User'] - Optional profile name for the user
- * @returns {Promise<string[]>} Array of string replies from the bot
+ * @param {{ interactiveReplyId?: string, voice?: boolean }} [options] - `voice` sends
+ *   `text` as a transcript to the voice pipeline
+ * @returns {Promise<Array>} Replies from the bot: strings, or objects with an interactive payload
  */
-export async function sendMessage(phoneNumber, text, name = 'Simulated User') {
+export async function sendMessage(phoneNumber, text, name = 'Simulated User', options = {}) {
+  const { interactiveReplyId, voice = false } = options;
+  const body = voice ? { phoneNumber, transcript: text, name } : { phoneNumber, text, name };
+  if (!voice && typeof interactiveReplyId === 'string' && interactiveReplyId.trim()) {
+    body.interactiveReplyId = interactiveReplyId.trim();
+  }
+
   try {
-    const response = await fetch(`${API_BASE_URL}/api/sim/message`, {
+    const response = await fetch(`${API_BASE_URL}/api/sim/${voice ? 'voice' : 'message'}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ phoneNumber, text, name }),
+      body: JSON.stringify(body),
     });
 
     const data = await handleResponse(response);
-    return data?.replies || [];
+    return data?.messages?.length ? data.messages : data?.replies || [];
   } catch (error) {
     if (error instanceof ApiError) throw error;
     throw new ApiError(`Failed to send message: ${error.message}`);

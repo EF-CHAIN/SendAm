@@ -849,7 +849,7 @@ export default function ChatScreen() {
       }
     }
 
-    await deliverMessage(userMsgId, userMessageText);
+    await deliverMessage(userMsgId, userMessageText, { interactiveReplyId, voice, followsPayment });
   }
 
   function handleRetry(message) {
@@ -858,11 +858,11 @@ export default function ChatScreen() {
       // Dropping createdAt lets polling match the resent row to this bubble.
       ? { ...m, status: MessageStatus.PENDING, sendError: undefined, createdAt: undefined }
       : m)));
-    deliverMessage(message.clientId, message.sendError.text);
+    deliverMessage(message.clientId, message.sendError.text, message.sendError.options);
   }
 
   // Sends `text` for the user message `clientId` and shows the outcome on it.
-  async function deliverMessage(clientId, text) {
+  async function deliverMessage(clientId, text, options = {}) {
     setSending(true);
 
     // Schedule micro-delays for receipt progression:
@@ -882,24 +882,7 @@ export default function ChatScreen() {
         await new Promise((resolve) => setTimeout(resolve, networkProfile.delayMs));
       }
 
-      const requestBody = voice
-        ? { phoneNumber, transcript: userMessageText }
-        : { phoneNumber, text: userMessageText };
-      if (!voice && typeof interactiveReplyId === 'string' && interactiveReplyId.trim()) {
-        requestBody.interactiveReplyId = interactiveReplyId.trim();
-      }
-      const response = await fetch(`${API_BASE_URL}/api/sim/${voice ? 'voice' : 'message'}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody),
-      });
-      if (!response.ok) {
-        throw new Error(`Request failed with status ${response.status}`);
-      }
-      const data = await response.json();
-      const replies = Array.isArray(data.messages) && data.messages.length > 0
-        ? data.messages
-        : (data.replies ?? []);
+      const replies = await sendMessage(phoneNumber, text, undefined, options);
 
       // Bot replied: mark user message as read (double blue ticks)
       updateMessageStatus(clientId, MessageStatus.READ);
@@ -907,7 +890,7 @@ export default function ChatScreen() {
       // A reply in a payment may have created or moved a transfer: read its real
       // status. Ordinary chat (balance, help, menus) makes no extra request.
       if (
-        followsPayment ||
+        options.followsPayment ||
         stateMachine.getState() !== PaymentState.IDLE ||
         latestTransfer
       ) {
@@ -920,7 +903,7 @@ export default function ChatScreen() {
       });
       // `text` is what Retry resends: a voice note or an attachment without a
       // caption sends something other than its bubble text.
-      const sendError = { message: error.message, correlationId: error.correlationId, text };
+      const sendError = { message: error.message, correlationId: error.correlationId, text, options };
       setMessages((prev) => prev.map((m) => (
         m.clientId === clientId ? { ...m, status: MessageStatus.FAILED, sendError } : m
       )));
