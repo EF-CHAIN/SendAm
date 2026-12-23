@@ -129,9 +129,9 @@ beforeEach(async () => {
       },
     },
   };
-  // As requestConfirmation leaves it.
+  // The copy of pendingSend that releases before #1274 left in the session.
   await conversationFsm.saveSession(PHONE, {
-    state: conversationFsm.STATES.AWAITING_PIN,
+    state: 'AWAITING_PIN',
     context: user.pendingSend,
   });
 });

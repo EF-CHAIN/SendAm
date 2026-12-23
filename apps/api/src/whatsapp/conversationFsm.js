@@ -3,11 +3,15 @@
 /**
  * Conversational Finite State Machine (FSM) with Redis Session Persistence
  *
- * Implements a state machine for multi-step conversational flows:
- *   - States: IDLE, AWAITING_AMOUNT, AWAITING_CONFIRMATION, AWAITING_PIN
+ * Asks for the amount of a "send Ada" that came without one:
+ *   - States: IDLE, AWAITING_AMOUNT
  *   - Persists state and session context in Redis with a 10-minute TTL
  *   - Preserves state across server restarts
  *   - Handles inactivity timeouts cleanly with informative resume prompts
+ *
+ * It never confirms or pays. Once the amount is known the send goes to the
+ * caller's onSend, so every payment takes the pendingSend path in
+ * assistant.service.js (#1274).
  *
  * Issue: #975
  */
@@ -24,8 +28,6 @@ const { isCancelReply, isConfirmReply } = require('./replyWords');
 const STATES = Object.freeze({
   IDLE: 'IDLE',
   AWAITING_AMOUNT: 'AWAITING_AMOUNT',
-  AWAITING_CONFIRMATION: 'AWAITING_CONFIRMATION',
-  AWAITING_PIN: 'AWAITING_PIN',
 });
 
 const SESSION_TTL_SECONDS = 10 * 60; // 10 minutes
@@ -90,22 +92,6 @@ const getActiveRedis = (injectedRedis) => {
 const _resetMemoryStores = () => {
   memorySessionStore.clear();
   memoryExpiredStore.clear();
-};
-
-/**
- * Valid transitions between states.
- */
-const ALLOWED_TRANSITIONS = {
-  [STATES.IDLE]: [STATES.IDLE, STATES.AWAITING_AMOUNT, STATES.AWAITING_CONFIRMATION],
-  [STATES.AWAITING_AMOUNT]: [STATES.AWAITING_CONFIRMATION, STATES.IDLE],
-  [STATES.AWAITING_CONFIRMATION]: [STATES.AWAITING_PIN, STATES.AWAITING_AMOUNT, STATES.IDLE],
-  [STATES.AWAITING_PIN]: [STATES.IDLE, STATES.AWAITING_CONFIRMATION],
-};
-
-const isValidTransition = (fromState, toState) => {
-  if (toState === STATES.IDLE) return true; // Can always cancel / reset to IDLE
-  const allowed = ALLOWED_TRANSITIONS[fromState];
-  return Boolean(allowed && allowed.includes(toState));
 };
 
 // ── Session Storage & Retrieval ───────────────────────────────────────────────
@@ -335,20 +321,16 @@ const clearExpiredArchive = async (phoneNumber, { redis: injectedRedis } = {}) =
 // ── State Transitions ─────────────────────────────────────────────────────────
 
 /**
- * Executes a validated state transition and persists the updated session context to Redis.
+ * Executes a state transition and persists the updated session context to Redis.
  */
 const transition = async (
   phoneNumber,
   toState,
   contextUpdates = {},
-  { redis, force = false } = {}
+  { redis } = {}
 ) => {
   const currentSession = await getSession(phoneNumber, { redis });
   const fromState = currentSession.state || STATES.IDLE;
-
-  if (!force && !isValidTransition(fromState, toState)) {
-    throw new Error(`Invalid FSM transition from ${fromState} to ${toState}`);
-  }
 
   if (toState === STATES.IDLE) {
     await clearSession(phoneNumber, { redis });
@@ -401,16 +383,12 @@ const resumeSession = async (phoneNumber, { redis } = {}) => {
   const expired = await getExpiredSession(canonicalPhone, { redis });
   if (!expired) return null;
 
-  const restoredState = expired.state && expired.state !== STATES.IDLE
-    ? expired.state
-    : (expired.previousState || STATES.AWAITING_CONFIRMATION);
-
   await clearExpiredArchive(canonicalPhone, { redis });
 
   return await saveSession(
     canonicalPhone,
     {
-      state: restoredState,
+      state: STATES.AWAITING_AMOUNT,
       context: expired.context || {},
       previousState: STATES.IDLE,
     },
@@ -420,13 +398,21 @@ const resumeSession = async (phoneNumber, { redis } = {}) => {
 
 // ── Conversational Flow Driver ────────────────────────────────────────────────
 
+// Releases before #1274 copied each pendingSend into the session. The database
+// row is the only copy that can be paid, so such a session is dropped: resuming
+// it could offer a payment that was already made or cancelled.
+const isPendingSendCopy = (session) => Boolean(session?.context?.destination);
+
 /**
  * Processes a message against the conversational FSM.
  * Handles:
  *   - Inactivity detection and resume prompt
  *   - Resume confirmation
  *   - Cancellation
- *   - Step-by-step state progression
+ *   - The amount reply, handed to onSend({ amount, asset, recipient })
+ *
+ * onSend must reply to the customer. The session is cleared only after it
+ * resolves, so a retried job can hand the same amount over again.
  */
 const handleFsmMessage = async (
   phoneNumber,
@@ -434,19 +420,23 @@ const handleFsmMessage = async (
   {
     notify,
     redis,
-    user,
     locale = 'en',
     now = Date.now(),
     inactivityTtlSeconds,
-    onComplete,
     onCancel,
     onEscape,
-    onRequestQuote,
+    onSend,
   } = {}
 ) => {
   const trimmed = String(text || '').trim();
   const lower = trimmed.toLowerCase();
-  const session = await getSession(phoneNumber, { redis, now, inactivityTtlSeconds });
+  let session = await getSession(phoneNumber, { redis, now, inactivityTtlSeconds });
+
+  if (isPendingSendCopy(session) || isPendingSendCopy(session.previousSession)) {
+    await clearSession(phoneNumber, { redis });
+    await clearExpiredArchive(phoneNumber, { redis });
+    return { handled: false, state: STATES.IDLE, session: null };
+  }
 
   // 0. Global escape keywords (cancel, menu, balance, help) work from EVERY state
   //    and cleanly wipe any partial draft or expired-session archive.
@@ -474,23 +464,12 @@ const handleFsmMessage = async (
   if (session.expired && session.previousSession) {
     if (isConfirmReply(lower, ['resume', 'y'])) {
       const resumed = await resumeSession(phoneNumber, { redis });
-      if (resumed) {
-        const ctx = resumed.context || {};
-        const recipient = describeRecipient(ctx, locale);
-        const amount = describeAmount(ctx, locale);
-        if (resumed.state === STATES.AWAITING_AMOUNT) {
-          await notify(phoneNumber, t('fsm_resumed_amount', { recipient }, locale));
-          return { handled: true, state: resumed.state, session: resumed };
-        }
-        if (resumed.state === STATES.AWAITING_CONFIRMATION) {
-          await notify(phoneNumber, t('fsm_resumed_confirm', { amount, recipient }, locale));
-          return { handled: true, state: resumed.state, session: resumed };
-        }
-        if (resumed.state === STATES.AWAITING_PIN) {
-          await notify(phoneNumber, t('fsm_resumed_pin', { amount, recipient }, locale));
-          return { handled: true, state: resumed.state, session: resumed };
-        }
+      if (resumed && !resumed.context.amount) {
+        const recipient = describeRecipient(resumed.context, locale);
+        await notify(phoneNumber, t('fsm_resumed_amount', { recipient }, locale));
+        return { handled: true, state: resumed.state, session: resumed };
       }
+      if (resumed) session = resumed;
     } else if (isCancelReply(lower, ['n'])) {
       await clearExpiredArchive(phoneNumber, { redis });
       await notify(phoneNumber, t('fsm_resume_declined', {}, locale));
@@ -502,8 +481,12 @@ const handleFsmMessage = async (
     }
   }
 
-  // 2. Cancellation at any active state
-  if (session.state !== STATES.IDLE && isCancelReply(lower, ['stop'])) {
+  if (session.state === STATES.IDLE) {
+    return { handled: false, state: STATES.IDLE, session };
+  }
+
+  // 2. Cancellation
+  if (isCancelReply(lower, ['stop'])) {
     await clearSession(phoneNumber, { redis });
     await clearExpiredArchive(phoneNumber, { redis });
     if (typeof onCancel === 'function') {
@@ -513,84 +496,22 @@ const handleFsmMessage = async (
     return { handled: true, escaped: true, escapeKeyword: lower, state: STATES.IDLE, session: null };
   }
 
-  // 3. State-specific processing
-  switch (session.state) {
-    case STATES.AWAITING_AMOUNT: {
-      const amountMatch = trimmed.match(/^([\d.]+)\s*([a-zA-Z]{2,5})?$/);
-      if (!amountMatch) {
-        await notify(phoneNumber, t('fsm_amount_invalid', {}, locale));
-        return { handled: true, state: STATES.AWAITING_AMOUNT, session };
-      }
-
-      const amount = amountMatch[1];
-      const asset = amountMatch[2] ? amountMatch[2].toUpperCase() : (session.context.asset || 'XLM');
-
-      let quote = null;
-      if (typeof onRequestQuote === 'function') {
-        quote = await onRequestQuote({ amount, asset, context: session.context });
-      }
-
-      const nextSession = await transition(
-        phoneNumber,
-        STATES.AWAITING_CONFIRMATION,
-        {
-          amount,
-          asset,
-          quoteId: quote?.id,
-          quoteFee: quote?.fee,
-          quoteExpiresAt: quote?.expiresAt,
-        },
-        { redis }
-      );
-
-      const recipient = describeRecipient(nextSession.context, locale);
-      const feeLine = quote?.fee ? `\n${t('payment_fee', { amount: `${quote.fee} ${asset}` }, locale)}` : '';
-      await notify(
-        phoneNumber,
-        t('fsm_confirm', { amount: `${amount} ${asset}`, recipient, feeLine }, locale)
-      );
-      return { handled: true, state: STATES.AWAITING_CONFIRMATION, session: nextSession };
+  // 3. Amount. A session saved before #1274 may already hold one, whatever its
+  // state; its recipient was never resolved, so it is handed over the same way.
+  let { amount, asset } = session.context;
+  if (!amount) {
+    const amountMatch = trimmed.match(/^(\d+(?:\.\d+)?|\.\d+)\s*([a-zA-Z]{2,5})?$/);
+    if (!amountMatch || Number(amountMatch[1]) <= 0) {
+      await notify(phoneNumber, t('fsm_amount_invalid', {}, locale));
+      return { handled: true, state: STATES.AWAITING_AMOUNT, session };
     }
-
-    case STATES.AWAITING_CONFIRMATION: {
-      if (isConfirmReply(lower, ['confirm', 'y'])) {
-        const nextSession = await transition(
-          phoneNumber,
-          STATES.AWAITING_PIN,
-          { confirmedAt: new Date().toISOString() },
-          { redis }
-        );
-        await notify(phoneNumber, t('fsm_pin_prompt', {}, locale));
-        return { handled: true, state: STATES.AWAITING_PIN, session: nextSession };
-      }
-      await notify(phoneNumber, t('fsm_confirm_invalid', {}, locale));
-      return { handled: true, state: STATES.AWAITING_CONFIRMATION, session };
-    }
-
-    case STATES.AWAITING_PIN: {
-      if (/^\d{4,6}$/.test(trimmed)) {
-        if (typeof onComplete === 'function') {
-          const result = await onComplete({
-            pin: trimmed,
-            session,
-            user,
-          });
-          if (result && result.error) {
-            await notify(phoneNumber, result.error);
-            return { handled: true, state: STATES.AWAITING_PIN, session, error: result.error };
-          }
-        }
-        await clearSession(phoneNumber, { redis });
-        return { handled: true, state: STATES.IDLE, session: null, completed: true };
-      }
-      await notify(phoneNumber, t('fsm_pin_invalid', {}, locale));
-      return { handled: true, state: STATES.AWAITING_PIN, session };
-    }
-
-    case STATES.IDLE:
-    default:
-      return { handled: false, state: STATES.IDLE, session };
+    amount = amountMatch[1];
+    asset = amountMatch[2]?.toUpperCase() || asset;
   }
+
+  await onSend({ amount, asset: asset || 'XLM', recipient: session.context.recipient });
+  await clearSession(phoneNumber, { redis });
+  return { handled: true, state: STATES.IDLE, session: null };
 };
 
 module.exports = {

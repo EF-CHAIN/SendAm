@@ -482,11 +482,6 @@ const requestConfirmation = async ({ phoneNumber, user, intent, notify, selected
     data: { pendingSend },
   });
 
-  await conversationFsm.saveSession(phoneNumber, {
-    state: isHighRisk ? conversationFsm.STATES.AWAITING_CONFIRMATION : conversationFsm.STATES.AWAITING_PIN,
-    context: pendingSend,
-  }).catch(() => null);
-
   if (isHighRisk) {
     const warnMsg = t('high_risk_warning', { fingerprint }, locale);
     await sendConfirmationPrompt({
@@ -537,9 +532,6 @@ const replyPaymentFailed = async ({ phoneNumber, user, error, transactionId, not
   } else {
     logger.warn('whatsapp_payment_failed', details);
   }
-  // The session still holds the claimed send; left in place, the customer's
-  // next message would be checked as a PIN.
-  await conversationFsm.clearSession(phoneNumber).catch(() => null);
   await notify(phoneNumber, t(messageKey, { reference }, locale));
 };
 
@@ -550,20 +542,12 @@ const contactName = (label) =>
 
 const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultPrisma, source }) => {
   // Steps that legitimately have no destination yet (#980 disambiguation and
-  // recipient prompts, contact pick). Anything else without a destination
-  // falls back to the FSM session (#975).
+  // recipient prompts, contact pick).
   const explicitStep = ['AWAITING_CONTACT', 'AWAITING_DISAMBIGUATION', 'AWAITING_RECIPIENT']
     .includes(user.pendingSend?.step);
   // A phone-number recipient has no destination until after the PIN, when the
   // wallet is provisioned.
-  if (!user.pendingSend?.destination && !user.pendingSend?.recipientPhoneNumber && !explicitStep) {
-    const fsmSession = await conversationFsm.getSession(phoneNumber).catch(() => null);
-    if (fsmSession && fsmSession.context && fsmSession.context.destination) {
-      user.pendingSend = fsmSession.context;
-    } else {
-      return false;
-    }
-  }
+  if (!user.pendingSend?.destination && !user.pendingSend?.recipientPhoneNumber && !explicitStep) return false;
 
   const locale = user.locale || 'en';
   const pendingState = user.pendingSend;
@@ -572,7 +556,6 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
 
   if (isCancelReply(text)) {
     await db.user.update({ where: { id: user.id }, data: { pendingSend: Prisma.DbNull } });
-    await conversationFsm.clearSession(phoneNumber).catch(() => null);
     await notify(phoneNumber, t('payment_cancelled', {}, locale));
     return true;
   }
@@ -584,9 +567,6 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
   // Also checked against the quote for sends stored before expiresAt was capped.
   if (Date.now() >= Math.min(ttlExpireTime, quoteExpiryMs(pendingState.quoteExpiresAt))) {
     await db.user.update({ where: { id: user.id }, data: { pendingSend: Prisma.DbNull } });
-    // Not archived for resuming: the restored send would still be expired, and
-    // the resume prompt would swallow the customer's next "send" message.
-    await conversationFsm.clearSession(phoneNumber).catch(() => null);
     await notify(phoneNumber, t('payment_expired', {}, locale));
     return true;
   }
@@ -790,7 +770,6 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
   });
   await voiceReceipt;
   queuePdfReceipt(result.transaction.id);
-  await conversationFsm.clearSession(phoneNumber).catch(() => null);
   return true;
 };
 
@@ -904,34 +883,16 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
     return;
   }
 
-  // Conversational FSM multi-step flow or expired resume prompt (#975)
-  const fsmSession = await conversationFsm.getSession(phoneNumber).catch(() => null);
-  if (fsmSession && fsmSession.state !== conversationFsm.STATES.IDLE) {
+  // The amount for an earlier "send Ada", or an expired resume prompt (#975).
+  // The send then continues exactly like "send 50 XLM to Ada" (#1274).
+  const fsmResult = await conversationFsm.handleFsmMessage(phoneNumber, text, {
+    notify,
+    locale,
+    onSend: (intent) => requestConfirmation({ phoneNumber, user, intent, notify, db }),
+  });
+  if (fsmResult.handled) {
     await resetUnrecognizedCount({ prisma: db, user });
-    const fsmResult = await conversationFsm.handleFsmMessage(phoneNumber, text, {
-      notify,
-      user,
-      locale,
-      onRequestQuote: async ({ amount, asset }) => {
-        return await createQuote({
-          userId: user.id,
-          sourceCurrency: asset,
-          targetCurrency: asset,
-          sourceAmount: amount,
-          route: 'stellar',
-          provider: 'stellar',
-        }).catch(() => null);
-      },
-    });
-    if (fsmResult.handled) return;
-  } else if (fsmSession && fsmSession.expired && fsmSession.previousSession) {
-    await resetUnrecognizedCount({ prisma: db, user });
-    const fsmResult = await conversationFsm.handleFsmMessage(phoneNumber, text, {
-      notify,
-      user,
-      locale,
-    });
-    if (fsmResult.handled) return;
+    return;
   }
 
   if (normalized === 'help') {
