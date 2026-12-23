@@ -1,6 +1,6 @@
 use soroban_sdk::{
-    contract, contractevent, contractimpl, contracttype, Address, BytesN, Env, IntoVal, Symbol,
-    Val, Vec,
+    contract, contractevent, contractimpl, contracttype, Address, BytesN, ContractExecutable, Env,
+    IntoVal, Symbol, Val, Vec,
 };
 
 use crate::wallet::{
@@ -141,7 +141,7 @@ impl SmartWalletFactory {
         let wallet_address = env
             .deployer()
             .with_current_contract(salt.clone())
-            .deploy_v2(wasm_hash, ());
+            .deploy_contract(ContractExecutable::Wasm(wasm_hash), ());
 
         let mut init_args: Vec<Val> = Vec::new(&env);
         init_args.push_back(initial_signer.clone().into_val(&env));

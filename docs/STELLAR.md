@@ -263,7 +263,7 @@ If a mainnet deployment needs to be rolled back:
 
 ## Protocol 30 Soroban contract deployment & upgrade rehearsal
 
-SendAm's Soroban workspace (`Cargo.toml`, `soroban-sdk = "29.0.1"`) compiles to the `wasm32v1-none` target and deploys through `scripts/deploy-soroban.js` alongside `stellar-cli` (`stellar`). Always complete a full rehearsal on **Testnet** before running any **Mainnet** deploy or upgrade.
+SendAm's Soroban workspace (`Cargo.toml`, `soroban-sdk = "30.0.0"`, built with `stellar contract build` from `stellar-cli` v30.0.0 or newer) compiles to the `wasm32v1-none` target and deploys through `scripts/deploy-soroban.js` alongside `stellar-cli` (`stellar`). Always complete a full rehearsal on **Testnet** before running any **Mainnet** deploy or upgrade.
 
 > **Key separation warning (Testnet vs Mainnet):**
 > - Never reuse a Testnet deployer or contract admin key on Mainnet, and never import a Mainnet secret seed into a developer workstation's Testnet identity store.

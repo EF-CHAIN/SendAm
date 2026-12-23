@@ -17,7 +17,7 @@ SendAm/
 │   └── chat-sim/            # Dev-only Expo / React Native WhatsApp conversational simulator (Node >= 22.13)
 ├── packages/
 │   └── shared/              # @sendam/shared — shared frontend API helpers, Stellar UI components, Vitest suite
-├── contracts/               # Cargo workspace (Soroban SDK 29.0.1, Rust edition 2021)
+├── contracts/               # Cargo workspace (Soroban SDK 30.0.0, Rust edition 2021)
 │   ├── smart-wallet/        # Smart wallet policy & authorization contract
 │   ├── escrow/              # Conditional payment escrow contract
 │   ├── settlement/          # Cross-border corridor settlement contract
@@ -84,11 +84,11 @@ SendAm/
 ### `contracts/*` (Rust / Soroban Cargo Workspace)
 
 ```bash
-stellar contract build    # Build every contract to target/wasm32v1-none/release/*.wasm (stellar-cli v25.2.0+)
+stellar contract build    # Build every contract to target/wasm32v1-none/release/*.wasm (stellar-cli v30.0.0+)
 cargo test --workspace    # Run after the build: smart-wallet's tests import its built WASM
 ```
 
-Plain `cargo build` does not work for the contracts. The `soroban-sdk` 29.0.1 build script stops with "soroban-sdk requires stellar-cli v25.2.0+ to build a contract" for `wasm32v1-none`, and refuses `wasm32-unknown-unknown` on Rust 1.82+. `npm run deploy:contracts:testnet` only runs `cargo build` when `target/wasm32v1-none/release/sendam_smart_wallet.wasm` is missing, so build with `stellar contract build` first.
+Plain `cargo build` does not work for the contracts. The `soroban-sdk` 30.0.0 build script stops with "soroban-sdk requires stellar-cli v30.0.0+ to build a contract" for `wasm32v1-none`, and refuses `wasm32-unknown-unknown` on Rust 1.82+. `npm run deploy:contracts:testnet` only runs `cargo build` when `target/wasm32v1-none/release/sendam_smart_wallet.wasm` is missing, so build with `stellar contract build` first.
 
 ### What CI runs
 
@@ -107,7 +107,7 @@ Plain `cargo build` does not work for the contracts. The `soroban-sdk` 29.0.1 bu
 | `apps/admin`, `apps/landing` | `visual-test.yml` → `visual-regression` | `npm run test:visual` |
 | `apps/chat-sim` | `test.yml` → `chat-sim-tests` | `npm test --workspace=apps/chat-sim -- --ci` |
 | `packages/shared` | none | run `npm run test:shared` yourself |
-| `contracts/*` | none | run `stellar contract build` and `cargo test --workspace` yourself |
+| `contracts/*` | `ci.yml` → `soroban-contracts` | `stellar contract build` (stellar-cli v30), a 128 KB limit on every `.wasm`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` |
 
 ---
 
