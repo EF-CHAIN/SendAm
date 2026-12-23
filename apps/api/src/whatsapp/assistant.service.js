@@ -13,7 +13,7 @@ const { parseConsentCommand, applyConsentKeyword, isMessageAllowed } = require('
 const { t, SUPPORTED_LOCALES } = require('../i18n/messages');
 const { formatAmountByLocale, formatDateByLocale, getTimeZoneForPhone } = require('../i18n/formatters');
 const { handleRecurringMessage } = require('../payment/recurringPayments');
-const { buildStandardReceipt, formatChannelReceiptMessage } = require('../services/receipt.service');
+const { buildStandardReceipt, describeTransaction, formatChannelReceiptMessage } = require('../services/receipt.service');
 const {
   findOpenHandoff,
   handoffUnrecognizedMessage,
@@ -506,6 +506,11 @@ const replyPaymentFailed = async ({ phoneNumber, user, error, transactionId, not
   await notify(phoneNumber, t(messageKey, { reference }, locale));
 };
 
+// pendingSend.alias is a contact name, or the phone number or address the
+// customer typed. Only a name is shown as is; the receipt masks the others.
+const contactName = (label) =>
+  (label && !isValidPhoneNumber(label) && !validateAddress(label) ? label : undefined);
+
 const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultPrisma }) => {
   // Steps that legitimately have no destination yet (#980 disambiguation and
   // recipient prompts, contact pick). Anything else without a destination
@@ -702,9 +707,13 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
 
   const standardReceipt = buildStandardReceipt(result.transaction, { mask: true });
   const receiptMsg = `${t('payment_success', {
-    status: result.transaction.status,
-    receiptId: result.receipt?.transactionId || standardReceipt.transactionId,
-  }, locale)}\n\n${formatChannelReceiptMessage(standardReceipt)}`;
+    status: describeTransaction({ status: result.transaction.status }, locale).status,
+    receiptId: standardReceipt.receiptId,
+  }, locale)}\n\n${formatChannelReceiptMessage(standardReceipt, {
+    locale,
+    phoneNumber,
+    recipientLabel: contactName(pending.alias),
+  })}`;
 
   const voiceReceipt = notify === sendTextMessage
     ? sendVoiceReceipt({
@@ -946,7 +955,10 @@ const processMessage = async (phoneNumber, whatsappName, text, options = {}) => 
       orderBy: { createdAt: 'desc' },
       take: 5,
     }) : [];
-    const lines = transactions.map((tx) => `${tx.type}: ${formatAmountByLocale(tx.amount, tx.asset, locale)} - ${tx.status}`);
+    const lines = transactions.map((tx) => {
+      const { type, status } = describeTransaction(tx, locale);
+      return `${type}: ${formatAmountByLocale(tx.amount, tx.asset, locale)} - ${status}`;
+    });
     const historyText = lines.length ? lines.join('\n') : t('history_empty', {}, locale);
     await notify(phoneNumber, historyText);
     return;

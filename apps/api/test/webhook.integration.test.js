@@ -383,9 +383,9 @@ test('full happy path: webhook POST -> parse -> confirmation -> PIN -> receipt',
     assert.equal(res2.status, 200);
 
     // The masked-PIN security notice (#977) is sent before the receipt.
-    await waitFor(() => sentMessages.some((m) => m.body.includes('Payment success')));
+    await waitFor(() => sentMessages.some((m) => m.body.includes('Payment sent. Receipt: SDA-')));
     assert.ok(sentMessages[1].body.includes('PIN entered: ****'), 'masked PIN notice sent');
-    const receipt = sentMessages.find((m) => m.body.includes('Payment success'));
+    const receipt = sentMessages.find((m) => m.body.includes('Payment sent. Receipt: SDA-'));
     assert.ok(receipt, 'receipt sent');
     assert.ok(receipt.body.includes('tx_1'), 'transaction id in receipt');
     assert.equal(paymentResults.length, 1, 'payment executed exactly once');
@@ -454,7 +454,7 @@ test('two rapid PIN replies produce exactly one payment (atomic claim)', async (
     await waitFor(() => sentMessages.length >= 3);
 
     const paymentReplies = sentMessages.filter((m) => /payment/i.test(m.body));
-    const successReplies = paymentReplies.filter((m) => m.body.includes('success'));
+    const successReplies = paymentReplies.filter((m) => m.body.includes('Payment sent.'));
     const rejectedReplies = paymentReplies.filter((m) => m.body.includes('already processed'));
 
     assert.equal(successReplies.length, 1, 'exactly one payment succeeded');
