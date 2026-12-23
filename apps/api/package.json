@@ -12,6 +12,7 @@
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
     "prisma:deploy": "node ../../scripts/run-migrations.js",
+    "db:seed": "node prisma/seed.js",
     "db:validate": "node scripts/validate-production-db.js",
     "db:provision": "npm run prisma:deploy && node scripts/validate-production-db.js",
     "whatsapp:webhook:configure": "node scripts/configure-whatsapp-webhook.js",
@@ -52,7 +53,8 @@
     "libphonenumber-js": "^1.11.4",
     "morgan": "^1.10.0",
     "pdfkit": "^0.15.2",
-    "pg": "^8.22.0"
+    "pg": "^8.22.0",
+    "ws": "^8.23.4"
   },
   "prisma": {
     "seed": "node prisma/seed.js"

@@ -9,6 +9,10 @@ const DEFAULT_TARGET_BALANCE_XLM = 5.0;
 const DEFAULT_INITIAL_FUNDING_XLM = 5.0;
 const DEFAULT_ACQUIRE_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_BAD_SEQ_RETRIES = 2;
+// A payment holds a channel for one Horizon submission. Horizon gives up on a
+// submission after its own timeout, so a lease still held after this long
+// belongs to a worker that crashed or hung, not to one that is still working.
+const DEFAULT_LEASE_TTL_MS = 120_000;
 const STROOPS_PER_XLM = 1e7;
 
 class ChannelPoolTimeoutError extends Error {
@@ -17,6 +21,18 @@ class ChannelPoolTimeoutError extends Error {
     this.name = 'ChannelPoolTimeoutError';
     this.code = 'CHANNEL_POOL_TIMEOUT';
     this.isChannelPoolTimeout = true;
+  }
+}
+
+/** The lease was taken back after its TTL; its holder must not submit with the channel. */
+class ChannelLeaseExpiredError extends Error {
+  constructor(message, { channelId = null, heldMs = null } = {}) {
+    super(message);
+    this.name = 'ChannelLeaseExpiredError';
+    this.code = 'CHANNEL_LEASE_EXPIRED';
+    this.isChannelLeaseExpired = true;
+    this.channelId = channelId;
+    this.heldMs = heldMs;
   }
 }
 
@@ -85,6 +101,10 @@ class ChannelAccountPool {
     acquireTimeoutMs = DEFAULT_ACQUIRE_TIMEOUT_MS,
     maxBadSeqRetries = DEFAULT_MAX_BAD_SEQ_RETRIES,
     autoProvision = true,
+    leaseTtlMs = DEFAULT_LEASE_TTL_MS,
+    lowBalanceWarnXlm = undefined,
+    onAlert = null,
+    now = Date.now,
   } = {}) {
     if (!baseKeypair && !baseSecretKey) {
       throw new Error('Either baseKeypair or baseSecretKey is required to initialize ChannelAccountPool.');
@@ -100,6 +120,15 @@ class ChannelAccountPool {
     this.acquireTimeoutMs = Number(acquireTimeoutMs);
     this.maxBadSeqRetries = Number(maxBadSeqRetries);
     this.autoProvision = Boolean(autoProvision);
+    // 0 (or anything that is not a positive number) turns reclamation off.
+    this.leaseTtlMs = Number.isFinite(Number(leaseTtlMs)) && Number(leaseTtlMs) > 0 ? Number(leaseTtlMs) : 0;
+    // Warn at the replenish threshold unless told otherwise: a channel that
+    // reaches it is about to need the base account.
+    this.lowBalanceWarnXlm = Number.isFinite(Number(lowBalanceWarnXlm)) && lowBalanceWarnXlm !== undefined && lowBalanceWarnXlm !== null
+      ? Number(lowBalanceWarnXlm)
+      : this.minBalanceXlm;
+    this._onAlert = typeof onAlert === 'function' ? onAlert : null;
+    this._now = typeof now === 'function' ? now : Date.now;
 
     const keypairs = Array.isArray(channelSecrets) && channelSecrets.length > 0
       ? channelSecrets.map((secret) => (
@@ -120,6 +149,14 @@ class ChannelAccountPool {
       submissions: 0,
       replenishments: 0,
       lastUsedAt: null,
+      // Lease bookkeeping (#1105). `leaseGeneration` goes up every time the
+      // channel is handed out, so a holder whose lease was reclaimed can be
+      // told apart from the one that has it now.
+      leaseGeneration: 0,
+      leasedAt: null,
+      leaseExpiresAt: null,
+      reclaims: 0,
+      lowBalanceAlerted: false,
     }));
 
     this._waitQueue = [];
@@ -129,7 +166,139 @@ class ChannelAccountPool {
       totalReplenishments: 0,
       totalProvisions: 0,
       sequenceResyncs: 0,
+      leasesReclaimed: 0,
+      lowBalanceAlerts: 0,
+      starvationAlerts: 0,
+      // How long callers waited for a channel. An acquire that found one
+      // idle counts as a wait of 0, so the average is over every acquire.
+      acquires: 0,
+      queuedAcquires: 0,
+      acquireTimeouts: 0,
+      queueWaitTotalMs: 0,
+      queueWaitMaxMs: 0,
+      queueWaitLastMs: 0,
     };
+    this._reclaimTimer = null;
+    // True from the moment a caller has to queue until a channel is idle again,
+    // so one burst raises one starvation alert, not one per queued caller.
+    this._starved = false;
+  }
+
+  /** Logs a structured warning and tells `onAlert`, which must not be able to break the pool. */
+  _alert(event, detail) {
+    logger.warn(event, detail);
+    if (this._onAlert) {
+      try {
+        this._onAlert({ event, ...detail });
+      } catch (_err) {
+        // An alert sink that throws is its own problem.
+      }
+    }
+  }
+
+  _recordWait(waitMs) {
+    const ms = Math.max(0, Number(waitMs) || 0);
+    this._metrics.acquires += 1;
+    this._metrics.queueWaitTotalMs += ms;
+    this._metrics.queueWaitLastMs = ms;
+    if (ms > this._metrics.queueWaitMaxMs) this._metrics.queueWaitMaxMs = ms;
+  }
+
+  /** Marks a channel as handed out and starts its lease clock. */
+  _lease(channel) {
+    const at = this._now();
+    channel.inUse = true;
+    channel.lastUsedAt = at;
+    channel.leaseGeneration += 1;
+    channel.leasedAt = at;
+    channel.leaseExpiresAt = this.leaseTtlMs > 0 ? at + this.leaseTtlMs : null;
+    return this._createLease(channel);
+  }
+
+  /**
+   * Takes back every lease held longer than `leaseTtlMs` (#1105).
+   *
+   * A worker that crashes or hangs between `acquire()` and `release()` would
+   * otherwise hold its channel for ever, and enough of those empty the pool.
+   * A reclaimed channel has its sequence marked dirty, because nobody knows
+   * whether the lost holder's transaction reached the ledger: the next user
+   * reloads it from Horizon. The lost holder's `release()` becomes a no-op and
+   * its lease reports itself expired, so it cannot free or reuse a channel
+   * that now belongs to someone else.
+   *
+   * Runs on every `acquire()` and on a timer while callers are queued. Safe to
+   * call by hand.
+   *
+   * @returns {Array<{ channelId: string, publicKey: string, heldMs: number }>} What was reclaimed.
+   */
+  reclaimStaleLeases() {
+    if (this.leaseTtlMs <= 0) return [];
+    const at = this._now();
+    const reclaimed = [];
+    for (const channel of this._channels) {
+      if (!channel.inUse || channel.leaseExpiresAt === null || channel.leaseExpiresAt > at) continue;
+      const heldMs = at - channel.leasedAt;
+      // Invalidate the lost holder before anyone else can be given the channel.
+      channel.leaseGeneration += 1;
+      channel.sequenceDirty = true;
+      channel.reclaims += 1;
+      channel.leasedAt = null;
+      channel.leaseExpiresAt = null;
+      this._metrics.leasesReclaimed += 1;
+      reclaimed.push({ channelId: channel.id, publicKey: channel.publicKey, heldMs });
+      this._alert('channel_lease_reclaimed', {
+        channelId: channel.id,
+        channelPublicKey: channel.publicKey,
+        heldMs,
+        leaseTtlMs: this.leaseTtlMs,
+        queuedRequests: this._waitQueue.length,
+      });
+      this._releaseChannel(channel);
+    }
+    return reclaimed;
+  }
+
+  /**
+   * While callers are queued, wakes up when the oldest lease runs out. Without
+   * this a queue behind crashed holders would only be served when some later
+   * caller happened to call `acquire()`.
+   */
+  _scheduleReclaim() {
+    if (this._reclaimTimer) {
+      clearTimeout(this._reclaimTimer);
+      this._reclaimTimer = null;
+    }
+    if (this.leaseTtlMs <= 0 || this._waitQueue.length === 0) return;
+    const expiries = this._channels
+      .filter((ch) => ch.inUse && ch.leaseExpiresAt !== null)
+      .map((ch) => ch.leaseExpiresAt);
+    if (expiries.length === 0) return;
+    const delay = Math.max(0, Math.min(...expiries) - this._now());
+    this._reclaimTimer = setTimeout(() => {
+      this._reclaimTimer = null;
+      this.reclaimStaleLeases();
+      this._scheduleReclaim();
+    }, delay);
+    if (typeof this._reclaimTimer.unref === 'function') this._reclaimTimer.unref();
+  }
+
+  /** Warns once when a channel's XLM falls to the warning level, and again only after it has recovered. */
+  _noteBalance(channel) {
+    if (channel.balanceXlm === null || !Number.isFinite(channel.balanceXlm)) return;
+    if (channel.balanceXlm < this.lowBalanceWarnXlm) {
+      if (channel.lowBalanceAlerted) return;
+      channel.lowBalanceAlerted = true;
+      this._metrics.lowBalanceAlerts += 1;
+      this._alert('channel_low_balance', {
+        channelId: channel.id,
+        channelPublicKey: channel.publicKey,
+        balanceXlm: channel.balanceXlm,
+        warnBelowXlm: this.lowBalanceWarnXlm,
+        minBalanceXlm: this.minBalanceXlm,
+      });
+    } else {
+      channel.lowBalanceAlerted = false;
+    }
   }
 
   /**
@@ -157,11 +326,26 @@ class ChannelAccountPool {
    * Queues callers in FIFO order when all channels are busy.
    */
   async acquire({ timeoutMs = this.acquireTimeoutMs } = {}) {
+    // Channels whose holder is gone come back before anyone is made to wait.
+    this.reclaimStaleLeases();
+
     const idle = this._channels.find((ch) => !ch.inUse);
     if (idle) {
-      idle.inUse = true;
-      idle.lastUsedAt = Date.now();
-      return this._createLease(idle);
+      this._starved = false;
+      this._recordWait(0);
+      return this._lease(idle);
+    }
+
+    const queuedAt = this._now();
+    this._metrics.queuedAcquires += 1;
+    if (!this._starved) {
+      this._starved = true;
+      this._metrics.starvationAlerts += 1;
+      this._alert('channel_pool_starved', {
+        totalChannels: this._channels.length,
+        queuedRequests: this._waitQueue.length + 1,
+        oldestLeaseHeldMs: Math.max(0, ...this._channels.filter((ch) => ch.leasedAt !== null).map((ch) => queuedAt - ch.leasedAt)),
+      });
     }
 
     return new Promise((resolve, reject) => {
@@ -171,14 +355,18 @@ class ChannelAccountPool {
           if (waiter.settled) return;
           waiter.settled = true;
           if (waiter.timer) clearTimeout(waiter.timer);
-          channel.lastUsedAt = Date.now();
-          resolve(this._createLease(channel));
+          this._recordWait(this._now() - queuedAt);
+          resolve(this._lease(channel));
+          this._scheduleReclaim();
         },
         reject: (err) => {
           if (waiter.settled) return;
           waiter.settled = true;
           if (waiter.timer) clearTimeout(waiter.timer);
+          this._metrics.acquireTimeouts += 1;
+          this._recordWait(this._now() - queuedAt);
           reject(err);
+          this._scheduleReclaim();
         },
         timer: null,
       };
@@ -196,19 +384,36 @@ class ChannelAccountPool {
       }
 
       this._waitQueue.push(waiter);
+      this._scheduleReclaim();
     });
   }
 
   _createLease(channel) {
+    const generation = channel.leaseGeneration;
+    const leasedAt = channel.leasedAt;
     let released = false;
+    // Still this holder's: not released, and not reclaimed and handed on.
+    const isActive = () => !released && channel.inUse && channel.leaseGeneration === generation;
     return {
       channel,
+      isActive,
+      /** Throws `ChannelLeaseExpiredError` when the pool has taken this lease back. */
+      assertActive: () => {
+        if (isActive()) return;
+        throw new ChannelLeaseExpiredError(
+          `Lease on ${channel.id} is no longer held: it was released or reclaimed after ${this.leaseTtlMs}ms.`,
+          { channelId: channel.id, heldMs: leasedAt === null ? null : this._now() - leasedAt },
+        );
+      },
       markSequenceDirty: () => {
-        channel.sequenceDirty = true;
+        // A reclaimed lease must not touch a channel someone else now holds.
+        if (channel.leaseGeneration === generation) channel.sequenceDirty = true;
       },
       release: () => {
         if (released) return;
         released = true;
+        // Reclaimed in the meantime: the channel is idle or someone else's.
+        if (channel.leaseGeneration !== generation) return;
         this._releaseChannel(channel);
       },
     };
@@ -224,6 +429,9 @@ class ChannelAccountPool {
       }
     }
     channel.inUse = false;
+    channel.leasedAt = null;
+    channel.leaseExpiresAt = null;
+    this._starved = false;
   }
 
   /**
@@ -296,6 +504,7 @@ class ChannelAccountPool {
       const response = await this.server.submitTransaction(tx);
 
       channel.balanceXlm = current + topUp;
+      this._noteBalance(channel);
       channel.replenishments += 1;
       this._metrics.totalReplenishments += 1;
 
@@ -344,6 +553,7 @@ class ChannelAccountPool {
       const nativeBal = extractNativeBalanceXlm(loaded);
       if (nativeBal !== null) {
         channel.balanceXlm = nativeBal;
+        this._noteBalance(channel);
       }
       channel.sequenceDirty = false;
     }
@@ -436,6 +646,11 @@ class ChannelAccountPool {
         // Both channel (transaction source) and base account (payment operation source) sign.
         transaction.sign(channel.keypair, this.baseKeypair);
 
+        // Preparing the channel can wait on Horizon and on the base account. If
+        // that outlasted the lease, the channel may already be someone else's,
+        // and submitting now would race them on its sequence number.
+        lease.assertActive();
+
         try {
           const response = await this.server.submitTransaction(transaction);
 
@@ -447,6 +662,7 @@ class ChannelAccountPool {
           // Update local XLM balance estimate and auto-replenish if low.
           if (channel.balanceXlm !== null) {
             channel.balanceXlm = Math.max(0, channel.balanceXlm - Number(fee) / STROOPS_PER_XLM);
+            this._noteBalance(channel);
             if (channel.balanceXlm < this.minBalanceXlm) {
               await this.replenishChannel(channel, { currentBalanceXlm: channel.balanceXlm });
             }
@@ -474,7 +690,7 @@ class ChannelAccountPool {
             continue;
           }
           // For any uncertain or terminal failure, mark sequence dirty so the next caller reloads.
-          channel.sequenceDirty = true;
+          lease.markSequenceDirty();
           throw error;
         }
       }
@@ -498,6 +714,7 @@ class ChannelAccountPool {
         const bal = extractNativeBalanceXlm(loaded);
         if (bal !== null) {
           channel.balanceXlm = bal;
+          this._noteBalance(channel);
           if (bal < this.minBalanceXlm) {
             const res = await this.replenishChannel(channel, { currentBalanceXlm: bal });
             results.push({ channelId: channel.id, publicKey: channel.publicKey, ...res });
@@ -528,7 +745,11 @@ class ChannelAccountPool {
       queuedRequests: this._waitQueue.length,
       minBalanceXlm: this.minBalanceXlm,
       targetBalanceXlm: this.targetBalanceXlm,
+      leaseTtlMs: this.leaseTtlMs,
+      lowBalanceWarnXlm: this.lowBalanceWarnXlm,
       ...this._metrics,
+      queueWaitAvgMs: this._metrics.acquires > 0 ? this._metrics.queueWaitTotalMs / this._metrics.acquires : 0,
+      lowBalanceChannels: this._channels.filter((ch) => ch.lowBalanceAlerted).length,
       channels: this._channels.map((ch) => ({
         id: ch.id,
         publicKey: ch.publicKey,
@@ -536,8 +757,19 @@ class ChannelAccountPool {
         balanceXlm: ch.balanceXlm,
         submissions: ch.submissions,
         replenishments: ch.replenishments,
+        reclaims: ch.reclaims,
+        lowBalance: ch.lowBalanceAlerted,
+        leaseHeldMs: ch.inUse && ch.leasedAt !== null ? this._now() - ch.leasedAt : null,
       })),
     };
+  }
+
+  /** Stops the reclaim timer. For shutdown and tests; the pool keeps working after it. */
+  dispose() {
+    if (this._reclaimTimer) {
+      clearTimeout(this._reclaimTimer);
+      this._reclaimTimer = null;
+    }
   }
 }
 
@@ -547,7 +779,9 @@ module.exports = {
   ChannelAccountPool,
   ChannelPoolTimeoutError,
   ChannelPoolExhaustedError,
+  ChannelLeaseExpiredError,
   createChannelAccountPool,
+  DEFAULT_LEASE_TTL_MS,
   DEFAULT_POOL_SIZE,
   DEFAULT_MIN_BALANCE_XLM,
   DEFAULT_TARGET_BALANCE_XLM,
