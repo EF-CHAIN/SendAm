@@ -181,13 +181,13 @@ const detectStructuring = ({
   const fanOutWindowMs = fanOutWindowMinutes * 60 * 1000;
   for (let i = 0; i < sortedTxs.length; i++) {
     const windowStart = new Date(sortedTxs[i].createdAt).getTime();
-    const windowTxs = sortedTxs.filter(
+    const windowTxs = sortedTxs.slice(i).filter(
       (t) => (new Date(t.createdAt).getTime() - windowStart) <= fanOutWindowMs
     );
 
     const uniqueRecipients = new Set();
     for (const tx of windowTxs) {
-      const recipient = tx.recipientId || tx.recipient || tx.destination || tx.to;
+      const recipient = tx.destination || tx.recipientPhoneNumber || tx.recipient;
       if (recipient) uniqueRecipients.add(String(recipient));
     }
 
@@ -215,7 +215,7 @@ const detectStructuring = ({
   const structuringWindowMs = structuringWindowMinutes * 60 * 1000;
   for (let i = 0; i < sortedTxs.length; i++) {
     const windowStart = new Date(sortedTxs[i].createdAt).getTime();
-    const windowTxs = sortedTxs.filter(
+    const windowTxs = sortedTxs.slice(i).filter(
       (t) => (new Date(t.createdAt).getTime() - windowStart) <= structuringWindowMs
     );
     const windowTotal = windowTxs.reduce((sum, t) => sum + t.amountUsd, 0);

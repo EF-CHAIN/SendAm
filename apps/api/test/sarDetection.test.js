@@ -155,6 +155,18 @@ describe('SAR Automated Detection (#986)', () => {
       assert.equal(res.suspiciousTransactions.length, 5);
     });
 
+    test('does not count recipients spread over days as rapid fan-out', () => {
+      const txs = ['a', 'b', 'c', 'd', 'e', 'f'].map((name, index) => ({
+        id: name,
+        amount: '100.00',
+        asset: 'USDC',
+        status: 'completed',
+        createdAt: new Date(NOW - (6 - index) * 24 * 60 * 60 * 1000),
+        destination: `recipient-${name}`,
+      }));
+      assert.equal(sar.detectStructuring({ transactions: txs }).isSuspicious, false);
+    });
+
     test('does not flag insufficient recipients for rapid fan-out', () => {
       const txs = [
         { id: 't1', amount: '1000.00', asset: 'USDC', status: 'completed', createdAt: new Date(NOW - 5 * 60 * 1000), recipient: 'user-a' },
