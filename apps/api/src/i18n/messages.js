@@ -36,6 +36,7 @@ const catalog = {
     invalid_high_risk_reply: 'Invalid reply. Please reply "YES" to confirm the high-risk recipient, or "NO" to cancel.',
     pin_failed: 'PIN verification failed. Please try again or reply "no" to cancel.',
     already_processed: 'That payment was already processed or cancelled.',
+    wallet_prepare_failed: 'Could not prepare a wallet for {recipient}. No payment was sent. Please try again.',
     payment_success: 'Payment {status}. Receipt: {receiptId}',
     // Why a payment failed after the PIN (whatsapp/paymentFailure.js), #1267.
     payment_failed_quote: 'The quote for this payment is no longer valid, so no money was sent. Please start again to get a new quote.',
@@ -176,6 +177,7 @@ const catalog = {
     invalid_high_risk_reply: 'Réponse non valide. Veuillez répondre par "OUI" pour confirmer le destinataire à haut risque, ou "NON" pour annuler.',
     pin_failed: 'Échec de vérification du code PIN. Veuillez réessayer ou répondre "non" pour annuler.',
     already_processed: 'Ce paiement a déjà été traité ou annulé.',
+    wallet_prepare_failed: 'Impossible de préparer un portefeuille pour {recipient}. Aucun paiement n’a été envoyé. Veuillez réessayer.',
     payment_success: 'Paiement {status}. Reçu : {receiptId}',
     // Why a payment failed after the PIN (whatsapp/paymentFailure.js), #1267.
     payment_failed_quote: 'Le devis de ce paiement n\'est plus valable, aucun argent n\'a donc été envoyé. Veuillez recommencer pour obtenir un nouveau devis.',
@@ -316,6 +318,7 @@ const catalog = {
     invalid_high_risk_reply: 'Respuesta no válida. Responda "SI" para confirmar el destinatario de alto riesgo, o "NO" para cancelar.',
     pin_failed: 'Error de verificación de PIN. Inténtelo de nuevo o responda "no" para cancelar.',
     already_processed: 'Ese pago ya fue procesado o cancelado.',
+    wallet_prepare_failed: 'No se pudo preparar una billetera para {recipient}. No se envió ningún pago. Inténtalo de nuevo.',
     payment_success: 'Pago {status}. Recibo: {receiptId}',
     // Why a payment failed after the PIN (whatsapp/paymentFailure.js), #1267.
     payment_failed_quote: 'La cotización de este pago ya no es válida, por lo que no se envió dinero. Comience de nuevo para obtener una nueva cotización.',
