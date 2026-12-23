@@ -99,15 +99,25 @@ const assertNoLegalHold = async (userId, {
   operation = 'erasure',
   actorType = 'system',
   actorId = null,
+  requestReason = null,
+  forceHold = false,
   req = null,
   db = prisma,
 } = {}) => {
   if (!userId) return;
 
-  const underHold = await isUnderLegalHold(userId, { db });
+  const underHold = Boolean(forceHold) || await isUnderLegalHold(userId, { db });
   if (!underHold) return;
 
   logger.warn('legal_hold_enforcement_blocked_attempt', { userId, operation, actorType, actorId });
+
+  const auditMetadata = {
+    operation,
+    reason: 'active_legal_hold',
+    reasonCode: 'LEGAL_HOLD_ACTIVE',
+    ...(requestReason ? { requestReason } : {}),
+    blockedAt: new Date().toISOString(),
+  };
 
   try {
     await writeAuditLog({
@@ -116,11 +126,7 @@ const assertNoLegalHold = async (userId, {
       action: 'compliance.legal_hold.attempt_blocked',
       entityType: 'User',
       entityId: userId,
-      metadata: {
-        operation,
-        reason: 'active_legal_hold',
-        blockedAt: new Date().toISOString(),
-      },
+      metadata: auditMetadata,
       req,
     });
   } catch (err) {

@@ -167,7 +167,9 @@ describe('OnboardingStatus - Stellar Address Copy', () => {
     Object.assign(navigator, { clipboard: originalClipboard });
   });
 
-  it('renders fallback demo state address when API returns 401 unauthorized', async () => {
+  it('renders labelled sample fallback address on 401 only in dev mock mode', async () => {
+    vi.stubEnv('DEV', true);
+    vi.stubEnv('VITE_USE_MSW', 'true');
     const error401 = new Error('Unauthorized');
     error401.response = { status: 401 };
     api.get.mockRejectedValueOnce(error401);
@@ -178,8 +180,10 @@ describe('OnboardingStatus - Stellar Address Copy', () => {
       expect(screen.getByTestId('stellar-address-value')).toBeInTheDocument();
     });
 
+    expect(screen.getByTestId('onboarding-sample-data-banner')).toHaveTextContent(/sample data/i);
     expect(screen.getByTestId('stellar-address-value').textContent).toBe(
       'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFDAGOROTMPGQW5BCW5AZ'
     );
+    vi.unstubAllEnvs();
   });
 });

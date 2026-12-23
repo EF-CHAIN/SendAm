@@ -35,7 +35,9 @@ router.post('/security/rotation/rotate', requireAdmin('*'), adminController.rota
 
 router.get('/stats', requireAdmin('admin.read'), adminController.getStats);
 router.get('/users', requireAdmin('admin.read'), adminController.getUsers);
+router.get('/users/:id', requireAdmin('admin.read'), adminController.getUser);
 router.get('/wallets', requireAdmin('admin.read'), adminController.getWallets);
+router.get('/wallets/:id', requireAdmin('admin.read'), adminController.getWallet);
 router.get('/transactions', requireAdmin('admin.read'), adminController.getTransactions);
 router.get('/transactions/export', requireAdmin('admin.read'), adminController.exportTransactions);
 router.get('/transactions/:id', requireAdmin('admin.read'), adminController.getTransaction);

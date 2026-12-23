@@ -4,10 +4,12 @@ import { SlidersHorizontal } from 'lucide-react';
 import { getAdminTransactions, exportAdminTransactions } from '@/lib/adminApi';
 import { useListQuery } from '@/lib/useListQuery';
 import { formatDate } from '@shared/formatDate';
+import { formatAmountSafe } from '@shared/formatCurrency.js';
 import { normalizeError } from '@shared/normalizeError.js';
 import DataTable from '@/components/DataTable';
 import Loader from '@shared/Loader';
 import StatusBadge from '@/components/StatusBadge';
+import PayoutStatusBadge from '@/components/PayoutStatusBadge';
 import Pagination from '@/components/Pagination';
 import FilterBar from '@/components/FilterBar';
 import LiveFeedIndicator from '@/components/LiveFeedIndicator';
@@ -112,7 +114,7 @@ export default function Transactions() {
     )},
     { header: 'User Phone', render: (row) => row.userId?.phoneNumber || 'Unknown' },
     { header: 'Type', accessor: 'type', sortable: true, render: (row) => <span className="capitalize font-medium text-gray-700">{row.type}</span> },
-    { header: 'Amount', accessor: 'amount', sortable: true, render: (row) => <span className="font-bold">{row.amount} {row.asset}</span> },
+    { header: 'Amount', accessor: 'amount', sortable: true, render: (row) => <span className="font-bold">{formatAmountSafe(row.amount, row.asset)}</span> },
     { header: 'Rail', render: (row) => <span className="capitalize">{row.rail}</span> },
     { header: 'Destination', render: (row) => (
       <span className="font-mono text-xs text-gray-500">
@@ -131,6 +133,21 @@ export default function Transactions() {
       </a>
     ) : '—' },
     { header: 'Status', accessor: 'status', sortable: true, render: (row) => <StatusBadge status={row.status} /> },
+    {
+      header: 'Payout',
+      render: (row) => {
+        const payout = row.metadata?.payout;
+        if (!payout) {
+          return <span className="text-xs text-gray-500">Not applicable</span>;
+        }
+        return (
+          <div className="flex flex-col items-start gap-1">
+            {payout.partner && <span className="text-xs font-medium text-gray-700">{payout.partner}</span>}
+            <PayoutStatusBadge status={payout.status} />
+          </div>
+        );
+      },
+    },
     { header: 'Date', accessor: 'createdAt', sortable: true, render: (row) => formatDate(row.createdAt) },
   ];
 

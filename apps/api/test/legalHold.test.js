@@ -290,3 +290,178 @@ test('automated TTL retention jobs exclude records of users under legalHold', as
   const heldNotif = await mockPrisma.notification.findUnique({ where: { id: 'notif-held' } });
   assert.equal(heldNotif.body, 'Sensitive notice');
 });
+
+test('anonymizeUser blocks destructive erasure of regulated ledger, KYC, and files under active LegalHold table record and logs audit trail', async () => {
+  // User has legalHold flag false on User row, but an active LegalHold table record exists
+  await mockPrisma.user.create({
+    data: {
+      id: 'u-sar-held',
+      phoneNumber: '+2348011122233',
+      whatsappName: 'SAR Subject',
+      legalHold: false,
+    },
+  });
+  await mockPrisma.legalHold.create({
+    data: {
+      userId: 'u-sar-held',
+      reason: 'Active SAR investigation #2026-44',
+      heldBy: 'mlro-officer-1',
+      releasedAt: null,
+      expiresAt: null,
+    },
+  });
+  await mockPrisma.transaction.create({
+    data: {
+      id: 'tx-regulated-1',
+      userId: 'u-sar-held',
+      amount: '500.0000000',
+      asset: 'USDC',
+      status: 'success',
+      destination: 'GDESTINATIONACCOUNT123',
+      recipientPhoneNumber: '+2348099988877',
+    },
+  });
+  await mockPrisma.kycProfile.create({
+    data: {
+      id: 'kyc-regulated-1',
+      userId: 'u-sar-held',
+      status: 'verified',
+      providerReference: 'smile-ref-999',
+      country: 'NG',
+      documentPath: '/secure/kyc/u-sar-held-passport.jpg',
+    },
+  });
+
+  const unlinkedPaths = [];
+  const fakeFs = {
+    promises: {
+      unlink: async (p) => { unlinkedPaths.push(p); },
+    },
+  };
+
+  await assert.rejects(
+    () => anonymizeUser(mockPrisma, {
+      userId: 'u-sar-held',
+      actorId: 'u-sar-held',
+      actorType: 'customer',
+      reason: 'gdpr-erasure-request',
+      jurisdiction: 'NG',
+      fileSystem: fakeFs,
+    }),
+    (err) => err.statusCode === 409 && err.code === 'LEGAL_HOLD_ACTIVE'
+  );
+
+  // Regulated transaction, KYC profile, KYC files, and user profile remain completely untouched
+  const tx = await mockPrisma.transaction.findUnique({ where: { id: 'tx-regulated-1' } });
+  assert.equal(tx.destination, 'GDESTINATIONACCOUNT123');
+  assert.equal(tx.recipientPhoneNumber, '+2348099988877');
+
+  const kyc = await mockPrisma.kycProfile.findUnique({ where: { id: 'kyc-regulated-1' } });
+  assert.equal(kyc.status, 'verified');
+  assert.equal(kyc.providerReference, 'smile-ref-999');
+  assert.deepEqual(unlinkedPaths, [], 'KYC files must not be deleted while under legal hold');
+
+  const user = await mockPrisma.user.findUnique({ where: { id: 'u-sar-held' } });
+  assert.equal(user.phoneNumber, '+2348011122233');
+  assert.equal(user.anonymizedAt, undefined);
+
+  // Audit trail entry is logged with reason code
+  const blockedAudit = auditLogs.find((l) => l.action === 'compliance.legal_hold.attempt_blocked');
+  assert.ok(blockedAudit, 'blocked erasure attempt must write an audit log entry');
+  assert.equal(blockedAudit.entityId, 'u-sar-held');
+  assert.equal(blockedAudit.metadata.operation, 'erasure');
+  assert.equal(blockedAudit.metadata.reasonCode, 'LEGAL_HOLD_ACTIVE');
+  assert.equal(blockedAudit.metadata.requestReason, 'gdpr-erasure-request');
+});
+
+test('anonymizeUser succeeds cleanly once legal hold is explicitly lifted and preserves audit records with reason codes', async () => {
+  await mockPrisma.user.create({
+    data: {
+      id: 'u-lifted-hold',
+      phoneNumber: '+2348044455566',
+      whatsappName: 'Previously Held User',
+      legalHold: false,
+    },
+  });
+  await mockPrisma.transaction.create({
+    data: {
+      id: 'tx-lifted-1',
+      userId: 'u-lifted-hold',
+      amount: '125.0000000',
+      asset: 'USDC',
+      status: 'success',
+      destination: 'GDEST456',
+      recipientPhoneNumber: '+2348055566677',
+    },
+  });
+  await mockPrisma.kycProfile.create({
+    data: {
+      id: 'kyc-lifted-1',
+      userId: 'u-lifted-hold',
+      status: 'verified',
+      providerReference: 'smile-ref-lifted',
+      country: 'NG',
+      documentPath: '/secure/kyc/lifted-id.png',
+    },
+  });
+
+  // 1. Place legal hold and verify erasure is blocked
+  await legalHoldService.setLegalHold({
+    userId: 'u-lifted-hold',
+    reason: 'Regulatory audit hold #2026-88',
+    heldBy: 'compliance-officer-2',
+    db: mockPrisma,
+  });
+
+  await assert.rejects(
+    () => anonymizeUser(mockPrisma, {
+      userId: 'u-lifted-hold',
+      actorId: 'u-lifted-hold',
+      actorType: 'customer',
+      reason: 'ndpr-erasure-request',
+    }),
+    { statusCode: 409, code: 'LEGAL_HOLD_ACTIVE' }
+  );
+
+  // 2. Explicitly lift the legal hold
+  await legalHoldService.releaseLegalHold({
+    userId: 'u-lifted-hold',
+    releasedBy: 'compliance-officer-2',
+    db: mockPrisma,
+  });
+
+  // 3. Erasure now succeeds cleanly
+  const unlinkedPaths = [];
+  const result = await anonymizeUser(mockPrisma, {
+    userId: 'u-lifted-hold',
+    actorId: 'u-lifted-hold',
+    actorType: 'customer',
+    reason: 'ndpr-erasure-request',
+    jurisdiction: 'NG',
+    fileSystem: { promises: { unlink: async (p) => { unlinkedPaths.push(p); } } },
+  });
+
+  assert.equal(result.status, 'anonymized');
+  assert.ok(result.anonymizedPhone.startsWith('anonymized:'));
+  assert.equal(result.user.whatsappName, null);
+  assert.deepEqual(unlinkedPaths, ['/secure/kyc/lifted-id.png']);
+
+  // Financial transaction row retained (mathematical auditability) while counterparty PII redacted
+  const retainedTx = await mockPrisma.transaction.findUnique({ where: { id: 'tx-lifted-1' } });
+  assert.ok(retainedTx, 'financial transaction row must be preserved');
+  assert.equal(retainedTx.amount, '125.0000000');
+  assert.equal(retainedTx.destination, null);
+  assert.equal(retainedTx.recipientPhoneNumber, null);
+
+  // UserErasure tombstone + audit log trail with reason codes are preserved
+  assert.ok(result.erasure);
+  assert.equal(result.erasure.reason, 'ndpr-erasure-request');
+  assert.equal(result.erasure.status, 'completed');
+
+  const blockedRecord = auditLogs.find((l) => l.action === 'compliance.legal_hold.attempt_blocked' && l.entityId === 'u-lifted-hold');
+  const setRecord = auditLogs.find((l) => l.action === 'admin.legal_hold.set' && l.metadata.userId === 'u-lifted-hold');
+  const releaseRecord = auditLogs.find((l) => l.action === 'admin.legal_hold.released' && l.entityId === 'u-lifted-hold');
+  assert.ok(blockedRecord && blockedRecord.metadata.reasonCode === 'LEGAL_HOLD_ACTIVE');
+  assert.ok(setRecord && setRecord.metadata.reason === 'Regulatory audit hold #2026-88');
+  assert.ok(releaseRecord);
+});

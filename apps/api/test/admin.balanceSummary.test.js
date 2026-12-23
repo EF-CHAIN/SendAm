@@ -17,7 +17,9 @@ const fakePrisma = {
   transaction: { count: async () => 0 },
   kycProfile: { count: async () => 0 },
   voiceCommand: { count: async () => 0 },
-  $queryRaw: async () => queryRawRows,
+  // getStats also runs the corridor analytics query; only the balance query
+  // selects "asset".
+  $queryRaw: async (strings) => (strings.join('').includes('"asset"') ? queryRawRows : []),
 };
 inject('common/prisma', fakePrisma);
 inject('pricing/pricing.service', {

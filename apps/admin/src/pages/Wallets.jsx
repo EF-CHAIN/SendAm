@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
+import { Link } from 'react-router-dom';
 import { getAdminWallets } from '@/lib/adminApi';
 import { useListQuery } from '@/lib/useListQuery';
 import { formatDate } from '@shared/formatDate';
@@ -8,84 +9,54 @@ import Pagination from '@/components/Pagination';
 import FilterBar from '@/components/FilterBar';
 import { normalizeError } from '@shared/normalizeError.js';
 import { AlertTriangle, Copy, Check, X } from 'lucide-react';
-import { LOW_RESERVE_THRESHOLD_XLM, getWalletXlmBalance, calculateTxCapacity } from '@/lib/walletReserve';
+import {
+  LOW_RESERVE_THRESHOLD_XLM,
+  getWalletXlmBalance,
+  calculateTxCapacity,
+  fetchHorizonBalances,
+} from '@/lib/walletReserve';
 
 // ---------------------------------------------------------------------------
-// ReserveAllocationGauge — stacked horizontal progress bar that shows the
-// treasury reserve ratio across three custody tiers.
-//
-// Tier definitions (derived from wallet.network + wallet.fundingState):
-//   Hot Reserve   – funded wallets on the stellar mainnet / testnet
-//   Channel Accts – pending wallets (payment channel pre-funding queue)
-//   Escrow Vaults – any non-stellar wallet or explicitly cold-custody entries
+// Real provisioning state definitions (matching schema.prisma / wallet.service.js)
 // ---------------------------------------------------------------------------
-const TIERS = [
-  {
-    key: 'hot',
-    label: 'Hot Reserve',
-    color: 'bg-emerald-500',
-    legendColor: 'bg-emerald-500',
-    textColor: 'text-emerald-700',
-    match: (w) => (w.network === 'stellar' || w.network === 'stellar-testnet') && w.fundingState === 'funded',
-  },
-  {
-    key: 'channel',
-    label: 'Channel Accounts',
-    color: 'bg-blue-500',
-    legendColor: 'bg-blue-500',
-    textColor: 'text-blue-700',
-    match: (w) => w.fundingState === 'pending',
-  },
-  {
-    key: 'escrow',
-    label: 'Escrow Vaults',
-    color: 'bg-purple-500',
-    legendColor: 'bg-purple-500',
-    textColor: 'text-purple-700',
-    match: (w) => !TIERS[0].match(w) && !TIERS[1].match(w),
-  },
+const FUNDING_STATES = [
+  { key: 'pending', label: 'Pending', color: 'bg-amber-500', legendColor: 'bg-amber-500', textColor: 'text-amber-700' },
+  { key: 'in_progress', label: 'In Progress', color: 'bg-blue-500', legendColor: 'bg-blue-500', textColor: 'text-blue-700' },
+  { key: 'succeeded', label: 'Succeeded', color: 'bg-emerald-500', legendColor: 'bg-emerald-500', textColor: 'text-emerald-700' },
+  { key: 'failed', label: 'Failed', color: 'bg-red-500', legendColor: 'bg-red-500', textColor: 'text-red-700' },
 ];
 
-function ReserveAllocationGauge({ wallets }) {
-  const counts = useMemo(() => {
-    const result = TIERS.map((tier) => ({
-      ...tier,
-      count: wallets.filter(tier.match).length,
-    }));
-    return result;
-  }, [wallets]);
+const TRUSTLINE_STATES = [
+  { key: 'pending', label: 'Pending', color: 'bg-amber-400', legendColor: 'bg-amber-400', textColor: 'text-amber-700' },
+  { key: 'in_progress', label: 'In Progress', color: 'bg-blue-400', legendColor: 'bg-blue-400', textColor: 'text-blue-700' },
+  { key: 'succeeded', label: 'Succeeded', color: 'bg-emerald-400', legendColor: 'bg-emerald-400', textColor: 'text-emerald-700' },
+  { key: 'failed', label: 'Failed', color: 'bg-red-400', legendColor: 'bg-red-400', textColor: 'text-red-700' },
+];
 
-  const total = counts.reduce((s, t) => s + t.count, 0);
+function StateBreakdownBar({ title, ariaLabel, items, counts, total }) {
   const isEmpty = total === 0;
-
   return (
-    <section
-      aria-labelledby="reserve-gauge-heading"
-      className="bg-white border border-gray-200 rounded-xl p-4 sm:p-5 mb-6"
-    >
-      <h2 id="reserve-gauge-heading" className="text-sm font-semibold text-gray-700 mb-3">
-        Treasury Reserve Allocation
-      </h2>
-
-      {/* Stacked progress bar */}
+    <div>
+      <h3 className="text-xs font-semibold text-gray-600 uppercase tracking-wide mb-2">{title}</h3>
       <div
-        className="flex h-5 w-full rounded-full overflow-hidden bg-gray-100"
+        className="flex h-4 w-full rounded-full overflow-hidden bg-gray-100"
         role="group"
-        aria-label="Reserve ratio across custody tiers"
+        aria-label={ariaLabel}
       >
         {isEmpty ? (
-          <div className="flex-1 bg-gray-200 rounded-full" role="img" aria-label="No wallets loaded" />
+          <div className="flex-1 bg-gray-200 rounded-full" role="img" aria-label={`No wallets loaded for ${title}`} />
         ) : (
-          counts.map((tier) => {
-            const pct = total > 0 ? Math.round((tier.count / total) * 100) : 0;
+          items.map((item) => {
+            const count = counts[item.key] || 0;
+            const pct = total > 0 ? Math.round((count / total) * 100) : 0;
             if (pct === 0) return null;
             return (
               <div
-                key={tier.key}
-                className={`${tier.color} transition-all duration-500`}
+                key={item.key}
+                className={`${item.color} transition-all duration-500`}
                 style={{ width: `${pct}%` }}
                 role="progressbar"
-                aria-label={`${tier.label}: ${pct}% (${tier.count} wallet${tier.count !== 1 ? 's' : ''})`}
+                aria-label={`${title} ${item.label}: ${pct}% (${count} wallet${count !== 1 ? 's' : ''})`}
                 aria-valuenow={pct}
                 aria-valuemin={0}
                 aria-valuemax={100}
@@ -95,35 +66,71 @@ function ReserveAllocationGauge({ wallets }) {
         )}
       </div>
 
-      {/* Legend + numerical totals */}
-      <dl className="mt-3 flex flex-wrap gap-x-6 gap-y-2">
-        {counts.map((tier) => {
-          const pct = total > 0 ? Math.round((tier.count / total) * 100) : 0;
+      <dl className="mt-2.5 flex flex-wrap gap-x-5 gap-y-1.5">
+        {items.map((item) => {
+          const count = counts[item.key] || 0;
+          const pct = total > 0 ? Math.round((count / total) * 100) : 0;
           return (
-            <div key={tier.key} className="flex items-center gap-2">
+            <div key={item.key} className="flex items-center gap-1.5">
               <span
-                className={`inline-block w-3 h-3 rounded-sm ${tier.legendColor} shrink-0`}
+                className={`inline-block w-2.5 h-2.5 rounded-sm ${item.legendColor} shrink-0`}
                 aria-hidden="true"
               />
-              <dt className="sr-only">{tier.label}</dt>
+              <dt className="sr-only">{`${title} ${item.label}`}</dt>
               <dd className="text-xs text-gray-600">
-                <span className={`font-semibold ${tier.textColor}`}>{tier.label}</span>
+                <span className={`font-semibold ${item.textColor}`}>{item.label}</span>
                 {' — '}
-                <span className="font-mono">{tier.count}</span>
-                {total > 0 && (
-                  <span className="text-gray-400"> ({pct}%)</span>
-                )}
+                <span className="font-mono">{count}</span>
+                {total > 0 && <span className="text-gray-400"> ({pct}%)</span>}
               </dd>
             </div>
           );
         })}
-        {total > 0 && (
-          <div className="flex items-center gap-2 ml-auto">
-            <dt className="text-xs text-gray-500">Total</dt>
-            <dd className="text-xs font-semibold text-gray-700 font-mono">{total}</dd>
-          </div>
-        )}
       </dl>
+    </div>
+  );
+}
+
+function WalletStateBreakdown({ wallets }) {
+  const { fundingCounts, trustlineCounts } = useMemo(() => {
+    const f = { pending: 0, in_progress: 0, succeeded: 0, failed: 0 };
+    const t = { pending: 0, in_progress: 0, succeeded: 0, failed: 0 };
+    for (const w of wallets) {
+      if (w.fundingState && Object.prototype.hasOwnProperty.call(f, w.fundingState)) {
+        f[w.fundingState] += 1;
+      }
+      if (w.trustlineState && Object.prototype.hasOwnProperty.call(t, w.trustlineState)) {
+        t[w.trustlineState] += 1;
+      }
+    }
+    return { fundingCounts: f, trustlineCounts: t };
+  }, [wallets]);
+
+  const fundingTotal = Object.values(fundingCounts).reduce((s, n) => s + n, 0);
+  const trustlineTotal = Object.values(trustlineCounts).reduce((s, n) => s + n, 0);
+
+  return (
+    <section
+      aria-labelledby="wallet-state-heading"
+      className="bg-white border border-gray-200 rounded-xl p-4 sm:p-5 mb-6 space-y-5"
+    >
+      <h2 id="wallet-state-heading" className="text-sm font-semibold text-gray-700">
+        Wallet Provisioning States
+      </h2>
+      <StateBreakdownBar
+        title="Funding State"
+        ariaLabel="Breakdown by fundingState"
+        items={FUNDING_STATES}
+        counts={fundingCounts}
+        total={fundingTotal}
+      />
+      <StateBreakdownBar
+        title="Trustline State"
+        ariaLabel="Breakdown by trustlineState"
+        items={TRUSTLINE_STATES}
+        counts={trustlineCounts}
+        total={trustlineTotal}
+      />
     </section>
   );
 }
@@ -141,6 +148,7 @@ export default function Wallets() {
   const [retryCount, setRetryCount] = useState(0);
   const [selectedRefillWallet, setSelectedRefillWallet] = useState(null);
   const [copiedKey, setCopiedKey] = useState(false);
+  const [horizonBalances, setHorizonBalances] = useState({});
 
   useEffect(() => {
     const fetchWallets = async () => {
@@ -159,6 +167,28 @@ export default function Wallets() {
     };
     fetchWallets();
   }, [params, retryCount]);
+
+  useEffect(() => {
+    let active = true;
+    const toFetch = wallets.filter((w) => w.publicKey && getWalletXlmBalance(w) === null);
+    if (toFetch.length === 0) {
+      return undefined;
+    }
+    fetchHorizonBalances(toFetch, { concurrency: 4 }).then((results) => {
+      if (active) setHorizonBalances(results);
+    });
+    return () => { active = false; };
+  }, [wallets]);
+
+  const resolveBalance = useCallback(
+    (wallet) => {
+      const localBal = getWalletXlmBalance(wallet);
+      if (localBal !== null) return localBal;
+      const entry = wallet?.publicKey ? horizonBalances[wallet.publicKey] : null;
+      return entry?.status === 'ok' ? entry.balance : null;
+    },
+    [horizonBalances]
+  );
 
   const handleRetry = useCallback(() => setRetryCount((c) => c + 1), []);
 
@@ -183,7 +213,7 @@ export default function Wallets() {
   };
 
   const lowReserveWallets = wallets.filter((w) => {
-    const bal = getWalletXlmBalance(w);
+    const bal = resolveBalance(w);
     return bal !== null && bal < LOW_RESERVE_THRESHOLD_XLM;
   });
 
@@ -191,18 +221,41 @@ export default function Wallets() {
     { header: 'User Phone', render: (row) => row.userId?.phoneNumber || 'Unknown' },
     {
       header: 'Public Key',
-      render: (row) => (
-        <span className="font-mono text-xs bg-gray-100 px-2 py-1 rounded text-gray-600">
-          {row.publicKey ? `${row.publicKey.substring(0, 12)}...${row.publicKey.substring(row.publicKey.length - 4)}` : '—'}
-        </span>
-      ),
+      render: (row) => {
+        const wid = row._id || row.id;
+        const label = row.publicKey ? `${row.publicKey.substring(0, 12)}...${row.publicKey.substring(row.publicKey.length - 4)}` : '—';
+        return wid && row.publicKey ? (
+          <Link to={`/wallets/${wid}`} className="font-mono text-xs bg-gray-100 px-2 py-1 rounded text-primary hover:underline">
+            {label}
+          </Link>
+        ) : (
+          <span className="font-mono text-xs bg-gray-100 px-2 py-1 rounded text-gray-600">{label}</span>
+        );
+      },
     },
     { header: 'Network', render: (row) => <span className="capitalize">{row.network}</span> },
     {
+      header: 'Funding',
+      render: (row) => <span className="text-xs font-mono">{row.fundingState || '—'}</span>,
+    },
+    {
+      header: 'Trustline',
+      render: (row) => <span className="text-xs font-mono">{row.trustlineState || '—'}</span>,
+    },
+    {
       header: 'XLM Reserve',
       render: (row) => {
-        const bal = getWalletXlmBalance(row);
-        if (bal === null) return <span className="text-gray-400">—</span>;
+        const bal = resolveBalance(row);
+        const horizonEntry = row.publicKey ? horizonBalances[row.publicKey] : null;
+        if (bal === null) {
+          if (horizonEntry?.status === 'not_found') {
+            return <span className="text-xs text-gray-500">Not funded</span>;
+          }
+          if (horizonEntry?.status === 'error') {
+            return <span className="text-xs text-red-500">Error</span>;
+          }
+          return <span className="text-gray-400">—</span>;
+        }
         const isLow = bal < LOW_RESERVE_THRESHOLD_XLM;
         const capacity = calculateTxCapacity(bal);
         return (
@@ -251,7 +304,7 @@ export default function Wallets() {
         fields={[
           { key: 'phone', label: 'Phone', placeholder: 'Search phone…' },
           { key: 'chain', label: 'Chain', placeholder: 'e.g. stellar' },
-          { key: 'fundingState', label: 'Funding', type: 'select', options: ['pending', 'funded', 'failed'] },
+          { key: 'fundingState', label: 'Funding', type: 'select', options: ['pending', 'in_progress', 'succeeded', 'failed'] },
         ]}
         getFilter={getFilter}
         setFilter={setFilter}
@@ -273,7 +326,7 @@ export default function Wallets() {
         </div>
       ) : (
         <>
-          <ReserveAllocationGauge wallets={wallets} />
+          <WalletStateBreakdown wallets={wallets} />
           {lowReserveWallets.length > 0 && (
             <div
               role="region"
@@ -293,7 +346,7 @@ export default function Wallets() {
                   </p>
                   <div className="mt-3 flex flex-wrap gap-2">
                     {lowReserveWallets.map((w) => {
-                      const bal = getWalletXlmBalance(w);
+                      const bal = resolveBalance(w);
                       const cap = calculateTxCapacity(bal);
                       return (
                         <div

@@ -1,9 +1,11 @@
 import { lazy, Suspense, useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { ChevronDown, ChevronUp, Copy, Check, Code } from 'lucide-react';
-import { getAdminTransaction } from '@/lib/adminApi';
+import { getAdminTransaction, getTransactionEvents } from '@/lib/adminApi';
 import { formatDate } from '@shared/formatDate';
+import { formatAmountSafe } from '@shared/formatCurrency.js';
 import StatusBadge from '@/components/StatusBadge';
+import PayoutStatusBadge from '@/components/PayoutStatusBadge';
 import PaymentPathVisualizer from '@/components/PaymentPathVisualizer';
 import Loader from '@shared/Loader';
 import { exportReceiptPdf } from '@/lib/receiptPdf';
@@ -79,6 +81,25 @@ const renderJsonWithSyntaxHighlighting = (jsonStr) => {
   return parts;
 };
 
+const PAYMENT_EVENT_LABELS = {
+  'payment.initiated': 'Payment initiated',
+  'payment.created': 'Payment created',
+  'payment.quoted': 'Quote generated',
+  'payment.validated': 'Payment validated',
+  'payment.processing': 'Processing started',
+  'payment.submitted': 'Submitted to Stellar',
+  'payment.settled': 'Settled on Stellar',
+  'payment.completed': 'Payment completed',
+  'payment.succeeded': 'Payment succeeded',
+  'payment.failed': 'Payment failed',
+  'payment.cancelled': 'Payment cancelled',
+  'payment.expired': 'Payment expired',
+  'payment.reversed': 'Payment reversed',
+  'payment.retried': 'Payment retried',
+};
+
+const formatEventLabel = (eventType) => PAYMENT_EVENT_LABELS[eventType] || eventType || 'Unknown event';
+
 /**
  * Transaction detail / drill-down page.
  * Route: /transactions/:id
@@ -95,6 +116,7 @@ export default function TransactionDetail() {
   const [showRawJson, setShowRawJson] = useState(false);
   const [copied, setCopied] = useState(false);
   const [isDecoderOpen, setIsDecoderOpen] = useState(false);
+  const [eventsState, setEventsState] = useState({ id: null, items: [], error: false });
 
   useEffect(() => {
     const fetchTx = async () => {
@@ -110,6 +132,28 @@ export default function TransactionDetail() {
     };
     fetchTx();
   }, [id]);
+
+  useEffect(() => {
+    let active = true;
+    getTransactionEvents(id)
+      .then((res) => {
+        if (!active) return;
+        const raw = res?.data?.items || res?.data || [];
+        const sorted = [...raw].sort(
+          (a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime()
+        );
+        setEventsState({ id, items: sorted, error: false });
+      })
+      .catch(() => {
+        if (!active) return;
+        setEventsState({ id, items: [], error: true });
+      });
+    return () => { active = false; };
+  }, [id]);
+
+  const eventsLoading = eventsState.id !== id;
+  const eventsError = !eventsLoading && eventsState.error;
+  const timelineEvents = eventsLoading ? [] : eventsState.items;
 
   const handleCopyJson = async (e) => {
     if (e) e.stopPropagation();
@@ -311,11 +355,11 @@ export default function TransactionDetail() {
             <span className="capitalize font-medium text-slate-900 dark:text-slate-100">{tx.type}</span>
           </Field>
           <Field label="Amount">
-            <span className="font-bold text-slate-900 dark:text-slate-100">{tx.amount} {tx.asset}</span>
+            <span className="font-bold text-slate-900 dark:text-slate-100">{formatAmountSafe(tx.amount, tx.asset)}</span>
           </Field>
           <Field label="Fiat Amount">
             {tx.fiatAmount
-              ? <span className="text-slate-900 dark:text-slate-100">{tx.fiatAmount} {tx.fiatCurrency}</span>
+              ? <span className="text-slate-900 dark:text-slate-100">{formatAmountSafe(tx.fiatAmount, tx.fiatCurrency)}</span>
               : <span className="text-gray-400">—</span>}
           </Field>
           <Field label="Quote ID" value={tx.quoteId} mono />
@@ -338,6 +382,33 @@ export default function TransactionDetail() {
           <Field label="Recipient Phone" value={tx.recipientPhoneNumber} />
         </dl>
 
+        {/* Payout */}
+        <div className="px-4 py-3 bg-gray-50 dark:bg-slate-800/60 border-t border-b border-gray-200 dark:border-slate-800">
+          <h2 className="text-sm font-semibold text-gray-700 dark:text-gray-300">Payout</h2>
+        </div>
+        <dl className="divide-y divide-gray-100 dark:divide-slate-800 px-4">
+          {tx.metadata?.payout ? (
+            <>
+              <Field label="Partner" value={tx.metadata.payout.partner} />
+              <Field label="Status">
+                <PayoutStatusBadge status={tx.metadata.payout.status} />
+              </Field>
+              <Field label="Reference" value={tx.metadata.payout.reference} mono />
+              <Field
+                label="Last Update"
+                value={tx.metadata.payout.updatedAt ? formatDate(tx.metadata.payout.updatedAt) : null}
+              />
+              {tx.metadata.payout.failureReason && (
+                <Field label="Failure Reason" value={tx.metadata.payout.failureReason} />
+              )}
+            </>
+          ) : (
+            <Field label="Payout">
+              <span className="text-gray-500">Not applicable</span>
+            </Field>
+          )}
+        </dl>
+
         {/* Parties */}
         <div className="px-4 py-3 bg-gray-50 dark:bg-slate-800/60 border-t border-b border-gray-200 dark:border-slate-800">
           <h2 className="text-sm font-semibold text-gray-700 dark:text-gray-300">Parties</h2>
@@ -348,7 +419,11 @@ export default function TransactionDetail() {
               ? (
                 <button
                   type="button"
-                  onClick={() => navigate(`/users?phone=${encodeURIComponent(tx.userId.phoneNumber)}`)}
+                  onClick={() => navigate(
+                    tx.userId?.id || tx.userId?._id
+                      ? `/users/${encodeURIComponent(tx.userId.id || tx.userId._id)}`
+                      : `/users?phone=${encodeURIComponent(tx.userId.phoneNumber)}`
+                  )}
                   className="text-primary hover:underline text-left"
                 >
                   {tx.userId.phoneNumber}
@@ -367,6 +442,55 @@ export default function TransactionDetail() {
           <Field label="Created" value={formatDate(tx.createdAt)} />
           <Field label="Updated" value={formatDate(tx.updatedAt)} />
         </dl>
+
+        {/* Event Timeline */}
+        <div className="px-4 py-3 bg-gray-50 dark:bg-slate-800/60 border-t border-b border-gray-200 dark:border-slate-800">
+          <h2 className="text-sm font-semibold text-gray-700 dark:text-gray-300">Event Timeline</h2>
+        </div>
+        <div className="px-4 py-4">
+          {eventsLoading ? (
+            <p className="text-sm text-gray-500" role="status">Loading timeline events…</p>
+          ) : eventsError ? (
+            <p className="text-sm text-red-600" role="alert">Unable to load timeline events for this transfer.</p>
+          ) : timelineEvents.length === 0 ? (
+            <p className="text-sm text-gray-500">No recorded events for this transfer</p>
+          ) : (
+            <ol className="space-y-3 border-l-2 border-gray-200 dark:border-slate-700 pl-4" aria-label="Transfer event timeline">
+              {timelineEvents.map((event) => {
+                const eventTxHash = event.payload?.txHash;
+                const eventExplorerUrl = eventTxHash
+                  ? `https://stellar.expert/explorer/${networkPath}/tx/${eventTxHash}`
+                  : null;
+                return (
+                  <li key={event.id || `${event.eventType}-${event.createdAt}`} className="text-sm">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <span className="font-semibold text-gray-900 dark:text-slate-100">
+                        {formatEventLabel(event.eventType)}
+                      </span>
+                      <span className="text-xs text-gray-500">
+                        {event.createdAt ? formatDate(event.createdAt) : '—'}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-3 text-xs text-gray-600 dark:text-gray-400">
+                      {event.actorType && <span>Actor: {event.actorType}</span>}
+                      {eventExplorerUrl && (
+                        <a
+                          href={eventExplorerUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-primary hover:underline font-medium"
+                        >
+                          <span>View on Stellar.Expert</span>
+                          <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                        </a>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ol>
+          )}
+        </div>
 
         {/* Metadata */}
         {tx.metadata && Object.keys(tx.metadata).length > 0 && (
