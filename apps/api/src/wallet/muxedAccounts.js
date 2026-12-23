@@ -227,6 +227,177 @@ const decodeMuxedAddress = (address) => {
   };
 };
 
+// ── Telling M... from W... (#1099) ─────────────────────────────────────────
+//
+// Protocol 30 (CAP-0084) adds a second kind of multiplexed address. Until then
+// the only one was the muxed *account*, `M...`: an ed25519 account plus a
+// 64-bit id. Now there is also the muxed *contract*, `W...`: a contract id
+// plus a 64-bit id. Both are 69 characters, both carry a uint64, and they are
+// not interchangeable: a classic payment operation can pay an `M...` address
+// and cannot pay a `W...` one, which only a contract call can reach. A
+// destination validator that treats "69 characters and a checksum" as "muxed
+// account" would build a payment the network rejects.
+//
+// SEP-23 1.4.0 defines both encodings the same way:
+//
+//     base32( version byte | 32-byte key or contract hash | 8-byte id, big endian | CRC16 )
+//
+// with version byte 12 << 3 (0x60, `M`) for a muxed account and 22 << 3
+// (0xb0, `W`) for a muxed contract. That is 43 bytes, 69 base32 characters
+// with no padding.
+//
+// The decoding is done here rather than through the SDK because the installed
+// @stellar/stellar-sdk predates Protocol 30 and has no `W...` support. The
+// `M...` side is checked against the SDK in the tests, and both sides against
+// SEP-23's own test vectors.
+
+/** Stable type tags for a classified multiplexed address. */
+const MUXED_ADDRESS_TYPES = Object.freeze({
+  MUXED_ACCOUNT: 'muxed_account',
+  MUXED_CONTRACT: 'muxed_contract',
+});
+
+/** Stable reasons a string is not a valid multiplexed address. */
+const MUXED_ADDRESS_INVALID_REASONS = Object.freeze({
+  NOT_A_STRING: 'not_a_string',
+  NOT_MUXED: 'not_a_muxed_address',
+  WRONG_LENGTH: 'wrong_length',
+  INVALID_CHARACTERS: 'invalid_characters',
+  INVALID_ENCODING: 'invalid_encoding',
+  INVALID_VERSION_BYTE: 'invalid_version_byte',
+  INVALID_CHECKSUM: 'invalid_checksum',
+});
+
+const MUXED_STRKEY_LENGTH = 69;
+const MUXED_BINARY_LENGTH = 43; // version byte + 32 + 8 + 2
+const VERSION_BYTE_MUXED_ACCOUNT = 12 << 3; // 0x60, 'M'
+const VERSION_BYTE_MUXED_CONTRACT = 22 << 3; // 0xb0, 'W'
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+/**
+ * RFC 4648 base32 without padding, strict: 69 characters decode to 345 bits,
+ * of which 344 are the 43 bytes. The one left over must be zero, or two
+ * different strings would name the same address (SEP-23: "unused bits of the
+ * last symbol must be zero"). Returns null for anything else.
+ *
+ * @param {string} text - Exactly 69 characters of the base32 alphabet.
+ * @returns {Buffer|null} 43 bytes, or null.
+ */
+const decodeMuxedBase32 = (text) => {
+  const out = Buffer.alloc(MUXED_BINARY_LENGTH);
+  let bits = 0;
+  let acc = 0;
+  let offset = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const value = BASE32_ALPHABET.indexOf(text[i]);
+    if (value === -1) return null;
+    acc = (acc << 5) | value;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      if (offset >= MUXED_BINARY_LENGTH) return null;
+      out[offset] = (acc >>> bits) & 0xff;
+      offset += 1;
+      acc &= (1 << bits) - 1;
+    }
+  }
+  if (offset !== MUXED_BINARY_LENGTH || acc !== 0) return null;
+  return out;
+};
+
+/** CRC16-XModem (polynomial x^16 + x^12 + x^5 + 1), as SEP-23 specifies. */
+const crc16Xmodem = (bytes) => {
+  let crc = 0;
+  for (const byte of bytes) {
+    crc ^= byte << 8;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+    }
+  }
+  return crc;
+};
+
+const notMuxed = (reason) => ({ valid: false, type: null, reason });
+
+/**
+ * Say what kind of multiplexed address a string is, or why it is not one.
+ *
+ * Never throws, whatever it is given: this runs on user-typed destinations.
+ *
+ * @param {unknown} address - The candidate address.
+ * @returns {{ valid: true, type: 'muxed_account', address: string, baseAccount: string, muxedId: string }
+ *   | { valid: true, type: 'muxed_contract', address: string, contractId: string, muxedId: string }
+ *   | { valid: false, type: 'muxed_account'|'muxed_contract'|null, reason: string }}
+ *   For a valid address: its type tag, the address it multiplexes (`G...` or
+ *   `C...`) and the 64-bit id as a decimal string. For an invalid one: the
+ *   reason, and the type its first letter claims when that is `M` or `W`.
+ */
+const classifyMuxedAddress = (address) => {
+  if (typeof address !== 'string') return notMuxed(MUXED_ADDRESS_INVALID_REASONS.NOT_A_STRING);
+
+  const claimed = address[0] === 'M'
+    ? MUXED_ADDRESS_TYPES.MUXED_ACCOUNT
+    : address[0] === 'W'
+      ? MUXED_ADDRESS_TYPES.MUXED_CONTRACT
+      : null;
+  // G..., C..., a federation address, an empty string: not a multiplexed address at all.
+  if (claimed === null) return notMuxed(MUXED_ADDRESS_INVALID_REASONS.NOT_MUXED);
+
+  const invalid = (reason) => ({ valid: false, type: claimed, reason });
+
+  if (address.length !== MUXED_STRKEY_LENGTH) return invalid(MUXED_ADDRESS_INVALID_REASONS.WRONG_LENGTH);
+  // Upper case only: strkeys are case sensitive, and "=" padding is not allowed.
+  if (!/^[A-Z2-7]+$/.test(address)) return invalid(MUXED_ADDRESS_INVALID_REASONS.INVALID_CHARACTERS);
+
+  const bytes = decodeMuxedBase32(address);
+  if (bytes === null) return invalid(MUXED_ADDRESS_INVALID_REASONS.INVALID_ENCODING);
+
+  // The whole byte, not just its top five bits: the low three select the
+  // algorithm, and only 0 is defined. "M4..." and "W4..." are not addresses.
+  const expectedVersion = claimed === MUXED_ADDRESS_TYPES.MUXED_ACCOUNT
+    ? VERSION_BYTE_MUXED_ACCOUNT
+    : VERSION_BYTE_MUXED_CONTRACT;
+  if (bytes[0] !== expectedVersion) return invalid(MUXED_ADDRESS_INVALID_REASONS.INVALID_VERSION_BYTE);
+
+  // The checksum is stored low byte first.
+  const body = bytes.subarray(0, MUXED_BINARY_LENGTH - 2);
+  const stored = bytes[MUXED_BINARY_LENGTH - 2] | (bytes[MUXED_BINARY_LENGTH - 1] << 8);
+  if (crc16Xmodem(body) !== stored) return invalid(MUXED_ADDRESS_INVALID_REASONS.INVALID_CHECKSUM);
+
+  const key = Buffer.from(bytes.subarray(1, 33));
+  // A BigInt, never a Number: the id is a uint64 (see the note at the top of this file).
+  const muxedId = bytes.readBigUInt64BE(33).toString();
+
+  if (claimed === MUXED_ADDRESS_TYPES.MUXED_ACCOUNT) {
+    return {
+      valid: true,
+      type: MUXED_ADDRESS_TYPES.MUXED_ACCOUNT,
+      address,
+      baseAccount: StellarSdk.StrKey.encodeEd25519PublicKey(key),
+      muxedId,
+    };
+  }
+  return {
+    valid: true,
+    type: MUXED_ADDRESS_TYPES.MUXED_CONTRACT,
+    address,
+    contractId: StellarSdk.StrKey.encodeContract(key),
+    muxedId,
+  };
+};
+
+/** True only for a valid `M...` muxed account address. */
+const isMuxedAccountAddress = (address) => {
+  const result = classifyMuxedAddress(address);
+  return result.valid && result.type === MUXED_ADDRESS_TYPES.MUXED_ACCOUNT;
+};
+
+/** True only for a valid `W...` muxed contract address (CAP-0084). */
+const isMuxedContractAddress = (address) => {
+  const result = classifyMuxedAddress(address);
+  return result.valid && result.type === MUXED_ADDRESS_TYPES.MUXED_CONTRACT;
+};
+
 /**
  * Assign (or look up) a virtual sub-wallet for a user on a wallet's account.
  *
@@ -573,6 +744,11 @@ module.exports = {
   normalizeMuxedId,
   encodeMuxedAddress,
   decodeMuxedAddress,
+  MUXED_ADDRESS_TYPES,
+  MUXED_ADDRESS_INVALID_REASONS,
+  classifyMuxedAddress,
+  isMuxedAccountAddress,
+  isMuxedContractAddress,
   assignSubAccount,
   resolveSubAccount,
   describeIncomingPayment,

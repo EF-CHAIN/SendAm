@@ -23,6 +23,7 @@ const { screenPaymentParties } = require('../compliance/sanctionsScreening');
 const { enforceVelocityLimit, releaseVelocityReservation } = require('../compliance/velocityLimits');
 const crypto = require('crypto');
 const logger = require('../utils/logger');
+const { notifyTransactionCreated } = require('../realtime/transactionFeed');
 
 const RAIL = 'stellar';
 const NATIVE_ASSET = 'XLM';
@@ -322,6 +323,8 @@ const executePayment = async ({
     throw error;
   }
   const { quote, transaction, created } = coreResult;
+  // Live admin feed (#1284): announced once the create has committed.
+  if (created) notifyTransactionCreated(transaction);
 
   if (!created) {
     await releaseVelocityReservation(velocityReservation).catch((releaseError) => {
@@ -520,6 +523,7 @@ const executeRefund = async ({ transactionId, reason, amount, adminId }) => {
       },
     },
   });
+  notifyTransactionCreated(refundTx);
 
   try {
     const submission = await stellarAdapter.submitPayment({

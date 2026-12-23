@@ -852,6 +852,121 @@
         }
       }
     },
+    "/api/sim/voice": {
+      "post": {
+        "tags": [
+          "Simulator"
+        ],
+        "summary": "Send a voice note to the chat simulator",
+        "x-feature-flag": "ENABLE_CHAT_SIM",
+        "description": "Unauthenticated dev simulator harness. Runs a simulator-supplied transcript through the voice pipeline (VoiceCommand record with metadata.source = 'sim', confidence guard, readback, assistant). Media download and speaker verification are skipped. An empty transcript returns the retry prompt.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "phoneNumber",
+                  "transcript"
+                ],
+                "properties": {
+                  "phoneNumber": {
+                    "type": "string",
+                    "example": "+2348012345678"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "transcript": {
+                    "type": "string",
+                    "example": "Send 20 USDC to +2348000000002"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Simulator replies for the voice note",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "replies": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "messages": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "text": {
+                            "type": "string"
+                          },
+                          "interactive": {
+                            "type": "object"
+                          }
+                        }
+                      }
+                    },
+                    "voice": {
+                      "type": "object",
+                      "properties": {
+                        "voiceCommandId": {
+                          "type": "string"
+                        },
+                        "source": {
+                          "type": "string",
+                          "enum": [
+                            "sim"
+                          ]
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "transcribed",
+                            "low_confidence"
+                          ]
+                        },
+                        "transcript": {
+                          "type": "string"
+                        },
+                        "skipped": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "enum": [
+                              "media_download",
+                              "speaker_verification"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/invitations/accept": {
       "post": {
         "tags": [
@@ -1393,6 +1508,89 @@
               "application/json": {
                 "schema": {
                   "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation or request error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "phone",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-feature-flag": "ENABLE_CHAT_SIM"
+      }
+    },
+    "/api/sim/transfers/{phone}": {
+      "get": {
+        "tags": [
+          "Simulator"
+        ],
+        "summary": "GET /api/sim/transfers/{phone}",
+        "description": "The latest transfers (up to 10, newest first) for a phone, so chat-sim can show a transfer's real status. An unknown phone returns an empty list.",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "transfers": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "receiptId": {
+                            "type": "string"
+                          },
+                          "amount": {
+                            "type": "string"
+                          },
+                          "asset": {
+                            "type": "string"
+                          },
+                          "status": {
+                            "type": "string"
+                          },
+                          "txHash": {
+                            "type": "string",
+                            "nullable": true
+                          },
+                          "explorerUrl": {
+                            "type": "string",
+                            "nullable": true
+                          },
+                          "createdAt": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "updatedAt": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
