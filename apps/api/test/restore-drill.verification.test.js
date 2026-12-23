@@ -6,7 +6,6 @@ const assert = require('node:assert/strict');
 const {
   verifyLedgerBalance,
   buildDrillReport,
-  runRestoreDrill,
 } = require('../scripts/verify-restore-drill');
 
 test('buildDrillReport returns structured JSON metrics summary', () => {
