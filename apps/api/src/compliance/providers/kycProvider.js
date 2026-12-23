@@ -96,6 +96,11 @@ const audit = (action, user, metadata) => writeAuditLog({
 
 const recordAttempt = (data) => prisma.kycVerification.create({ data });
 
+const isSmileIdConfigured = () => {
+  const smile = config.compliance?.smileId;
+  return Boolean(smile?.partnerId && smile?.apiKey && smile?.callbackUrl);
+};
+
 const runSmileIdVerification = async ({
   user, idType, idNumber, idHash, idLast4, firstName, lastName, dob, profile,
   idempotencyKey = null, usedFallback = false, deps = {},
@@ -105,6 +110,7 @@ const runSmileIdVerification = async ({
   const pending = await startFn({
     user,
     idempotencyKey,
+    allowFallback: usedFallback,
     applicant: { country: 'NG', idType, idNumber, firstName, lastName, dob: normalizeDob(dob) },
   });
   await recordFn({
@@ -222,7 +228,8 @@ const runDojahVerification = async ({
 
 /**
  * Verify Nigerian BVN/NIN with automatic SmileID <-> Dojah circuit-breaker failover (#1150).
- * Preserves idempotencyKey and actual executing vendor attribution on KycVerification records.
+ * Enforces input validation, daily attempt limits, and duplicate-ID checks before routing,
+ * and preserves idempotencyKey and executing vendor attribution on KycVerification records.
  */
 const verifyBvnNinWithFailover = async (
   { user, idType: rawType, idNumber: rawNumber, firstName, lastName, dob, idempotencyKey = null },
@@ -232,121 +239,95 @@ const verifyBvnNinWithFailover = async (
   const idHash = hashIdNumber(idType, idNumber, deps.hashSecret);
   const idLast4 = idNumber.slice(-4);
   const getProfileFn = deps.getOrCreateKycProfile || getOrCreateKycProfile;
+  const recordFn = deps.recordAttempt || recordAttempt;
+  const auditFn = deps.audit || audit;
+  const countAttemptsFn = deps.countRecentAttempts || ((userId, since) => prisma.kycVerification.count({
+    where: { userId, createdAt: { gte: since } },
+  }));
+  const findLinkedFn = deps.findLinkedVerification || ((hash, userId) => prisma.kycVerification.findFirst({
+    where: { idHash: hash, status: 'verified', userId: { not: userId } },
+    select: { id: true },
+  }));
+
   const profile = await getProfileFn(user);
 
   if (profile.status === KYC_STATUSES.APPROVED && profile.tier >= 1) {
     return { status: 'already_verified', tier: profile.tier, provider: null, usedFallback: false, idempotencyKey };
   }
 
+  const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const attempts = await countAttemptsFn(user.id, since);
+  if (attempts >= MAX_ATTEMPTS_PER_DAY) {
+    throw kycError('Too many verification attempts. Please try again tomorrow.', 429, 'KYC_TOO_MANY_ATTEMPTS');
+  }
+
   const router = deps.failoverRouter || defaultKycFailoverRouter;
-  const primaryProvider = deps.primaryProvider || config.compliance.provider || 'smileid';
+  const primaryProvider = String(deps.primaryProvider || config.compliance.provider || 'smileid').trim().toLowerCase();
   const effectiveKey = idempotencyKey || `kyc:${user.id}:${idType}:${idHash.slice(0, 16)}`;
+
+  const linkedElsewhere = await findLinkedFn(idHash, user.id);
+  if (linkedElsewhere) {
+    await recordFn({
+      userId: user.id,
+      provider: primaryProvider,
+      idType,
+      idHash,
+      idLast4,
+      status: 'rejected',
+      failureReason: 'id_linked_to_another_account',
+      metadata: { idempotencyKey: effectiveKey },
+    });
+    await auditFn('kyc.verification.rejected', user, {
+      provider: primaryProvider,
+      idType,
+      idLast4,
+      reason: 'id_linked_to_another_account',
+    });
+    return {
+      status: 'rejected',
+      tier: profile.tier,
+      reason: 'id_linked_to_another_account',
+      provider: primaryProvider,
+      usedFallback: false,
+      idempotencyKey: effectiveKey,
+    };
+  }
+
+  const handlers = {};
+  if (primaryProvider === 'smileid' || Boolean(deps.startKycVerification) || isSmileIdConfigured()) {
+    handlers.smileid = ({ usedFallback }) => runSmileIdVerification({
+      user, idType, idNumber, idHash, idLast4, firstName, lastName, dob, profile,
+      idempotencyKey: effectiveKey, usedFallback, deps,
+    });
+  }
+  if (primaryProvider === 'dojah' || Boolean(deps.dojahLookup || deps.httpGet) || dojah.isConfigured()) {
+    handlers.dojah = ({ usedFallback }) => runDojahVerification({
+      user, idType, idNumber, idHash, idLast4, firstName, lastName, dob, profile,
+      idempotencyKey: effectiveKey, usedFallback, deps,
+    });
+  }
 
   const execution = await router.executeWithFailover({
     primaryProvider,
     idempotencyKey: effectiveKey,
     isFailoverEligible: (err) => !(err instanceof dojah.IdentityNotFoundError) && err?.statusCode !== 400,
-    handlers: {
-      smileid: ({ usedFallback }) => runSmileIdVerification({
-        user, idType, idNumber, idHash, idLast4, firstName, lastName, dob, profile,
-        idempotencyKey: effectiveKey, usedFallback, deps,
-      }),
-      dojah: ({ usedFallback }) => runDojahVerification({
-        user, idType, idNumber, idHash, idLast4, firstName, lastName, dob, profile,
-        idempotencyKey: effectiveKey, usedFallback, deps,
-      }),
-    },
+    handlers,
   });
 
   return execution.result;
 };
 
 /**
+ * Verify Nigerian BVN/NIN transparently through the multi-provider failover
+ * router while preserving all guards and the existing response shape (#982, #1150).
+ *
  * @returns {Promise<{status: 'verified'|'rejected'|'pending'|'already_verified', tier: number, reason?: string}>}
  */
-const verifyBvnNin = async ({ user, idType: rawType, idNumber: rawNumber, firstName, lastName, dob }, deps = {}) => {
-  const { idType, idNumber } = validateRequest({ idType: rawType, idNumber: rawNumber, firstName, lastName, dob });
-  const idHash = hashIdNumber(idType, idNumber, deps.hashSecret);
-  const idLast4 = idNumber.slice(-4);
-  const profile = await getOrCreateKycProfile(user);
-
-  if (profile.status === KYC_STATUSES.APPROVED && profile.tier >= 1) {
-    return { status: 'already_verified', tier: profile.tier };
-  }
-
-  const provider = config.compliance.provider;
-  if (provider !== 'dojah') {
-    // Smile ID: asynchronous job; the existing signed callback decides.
-    const pending = await startKycVerification({
-      user,
-      applicant: { country: 'NG', idType, idNumber, firstName, lastName, dob: normalizeDob(dob) },
-    });
-    await recordAttempt({
-      userId: user.id, provider: 'smileid', idType, idHash, idLast4,
-      status: 'pending', providerReference: pending?.providerReference || null,
-    });
-    return { status: 'pending', tier: profile.tier };
-  }
-
-  const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
-  const attempts = await prisma.kycVerification.count({ where: { userId: user.id, createdAt: { gte: since } } });
-  if (attempts >= MAX_ATTEMPTS_PER_DAY) {
-    throw kycError('Too many verification attempts. Please try again tomorrow.', 429, 'KYC_TOO_MANY_ATTEMPTS');
-  }
-
-  const linkedElsewhere = await prisma.kycVerification.findFirst({
-    where: { idHash, status: 'verified', userId: { not: user.id } },
-    select: { id: true },
-  });
-  if (linkedElsewhere) {
-    await recordAttempt({ userId: user.id, provider, idType, idHash, idLast4, status: 'rejected', failureReason: 'id_linked_to_another_account' });
-    await audit('kyc.verification.rejected', user, { provider, idType, idLast4, reason: 'id_linked_to_another_account' });
-    return { status: 'rejected', tier: profile.tier, reason: 'id_linked_to_another_account' };
-  }
-
-  let record;
-  try {
-    record = await dojah.lookupIdentity({ idType, idNumber }, { httpGet: deps.httpGet });
-  } catch (error) {
-    if (error instanceof dojah.IdentityNotFoundError) {
-      await recordAttempt({ userId: user.id, provider, idType, idHash, idLast4, status: 'rejected', failureReason: 'id_not_found' });
-      await audit('kyc.verification.rejected', user, { provider, idType, idLast4, reason: 'id_not_found' });
-      return { status: 'rejected', tier: profile.tier, reason: 'id_not_found' };
-    }
-    // Provider/transport failure: retryable, not a rejection of the user.
-    logger.error('kyc_bvn_nin_lookup_failed', { userId: user.id, idType, message: error.message });
-    throw kycError('Identity verification is temporarily unavailable. Please try again shortly.', error.statusCode === 503 ? 503 : 502, 'KYC_PROVIDER_UNAVAILABLE');
-  }
-
-  const match = matchIdentity({ firstName, lastName, dob }, record);
-  const matchSummary = { firstName: match.firstName, lastName: match.lastName, dob: match.dob };
-
-  if (!match.matched) {
-    await recordAttempt({
-      userId: user.id, provider, idType, idHash, idLast4, status: 'rejected',
-      providerReference: record.reference, failureReason: 'details_mismatch', metadata: { match: matchSummary },
-    });
-    await audit('kyc.verification.rejected', user, { provider, idType, idLast4, reason: 'details_mismatch', match: matchSummary });
-    return { status: 'rejected', tier: profile.tier, reason: 'details_mismatch' };
-  }
-
-  await recordAttempt({
-    userId: user.id, provider, idType, idHash, idLast4, status: 'verified',
-    providerReference: record.reference, verifiedAt: new Date(), metadata: { match: matchSummary },
-  });
-  const tier = Math.max(1, profile.tier || 0);
-  await syncKycAndRiskState({
-    userId: user.id,
-    tier,
-    status: KYC_STATUSES.APPROVED,
-    deniedReason: null,
-    metadata: { ...(profile.metadata || {}), tier1Verification: { provider, idType, idLast4, verifiedAt: new Date().toISOString() } },
-    actorType: 'provider',
-    actorId: provider,
-  });
-  await audit('kyc.verification.approved', user, { provider, idType, idLast4, tier });
-  logger.info('kyc_bvn_nin_verified', { userId: user.id, idType, provider });
-  return { status: 'verified', tier };
+const verifyBvnNin = async (input, deps = {}) => {
+  const outcome = await verifyBvnNinWithFailover(input, deps);
+  const response = { status: outcome.status, tier: outcome.tier };
+  if (outcome.reason !== undefined) response.reason = outcome.reason;
+  return response;
 };
 
 module.exports = {
