@@ -4,8 +4,6 @@ const assert = require('node:assert/strict');
 process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
 
 const { t, SUPPORTED_LOCALES } = require('../src/i18n/messages');
-const { formatDateByLocale, formatAmountByLocale } = require('../src/i18n/formatters');
-const { t } = require('../src/i18n/messages');
 const { formatDateByLocale, formatAmountByLocale, getTimeZoneForPhone } = require('../src/i18n/formatters');
 
 test('t returns correct translations and replaces template params', () => {
@@ -59,7 +57,6 @@ test('formatDateByLocale produces localized date string', () => {
   assert.equal(typeof enFormatted, 'string');
   assert.equal(typeof frFormatted, 'string');
 });
-});
 
 test('getTimeZoneForPhone maps corridor countries and falls back to UTC', () => {
   assert.equal(getTimeZoneForPhone('+2348012345678'), 'Africa/Lagos');
@@ -70,7 +67,7 @@ test('getTimeZoneForPhone maps corridor countries and falls back to UTC', () => 
 });
 
 // #1316: deposit and SEP-24 anchor status alerts.
-const { catalog, SUPPORTED_LOCALES } = require('../src/i18n/messages');
+const { catalog } = require('../src/i18n/messages');
 
 const BACKGROUND_ALERT_KEYS = [
   'deposit_received',

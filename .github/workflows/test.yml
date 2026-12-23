@@ -226,7 +226,8 @@ jobs:
     env:
       DATABASE_URL: postgresql://sendam:sendam@localhost:5432/sendam
       ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-      JWT_SECRET: e2e-test-jwt-secret-change-me
+      JWT_SECRET: e2e-test-jwt-secret-not-used-outside-ci
+      ENABLE_WALLET_REST_API: 'false'
       ADMIN_BOOTSTRAP_EMAIL: admin@sendam.local
       ADMIN_PASSWORD: BootstrapPass123!
       CORS_ORIGINS: http://localhost:5174
