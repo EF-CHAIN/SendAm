@@ -36,7 +36,6 @@ const withServerTimeout = (promise, timeoutMs, serverId) => {
     const timer = setTimeout(() => {
       reject(createTimeoutError(serverId, limit));
     }, limit);
-    if (typeof timer.unref === 'function') timer.unref();
 
     Promise.resolve(promise).then(
       (value) => {

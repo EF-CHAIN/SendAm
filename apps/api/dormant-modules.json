@@ -77,11 +77,6 @@
       "tracking": "#1315"
     },
     {
-      "path": "payment/doubleEntryLedger.js",
-      "reason": "Not reached from any API or worker entry point; only its tests require it (test/doubleEntryLedger.test.js).",
-      "tracking": "#1315"
-    },
-    {
       "path": "payment/reconciliation.controller.js",
       "reason": "Not reached from any API or worker entry point; nothing requires it, not even a test.",
       "tracking": "#1315"
