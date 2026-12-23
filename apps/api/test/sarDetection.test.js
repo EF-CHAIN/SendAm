@@ -104,6 +104,73 @@ describe('SAR Automated Detection (#986)', () => {
       const res = sar.detectStructuring({ transactions: txs });
       assert.equal(res.isSuspicious, false);
     });
+
+    test('flags configurable structuring with 3+ transactions within 30 minutes exceeding $5k', () => {
+      const txs = [
+        { id: 't1', amount: '2000.00', asset: 'USDC', status: 'completed', createdAt: new Date(NOW - 10 * 60 * 1000) },
+        { id: 't2', amount: '2000.00', asset: 'USDC', status: 'completed', createdAt: new Date(NOW - 5 * 60 * 1000) },
+        { id: 't3', amount: '2000.00', asset: 'USDC', status: 'completed', createdAt: new Date(NOW) },
+      ];
+      const res = sar.detectStructuring({
+        transactions: txs,
+        structuringCount: 3,
+        structuringWindowMinutes: 30,
+        structuringSumThreshold: 5000,
+      });
+      assert.equal(res.isSuspicious, true);
+      assert.equal(res.rule, sar.RULES.CONFIGURABLE_STRUCTURING);
+      assert.equal(res.suspiciousTransactions.length, 3);
+      assert.equal(res.totalAmountUsd, '6000.00');
+    });
+
+    test('does not flag insufficient transactions for configurable structuring', () => {
+      const txs = [
+        { id: 't1', amount: '2000.00', asset: 'USDC', status: 'completed', createdAt: new Date(NOW - 10 * 60 * 1000) },
+        { id: 't2', amount: '2000.00', asset: 'USDC', status: 'completed', createdAt: new Date(NOW - 5 * 60 * 1000) },
+      ];
+      const res = sar.detectStructuring({
+        transactions: txs,
+        structuringCount: 3,
+        structuringWindowMinutes: 30,
+        structuringSumThreshold: 5000,
+      });
+      assert.equal(res.isSuspicious, false);
+    });
+
+    test('flags rapid fan-out with 5+ unique recipients in 60 minutes', () => {
+      const txs = [
+        { id: 't1', amount: '1000.00', asset: 'USDC', status: 'completed', createdAt: new Date(NOW - 5 * 60 * 1000), recipient: 'user-a' },
+        { id: 't2', amount: '1500.00', asset: 'USDC', status: 'completed', createdAt: new Date(NOW - 4 * 60 * 1000), recipient: 'user-b' },
+        { id: 't3', amount: '500.00', asset: 'USDC', status: 'completed', createdAt: new Date(NOW - 3 * 60 * 1000), recipient: 'user-c' },
+        { id: 't4', amount: '2000.00', asset: 'USDC', status: 'completed', createdAt: new Date(NOW - 2 * 60 * 1000), recipient: 'user-d' },
+        { id: 't5', amount: '1000.00', asset: 'USDC', status: 'completed', createdAt: new Date(NOW - 1 * 60 * 1000), recipient: 'user-e' },
+      ];
+      const res = sar.detectStructuring({
+        transactions: txs,
+        fanOutRecipientThreshold: 5,
+        fanOutWindowMinutes: 60,
+      });
+      assert.equal(res.isSuspicious, true);
+      assert.equal(res.rule, sar.RULES.RAPID_FAN_OUT);
+      assert.equal(res.suspiciousTransactions.length, 5);
+    });
+
+    test('does not flag insufficient recipients for rapid fan-out', () => {
+      const txs = [
+        { id: 't1', amount: '1000.00', asset: 'USDC', status: 'completed', createdAt: new Date(NOW - 5 * 60 * 1000), recipient: 'user-a' },
+        { id: 't2', amount: '1500.00', asset: 'USDC', status: 'completed', createdAt: new Date(NOW - 4 * 60 * 1000), recipient: 'user-b' },
+        { id: 't3', amount: '500.00', asset: 'USDC', status: 'completed', createdAt: new Date(NOW - 3 * 60 * 1000), recipient: 'user-c' },
+        { id: 't4', amount: '2000.00', asset: 'USDC', status: 'completed', createdAt: new Date(NOW - 2 * 60 * 1000), recipient: 'user-d' },
+      ];
+      const res = sar.detectStructuring({
+        transactions: txs,
+        fanOutRecipientThreshold: 5,
+        fanOutWindowMinutes: 60,
+        structuringCount: 10,
+        structuringSumThreshold: 10000,
+      });
+      assert.equal(res.isSuspicious, false);
+    });
   });
 
   describe('analyzeUserTransfers and database queries', () => {

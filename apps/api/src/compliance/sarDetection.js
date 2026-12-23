@@ -22,11 +22,22 @@ const STRUCTURING_UPPER_BOUND_USD = 9999.99;
 const DEFAULT_WINDOW_DAYS = 7;
 const DEFAULT_WINDOW_MS = DEFAULT_WINDOW_DAYS * 24 * 60 * 60 * 1000;
 
+// Configurable structuring defaults: N sends within M minutes summing > threshold
+const DEFAULT_STRUCTURING_COUNT = 3;
+const DEFAULT_STRUCTURING_WINDOW_MINUTES = 30;
+const DEFAULT_STRUCTURING_SUM_THRESHOLD = 5000.00;
+
+// Rapid fan-out defaults: unique recipients > K in 1 hour
+const DEFAULT_FAN_OUT_RECIPIENT_THRESHOLD = 5;
+const DEFAULT_FAN_OUT_WINDOW_MINUTES = 60;
+
 // Detection Rule IDs
 const RULES = Object.freeze({
   NEAR_THRESHOLD_STRUCTURING: 'RULE_NEAR_THRESHOLD_STRUCTURING',
   RAPID_SUB_THRESHOLD_AGGREGATE: 'RULE_RAPID_SUB_THRESHOLD_AGGREGATE',
   MULTIPLE_BURST_STRUCTURING: 'RULE_MULTIPLE_BURST_STRUCTURING',
+  CONFIGURABLE_STRUCTURING: 'RULE_CONFIGURABLE_STRUCTURING',
+  RAPID_FAN_OUT: 'RULE_RAPID_FAN_OUT',
 });
 
 /**
@@ -63,6 +74,13 @@ const detectStructuring = ({
   reportingThreshold = REPORTING_THRESHOLD_USD,
   lowerBound = STRUCTURING_LOWER_BOUND_USD,
   upperBound = STRUCTURING_UPPER_BOUND_USD,
+  // Configurable structuring parameters
+  structuringCount = DEFAULT_STRUCTURING_COUNT,
+  structuringWindowMinutes = DEFAULT_STRUCTURING_WINDOW_MINUTES,
+  structuringSumThreshold = DEFAULT_STRUCTURING_SUM_THRESHOLD,
+  // Rapid fan-out parameters
+  fanOutRecipientThreshold = DEFAULT_FAN_OUT_RECIPIENT_THRESHOLD,
+  fanOutWindowMinutes = DEFAULT_FAN_OUT_WINDOW_MINUTES,
 } = {}) => {
   if (!Array.isArray(transactions) || transactions.length === 0) {
     return {
@@ -159,6 +177,67 @@ const detectStructuring = ({
     }
   }
 
+  // Rule 5: Rapid fan-out — unique recipients > K in 1 hour
+  const fanOutWindowMs = fanOutWindowMinutes * 60 * 1000;
+  for (let i = 0; i < sortedTxs.length; i++) {
+    const windowStart = new Date(sortedTxs[i].createdAt).getTime();
+    const windowTxs = sortedTxs.filter(
+      (t) => (new Date(t.createdAt).getTime() - windowStart) <= fanOutWindowMs
+    );
+
+    const uniqueRecipients = new Set();
+    for (const tx of windowTxs) {
+      const recipient = tx.recipientId || tx.recipient || tx.destination || tx.to;
+      if (recipient) uniqueRecipients.add(String(recipient));
+    }
+
+    if (uniqueRecipients.size >= fanOutRecipientThreshold) {
+      const windowTotal = windowTxs.reduce((sum, t) => sum + t.amountUsd, 0);
+      const reasons = [
+        `Detected ${uniqueRecipients.size} unique recipients within ${fanOutWindowMinutes} minutes (threshold: ${fanOutRecipientThreshold})`,
+        `Rapid fan-out: ${uniqueRecipients.size} unique recipients in ${fanOutWindowMinutes} minutes`,
+      ];
+      const narrative = `Automated SAR Detection Flag: Rapid fan-out identified under Rule ${RULES.RAPID_FAN_OUT}. ` +
+        `User sent to ${uniqueRecipients.size} unique recipients within ${fanOutWindowMinutes} minutes, ` +
+        `exceeding the ${fanOutRecipientThreshold} recipient threshold.`;
+      return {
+        isSuspicious: true,
+        rule: RULES.RAPID_FAN_OUT,
+        reasons,
+        suspiciousTransactions: windowTxs,
+        totalAmountUsd: windowTotal.toFixed(2),
+        narrative,
+      };
+    }
+  }
+
+  // Rule 4: Configurable structuring — N sends within M minutes summing > threshold
+  const structuringWindowMs = structuringWindowMinutes * 60 * 1000;
+  for (let i = 0; i < sortedTxs.length; i++) {
+    const windowStart = new Date(sortedTxs[i].createdAt).getTime();
+    const windowTxs = sortedTxs.filter(
+      (t) => (new Date(t.createdAt).getTime() - windowStart) <= structuringWindowMs
+    );
+    const windowTotal = windowTxs.reduce((sum, t) => sum + t.amountUsd, 0);
+    if (windowTxs.length >= structuringCount && windowTotal >= structuringSumThreshold) {
+      const reasons = [
+        `Detected ${windowTxs.length} transactions within ${structuringWindowMinutes} minutes summing to $${windowTotal.toFixed(2)} (threshold: $${structuringSumThreshold.toFixed(2)})`,
+        `Configurable structuring: ${structuringCount}+ sends within ${structuringWindowMinutes} minutes exceeding $${structuringSumThreshold.toFixed(2)}`,
+      ];
+      const narrative = `Automated SAR Detection Flag: Configurable structuring identified under Rule ${RULES.CONFIGURABLE_STRUCTURING}. ` +
+        `User executed ${windowTxs.length} transactions totaling $${windowTotal.toFixed(2)} within ${structuringWindowMinutes} minutes, ` +
+        `exceeding the $${structuringSumThreshold.toFixed(2)} threshold.`;
+      return {
+        isSuspicious: true,
+        rule: RULES.CONFIGURABLE_STRUCTURING,
+        reasons,
+        suspiciousTransactions: windowTxs,
+        totalAmountUsd: windowTotal.toFixed(2),
+        narrative,
+      };
+    }
+  }
+
   return {
     isSuspicious: false,
     rule: null,
@@ -177,6 +256,13 @@ const analyzeUserTransfers = async ({
   now = new Date(),
   windowDays = DEFAULT_WINDOW_DAYS,
   prismaClient = prisma,
+  // Configurable structuring parameters
+  structuringCount = DEFAULT_STRUCTURING_COUNT,
+  structuringWindowMinutes = DEFAULT_STRUCTURING_WINDOW_MINUTES,
+  structuringSumThreshold = DEFAULT_STRUCTURING_SUM_THRESHOLD,
+  // Rapid fan-out parameters
+  fanOutRecipientThreshold = DEFAULT_FAN_OUT_RECIPIENT_THRESHOLD,
+  fanOutWindowMinutes = DEFAULT_FAN_OUT_WINDOW_MINUTES,
 } = {}) => {
   const windowStart = new Date(now.getTime() - windowDays * 24 * 60 * 60 * 1000);
 
@@ -189,7 +275,15 @@ const analyzeUserTransfers = async ({
     orderBy: { createdAt: 'desc' },
   });
 
-  return detectStructuring({ transactions, windowDays });
+  return detectStructuring({
+    transactions,
+    windowDays,
+    structuringCount,
+    structuringWindowMinutes,
+    structuringSumThreshold,
+    fanOutRecipientThreshold,
+    fanOutWindowMinutes,
+  });
 };
 
 /**
@@ -301,12 +395,24 @@ const evaluateAndReportSar = async ({
   transaction: _transaction,
   now = new Date(),
   prismaClient = prisma,
+  // Configurable structuring parameters
+  structuringCount = DEFAULT_STRUCTURING_COUNT,
+  structuringWindowMinutes = DEFAULT_STRUCTURING_WINDOW_MINUTES,
+  structuringSumThreshold = DEFAULT_STRUCTURING_SUM_THRESHOLD,
+  // Rapid fan-out parameters
+  fanOutRecipientThreshold = DEFAULT_FAN_OUT_RECIPIENT_THRESHOLD,
+  fanOutWindowMinutes = DEFAULT_FAN_OUT_WINDOW_MINUTES,
 } = {}) => {
   try {
     const detectionResult = await analyzeUserTransfers({
       userId,
       now,
       prismaClient,
+      structuringCount,
+      structuringWindowMinutes,
+      structuringSumThreshold,
+      fanOutRecipientThreshold,
+      fanOutWindowMinutes,
     });
 
     if (detectionResult.isSuspicious) {
@@ -331,6 +437,11 @@ module.exports = {
   STRUCTURING_UPPER_BOUND_USD,
   DEFAULT_WINDOW_DAYS,
   DEFAULT_WINDOW_MS,
+  DEFAULT_STRUCTURING_COUNT,
+  DEFAULT_STRUCTURING_WINDOW_MINUTES,
+  DEFAULT_STRUCTURING_SUM_THRESHOLD,
+  DEFAULT_FAN_OUT_RECIPIENT_THRESHOLD,
+  DEFAULT_FAN_OUT_WINDOW_MINUTES,
   RULES,
   toUsdNumber,
   detectStructuring,
