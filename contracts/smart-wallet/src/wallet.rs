@@ -12,6 +12,24 @@ pub const SPEND_WINDOW_SECS: u64 = 86_400;
 const PERSISTENT_TTL_THRESHOLD: u32 = 17_280; // about one day of ledgers
 const PERSISTENT_TTL_EXTEND_TO: u32 = 518_400; // about thirty days
 
+/// When an entry's remaining TTL falls below this many ledgers (about one day), the next write
+/// extends it.
+pub const INSTANCE_LIFETIME_THRESHOLD: u32 = 17_280;
+/// What the instance TTL is extended to: about thirty days of ledgers.
+pub const INSTANCE_BUMP_AMOUNT: u32 = 518_400;
+/// The same pair for persistent entries.
+pub const PERSISTENT_LIFETIME_THRESHOLD: u32 = 17_280;
+pub const PERSISTENT_BUMP_AMOUNT: u32 = 518_400;
+
+/// Keep the contract instance, and with it the signer set and the nonce, from being archived.
+/// Called on every write: a wallet in use never runs out, and one that sat idle is extended
+/// by the first call that changes it.
+pub fn bump_instance_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+}
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -301,6 +319,7 @@ impl SmartWalletContract {
             .instance()
             .set(&WalletDataKey::Signers, &signers);
         env.storage().instance().set(&WalletDataKey::Nonce, &0u64);
+        bump_instance_ttl(&env);
 
         WalletInitializedEvent {
             signer: initial_signer,
@@ -330,6 +349,8 @@ impl SmartWalletContract {
         env.storage()
             .instance()
             .set(&WalletDataKey::Signers, &signers);
+
+        bump_instance_ttl(&env);
 
         SignerAddedEvent { signer }.publish(&env);
         Ok(())
@@ -373,6 +394,8 @@ impl SmartWalletContract {
         env.storage()
             .instance()
             .set(&WalletDataKey::Signers, &updated);
+
+        bump_instance_ttl(&env);
 
         SignerRemovedEvent { signer }.publish(&env);
         Ok(())
@@ -471,6 +494,7 @@ impl SmartWalletContract {
         env.storage()
             .instance()
             .set(&WalletDataKey::Nonce, &next_nonce);
+        bump_instance_ttl(&env);
 
         let result: Val = env.invoke_contract(&target, &function, args);
 
@@ -536,6 +560,7 @@ impl SmartWalletContract {
         env.storage()
             .instance()
             .set(&WalletDataKey::Nonce, &(current_nonce + 1));
+        bump_instance_ttl(&env);
 
         // The cap is charged before the money moves. If the token call fails, the whole
         // invocation reverts and the charge with it.
@@ -851,6 +876,7 @@ impl SmartWalletContract {
         env.storage()
             .instance()
             .set(&WalletDataKey::Nonce, &(nonce + 1));
+        bump_instance_ttl(env);
         Ok(signers)
     }
 
@@ -875,6 +901,7 @@ impl SmartWalletContract {
             return;
         }
         env.storage().instance().set(&WalletDataKey::Frozen, &true);
+        bump_instance_ttl(env);
         WalletFrozenEvent { by_guardian }.publish(env);
     }
 
