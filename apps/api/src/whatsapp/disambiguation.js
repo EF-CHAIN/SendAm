@@ -1,6 +1,9 @@
 const { sendMetaMessage } = require('../services/whatsappMedia');
 const config = require('../config/env');
 const logger = require('../utils/logger');
+const { t } = require('../i18n/messages');
+const { rankContactCandidates } = require('../services/contactMatcher');
+const { isCancelReply } = require('./replyWords');
 
 const KNOWN_CURRENCIES = [
   'usd', 'dollar', 'dollars', 'bucks', 'buck',
@@ -90,12 +93,15 @@ function buildDisambiguationOptions(amount) {
 /**
  * Formats user-facing text prompt for disambiguation.
  */
-function formatDisambiguationPrompt(amount, options) {
+function formatDisambiguationPrompt(amount, options, locale = 'en') {
   const choices = options
     .map((opt) => `${opt.index}. [${opt.label}]`)
     .join('\n');
 
-  return `Which currency and corridor did you mean for ${amount}?\n\n${choices}\n\nReply with 1, 2, or 3, or "no" to cancel.`;
+  return t('disambiguation_prompt', {
+    question: t('disambiguation_question', { amount }, locale),
+    choices,
+  }, locale);
 }
 
 /**
@@ -107,7 +113,9 @@ async function sendDisambiguationPrompt({
   ambiguousIntent,
   notify,
   db,
+  isMetaNotifier,
 }) {
+  const locale = user.locale || 'en';
   const options = buildDisambiguationOptions(ambiguousIntent.amount);
   const now = new Date();
   const expiresAt = new Date(now.getTime() + DISAMBIGUATION_TTL_MS);
@@ -127,37 +135,43 @@ async function sendDisambiguationPrompt({
     data: { pendingSend },
   });
 
-  const promptText = formatDisambiguationPrompt(ambiguousIntent.amount, options);
+  const promptText = formatDisambiguationPrompt(ambiguousIntent.amount, options, locale);
+  const interactive = {
+    type: 'button',
+    body: { text: t('disambiguation_question', { amount: ambiguousIntent.amount }, locale) },
+    action: {
+      buttons: options.map((opt) => ({
+        type: 'reply',
+        reply: {
+          id: `disambiguate:${opt.id}`,
+          title: opt.label.slice(0, 20),
+        },
+      })),
+    },
+  };
 
-  // Try WhatsApp interactive quick buttons if Meta transport is active
-  if (config.messageTransport === 'meta') {
+  // Try WhatsApp interactive quick buttons if Meta transport is active and using the Meta notifier
+  const useMetaInteractive = isMetaNotifier === undefined
+    ? config.messageTransport === 'meta'
+    : Boolean(isMetaNotifier && config.messageTransport === 'meta');
+  if (useMetaInteractive) {
     try {
       await sendMetaMessage(
         phoneNumber,
         'interactive',
-        {
-          type: 'button',
-          body: { text: `Which currency and corridor did you mean for ${ambiguousIntent.amount}?` },
-          action: {
-            buttons: options.map((opt) => ({
-              type: 'reply',
-              reply: {
-                id: `disambiguate:${opt.id}`,
-                title: opt.label.slice(0, 20),
-              },
-            })),
-          },
-        },
+        interactive,
         AbortSignal.timeout(3000)
       );
       return;
     } catch (_err) {
       logger.warn('whatsapp_interactive_disambiguation_failed');
+      await notify(phoneNumber, promptText);
+      return;
     }
   }
 
-  // Fallback to text menu
-  await notify(phoneNumber, promptText);
+  // Fallback to text menu while exposing the structured interactive payload to non-Meta callers (e.g. sim)
+  await notify(phoneNumber, promptText, { interactive });
 }
 
 /**
@@ -174,14 +188,15 @@ async function handleDisambiguationReply({
   const pending = user.pendingSend;
   if (!pending || pending.step !== 'AWAITING_DISAMBIGUATION') return false;
 
+  const locale = user.locale || 'en';
   const lowered = String(text || '').trim().toLowerCase();
 
-  if (lowered === 'no' || lowered === 'cancel') {
+  if (isCancelReply(text)) {
     await db.user.update({
       where: { id: user.id },
       data: { pendingSend: null },
     });
-    await notify(phoneNumber, 'Payment cancelled.');
+    await notify(phoneNumber, t('payment_cancelled', {}, locale));
     return true;
   }
 
@@ -204,10 +219,7 @@ async function handleDisambiguationReply({
   }
 
   if (!selected) {
-    await notify(
-      phoneNumber,
-      `Please select a valid option (1, 2, or 3) from the choices above, or reply "no" to cancel.`
-    );
+    await notify(phoneNumber, t('disambiguation_invalid', {}, locale));
     return true;
   }
 
@@ -249,13 +261,118 @@ async function handleDisambiguationReply({
       },
     });
 
-    await notify(
-      phoneNumber,
-      `Selected ${selected.label}. Who would you like to send this to? (Reply with recipient contact name, phone number, or Stellar address)`
-    );
+    await notify(phoneNumber, t('disambiguation_recipient', { label: selected.label }, locale));
   }
 
   return true;
+}
+
+/**
+ * Masks a phone number or target identifier for safe display in contact
+ * disambiguation lists, showing only the last 4 digits (e.g. `***5678`).
+ */
+function maskPhoneNumber(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '***';
+
+  // Stellar public key (56-char G...): show short prefix/suffix
+  if (/^G[A-Z2-7]{55}$/.test(raw)) {
+    return `${raw.slice(0, 4)}...${raw.slice(-4)}`;
+  }
+
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length >= 4) {
+    return `***${digits.slice(-4)}`;
+  }
+  return '***';
+}
+
+/**
+ * Builds numbered, masked disambiguation options from ranked contact candidates.
+ */
+function buildContactDisambiguationOptions(candidates = []) {
+  return candidates.map((candidate, idx) => {
+    const maskedPhone = maskPhoneNumber(candidate.phone || candidate.phoneNumber || candidate.target);
+    return {
+      index: idx + 1,
+      id: `contact:${idx + 1}`,
+      label: candidate.label,
+      maskedPhone,
+      displayLabel: `${candidate.label} (${maskedPhone})`,
+      target: candidate.target,
+      transferCount: candidate.transferCount || 0,
+      lastTransferAt: candidate.lastTransferAt || null,
+      exactMatch: Boolean(candidate.exactMatch),
+      score: candidate.score,
+    };
+  });
+}
+
+/**
+ * Formats a user-facing contact disambiguation prompt with masked phone numbers.
+ */
+function formatContactDisambiguationPrompt(query, options = []) {
+  const lines = [
+    `Multiple contacts match "${query}". Reply with the number to select:`,
+    ...options.map((opt) => `${opt.index}. ${opt.displayLabel}`),
+    'Reply "cancel" to abort.',
+  ];
+  return lines.join('\n');
+}
+
+/**
+ * Ranks fuzzy/nickname contact matches and decides whether to auto-select or
+ * prompt the user. Never auto-selects when multiple contacts tie closely.
+ *
+ * @param {string} query - Recipient name or nickname entered by user
+ * @param {Array<object>} contacts - Saved contacts with optional `nickname(s)`, `phone`, `transferCount`, `lastTransferAt`
+ * @param {object} [options]
+ * @param {number} [options.tieThreshold=0.05]
+ * @param {number} [options.minScore=0.85]
+ * @returns {{ status: 'no_match'|'selected'|'ambiguous', selected: object|null, candidates: Array<object>, options: Array<object>, prompt?: string }}
+ */
+function resolveContactDisambiguation(query, contacts = [], options = {}) {
+  const tieThreshold = options.tieThreshold ?? 0.05;
+  const candidates = rankContactCandidates(query, contacts, options);
+
+  if (candidates.length === 0) {
+    return { status: 'no_match', selected: null, candidates: [], options: [] };
+  }
+
+  const formattedOptions = buildContactDisambiguationOptions(candidates);
+
+  if (candidates.length === 1) {
+    return {
+      status: 'selected',
+      selected: candidates[0],
+      candidates,
+      options: formattedOptions,
+    };
+  }
+
+  // Only auto-select when candidate[0] is a unique exact match AND clearly
+  // beats candidate[1] beyond the close-tie threshold.
+  const [first, second] = candidates;
+  const clearlyUniqueExact = first.exactMatch
+    && !second.exactMatch
+    && (first.score - second.score) > tieThreshold;
+
+  if (clearlyUniqueExact) {
+    return {
+      status: 'selected',
+      selected: first,
+      candidates,
+      options: formattedOptions,
+    };
+  }
+
+  return {
+    status: 'ambiguous',
+    selected: null,
+    candidates,
+    options: formattedOptions,
+    prompt: formatContactDisambiguationPrompt(query, formattedOptions),
+  };
 }
 
 module.exports = {
@@ -264,4 +381,8 @@ module.exports = {
   formatDisambiguationPrompt,
   sendDisambiguationPrompt,
   handleDisambiguationReply,
+  maskPhoneNumber,
+  buildContactDisambiguationOptions,
+  formatContactDisambiguationPrompt,
+  resolveContactDisambiguation,
 };

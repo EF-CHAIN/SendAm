@@ -39,6 +39,10 @@ const FEE_RULE_ERROR_CODES = Object.freeze({
   INVALID_RULE: 'FEE_RULE_INVALID',
   INVALID_PRICE: 'FEE_RULE_PRICE_INVALID',
   EXCEEDS_AMOUNT: 'FEE_EXCEEDS_AMOUNT',
+  VOUCHER_INVALID: 'VOUCHER_INVALID',
+  VOUCHER_EXPIRED: 'VOUCHER_EXPIRED',
+  VOUCHER_CAP_EXCEEDED: 'VOUCHER_CAP_EXCEEDED',
+  VOUCHER_USER_LIMIT_EXCEEDED: 'VOUCHER_USER_LIMIT_EXCEEDED',
 });
 
 class FeeRuleError extends Error {
@@ -209,12 +213,24 @@ const MATCH_BY_SPECIFICITY = [
  * broken by higher `priority`, then the newer rule version, then source order
  * (database rules before built-in defaults).
  */
-const resolveFeeRule = ({ rules = [], sourceCurrency, targetCurrency, asset } = {}) => {
+const expiryTime = (rule) => {
+  const value = rule?.expiresAt ?? rule?.validUntil;
+  if (value === null || value === undefined || value === '') return null;
+  const time = value instanceof Date ? value.getTime() : Date.parse(String(value));
+  return Number.isFinite(time) ? time : null;
+};
+
+const resolveFeeRule = ({ rules = [], sourceCurrency, targetCurrency, asset, now = Date.now() } = {}) => {
   const source = normalizeCurrency(sourceCurrency || asset);
   const target = normalizeCurrency(targetCurrency || source);
+  const currentTime = now instanceof Date ? now.getTime() : Number(now);
 
   const candidates = rules
-    .filter((rule) => rule && rule.active !== false)
+    .filter((rule) => {
+      if (!rule || rule.active === false) return false;
+      const expiresAt = expiryTime(rule);
+      return expiresAt === null || expiresAt > currentTime;
+    })
     .map((rule, index) => {
       const specificity = specificityOf(rule, source, target);
       if (specificity === null) return null;
@@ -262,15 +278,145 @@ const divideRounded = (units, numerator, denominator) => {
 };
 
 /**
+ * Validates and applies a promo or loyalty fee voucher to a computed fee.
+ * Enforces expiry, global max-redemption cap, per-user usage limit, and
+ * guarantees the applied discount never exceeds the total fee (netFee >= 0).
+ *
+ * @param {object} options
+ * @param {string|number} options.fee - total fee before voucher discount
+ * @param {string} options.asset - currency code of the fee
+ * @param {object} options.voucher - voucher definition ({ amount?, discountBps?, maxDiscountAmount?, expiresAt?, maxRedemptions?, redeemedCount?, maxPerUser?, active? })
+ * @param {number} [options.userRedemptionCount=0] - existing redemptions by this user for the voucher
+ * @param {Date} [options.now=new Date()] - current timestamp for expiry checks
+ * @returns {{ originalFee: string, requestedDiscount: string, discountApplied: string, netFee: string, cappedAtFee: boolean, currency: string }}
+ */
+const applyVoucherDiscount = ({
+  fee,
+  asset,
+  voucher,
+  userRedemptionCount = 0,
+  now = new Date(),
+} = {}) => {
+  const assetRule = getAssetRule(asset);
+  const code = assetRule.code;
+  const precision = assetRule.precision;
+
+  let feeUnits;
+  try {
+    feeUnits = parseUnits(String(fee), precision);
+  } catch (_error) {
+    throw new FeeRuleError(FEE_RULE_ERROR_CODES.INVALID_PRICE, `Fee must be a decimal string with at most ${precision} places.`);
+  }
+  if (feeUnits < 0n) {
+    throw new FeeRuleError(FEE_RULE_ERROR_CODES.INVALID_PRICE, 'Fee must not be negative.');
+  }
+
+  if (!voucher || typeof voucher !== 'object' || voucher.active === false) {
+    throw new FeeRuleError(FEE_RULE_ERROR_CODES.VOUCHER_INVALID, 'Voucher is missing or inactive.');
+  }
+
+  if (voucher.asset && normalizeCurrency(voucher.asset) !== code) {
+    throw new FeeRuleError(
+      FEE_RULE_ERROR_CODES.VOUCHER_INVALID,
+      `Voucher asset ${normalizeCurrency(voucher.asset)} does not match fee currency ${code}.`
+    );
+  }
+
+  if (voucher.expiresAt !== undefined && voucher.expiresAt !== null) {
+    const expiresAt = voucher.expiresAt instanceof Date ? voucher.expiresAt : new Date(voucher.expiresAt);
+    if (!Number.isFinite(expiresAt.getTime()) || expiresAt.getTime() <= now.getTime()) {
+      throw new FeeRuleError(
+        FEE_RULE_ERROR_CODES.VOUCHER_EXPIRED,
+        'Voucher has expired and can no longer be redeemed.',
+        { expiresAt: Number.isFinite(expiresAt.getTime()) ? expiresAt.toISOString() : null }
+      );
+    }
+  }
+
+  if (voucher.maxRedemptions !== undefined && voucher.maxRedemptions !== null) {
+    const maxRedemptions = Number(voucher.maxRedemptions);
+    const redeemedCount = Number(voucher.redeemedCount ?? 0);
+    if (!Number.isInteger(maxRedemptions) || maxRedemptions < 1) {
+      throw new FeeRuleError(FEE_RULE_ERROR_CODES.VOUCHER_INVALID, 'voucher.maxRedemptions must be a positive integer.');
+    }
+    if (redeemedCount >= maxRedemptions) {
+      throw new FeeRuleError(
+        FEE_RULE_ERROR_CODES.VOUCHER_CAP_EXCEEDED,
+        'Voucher has reached its maximum redemption cap.',
+        { maxRedemptions, redeemedCount }
+      );
+    }
+  }
+
+  if (voucher.maxPerUser !== undefined && voucher.maxPerUser !== null) {
+    const maxPerUser = Number(voucher.maxPerUser);
+    const userCount = Number(userRedemptionCount ?? 0);
+    if (!Number.isInteger(maxPerUser) || maxPerUser < 1) {
+      throw new FeeRuleError(FEE_RULE_ERROR_CODES.VOUCHER_INVALID, 'voucher.maxPerUser must be a positive integer.');
+    }
+    if (userCount >= maxPerUser) {
+      throw new FeeRuleError(
+        FEE_RULE_ERROR_CODES.VOUCHER_USER_LIMIT_EXCEEDED,
+        'Per-user redemption limit reached for this voucher.',
+        { maxPerUser, userRedemptionCount: userCount }
+      );
+    }
+  }
+
+  let requestedUnits = 0n;
+  if (voucher.amount !== undefined && voucher.amount !== null && voucher.amount !== '') {
+    try {
+      requestedUnits = parseUnits(String(voucher.amount), precision);
+    } catch (_error) {
+      throw new FeeRuleError(FEE_RULE_ERROR_CODES.VOUCHER_INVALID, 'voucher.amount must be a valid decimal string.');
+    }
+    if (requestedUnits < 0n) {
+      throw new FeeRuleError(FEE_RULE_ERROR_CODES.VOUCHER_INVALID, 'voucher.amount must be non-negative.');
+    }
+  } else if (voucher.discountBps !== undefined && voucher.discountBps !== null) {
+    const discountBps = Number(voucher.discountBps);
+    if (!Number.isInteger(discountBps) || discountBps < 0 || discountBps > 10000) {
+      throw new FeeRuleError(FEE_RULE_ERROR_CODES.VOUCHER_INVALID, 'voucher.discountBps must be an integer between 0 and 10000.');
+    }
+    requestedUnits = divideRounded(feeUnits, BigInt(discountBps), BASIS_POINTS);
+    if (voucher.maxDiscountAmount !== undefined && voucher.maxDiscountAmount !== null) {
+      const capUnits = parseUnits(String(voucher.maxDiscountAmount), precision);
+      if (capUnits >= 0n && requestedUnits > capUnits) {
+        requestedUnits = capUnits;
+      }
+    }
+  } else {
+    throw new FeeRuleError(FEE_RULE_ERROR_CODES.VOUCHER_INVALID, 'Voucher must specify either amount or discountBps.');
+  }
+
+  // Strictly guarantee voucher discount never exceeds total fee (no negative net fee).
+  const cappedAtFee = requestedUnits > feeUnits;
+  const appliedUnits = cappedAtFee ? feeUnits : requestedUnits;
+  const netFeeUnits = feeUnits - appliedUnits;
+
+  return {
+    originalFee: formatUnits(feeUnits, precision),
+    requestedDiscount: formatUnits(requestedUnits, precision),
+    discountApplied: formatUnits(appliedUnits, precision),
+    netFee: formatUnits(netFeeUnits, precision),
+    cappedAtFee,
+    currency: code,
+  };
+};
+
+/**
  * Price a payment with the clamped tiered formula.
  *
  * @param {object} options
  * @param {string|number} options.amount - gross amount in `asset`
  * @param {string} options.asset - currency the fee is charged in
  * @param {object} options.rule - normalized fee rule (see normalizeFeeRule)
+ * @param {object} [options.voucher] - optional promo/fee voucher to apply against the computed fee
+ * @param {number} [options.userRedemptionCount=0] - prior redemptions by this user for `voucher`
+ * @param {Date} [options.now=new Date()] - current timestamp for voucher expiry checks
  * @returns {object} fee, clamp state, margin and net amount as decimal strings
  */
-const calculateFee = ({ amount, asset, rule } = {}) => {
+const calculateFee = ({ amount, asset, rule, voucher, userRedemptionCount = 0, now = new Date() } = {}) => {
   const assetRule = getAssetRule(asset);
   const code = assetRule.code;
   const precision = assetRule.precision;
@@ -328,11 +474,24 @@ const calculateFee = ({ amount, asset, rule } = {}) => {
   }
 
   const marginUnits = feeUnits - baseUnits;
+  let finalFeeUnits = feeUnits;
+  let voucherBreakdown = null;
+  if (voucher) {
+    voucherBreakdown = applyVoucherDiscount({
+      fee: formatUnits(feeUnits, precision),
+      asset: code,
+      voucher,
+      userRedemptionCount,
+      now,
+    });
+    finalFeeUnits = parseUnits(voucherBreakdown.netFee, precision);
+  }
+
   return {
-    fee: formatUnits(feeUnits, precision),
+    fee: formatUnits(finalFeeUnits, precision),
     currency: code,
     amount: formatUnits(amountUnits, precision),
-    netAmount: formatUnits(amountUnits - feeUnits, precision),
+    netAmount: formatUnits(amountUnits - finalFeeUnits, precision),
     variableFee: formatUnits(variableUnits, precision),
     baseCost: formatUnits(baseUnits, precision),
     minFee: formatUnits(minUnits, precision),
@@ -341,7 +500,14 @@ const calculateFee = ({ amount, asset, rule } = {}) => {
     margin: formatUnits(marginUnits, precision),
     marginPositive: marginUnits > 0n,
     // Realised fee in basis points (integer math, two decimal places).
-    effectiveRateBps: Number((feeUnits * BASIS_POINTS * 100n) / amountUnits) / 100,
+    effectiveRateBps: Number((finalFeeUnits * BASIS_POINTS * 100n) / amountUnits) / 100,
+    ...(voucherBreakdown
+      ? {
+        feeBeforeVoucher: voucherBreakdown.originalFee,
+        voucherDiscount: voucherBreakdown.discountApplied,
+        voucherCappedAtFee: voucherBreakdown.cappedAtFee,
+      }
+      : {}),
     rule: {
       id: normalized.id,
       sourceCurrency: normalized.sourceCurrency,
@@ -359,8 +525,8 @@ const calculateFee = ({ amount, asset, rule } = {}) => {
 };
 
 /** Price `amount` with whichever of `rules` matches the corridor. */
-const priceWithRules = ({ amount, asset, sourceCurrency, targetCurrency, rules = DEFAULT_FEE_RULES } = {}) => {
-  const rule = resolveFeeRule({ rules, sourceCurrency, targetCurrency, asset });
+const priceWithRules = ({ amount, asset, sourceCurrency, targetCurrency, rules = DEFAULT_FEE_RULES, now } = {}) => {
+  const rule = resolveFeeRule({ rules, sourceCurrency, targetCurrency, asset, now });
   if (!rule) {
     throw new FeeRuleError(FEE_RULE_ERROR_CODES.INVALID_RULE, `No fee rule configured for ${corridorKey(sourceCurrency, targetCurrency)}.`);
   }
@@ -377,6 +543,7 @@ module.exports = {
   normalizeCurrency,
   normalizeFeeRule,
   resolveFeeRule,
+  applyVoucherDiscount,
   calculateFee,
   priceWithRules,
 };

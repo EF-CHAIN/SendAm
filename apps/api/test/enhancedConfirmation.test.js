@@ -96,5 +96,5 @@ test('high-risk recipient identification, confirmation, and PIN input flow', asy
   // The masked-PIN security notice (#977) precedes the receipt.
   assert.equal(sentMessages.length, 5);
   assert.ok(sentMessages[3].includes('PIN entered: ****'));
-  assert.ok(sentMessages[4].includes('Payment success'));
+  assert.ok(sentMessages[4].includes('Payment sent. Receipt: SDA-'));
 });

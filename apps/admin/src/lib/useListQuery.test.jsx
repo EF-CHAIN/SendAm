@@ -115,6 +115,23 @@ describe('useListQuery hook', () => {
     expect(nextParams.has('before')).toBe(false);
   });
 
+  it('two setFilter calls in one event both land (a date preset sets from, then to)', () => {
+    setupSearchParams({ status: 'failed', after: 'cursor123' });
+
+    const { result } = renderHook(() => useListQuery(['status', 'from', 'to']), { wrapper });
+
+    act(() => {
+      result.current.setFilter('from', '2026-11-20');
+      result.current.setFilter('to', '2026-12-19');
+    });
+
+    const last = setSearchParamsMock.mock.results.at(-1).value;
+    expect(last.get('status')).toBe('failed');
+    expect(last.get('from')).toBe('2026-11-20');
+    expect(last.get('to')).toBe('2026-12-19');
+    expect(last.has('after')).toBe(false);
+  });
+
   it('setFilter removes filter when value is falsy', () => {
     setupSearchParams({ status: 'active', after: 'cursor123' });
 

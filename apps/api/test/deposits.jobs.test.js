@@ -400,9 +400,14 @@ describe('Rule 6 — null cursor: initialise without notifying', () => {
 // formatDepositMessage pure unit tests
 // ---------------------------------------------------------------------------
 describe('formatDepositMessage', () => {
-  test('formats USDC with fiat hint', () => {
-    const msg = formatDepositMessage('20.0000000', 'USDC', 1550);
+  test('formats USDC with fiat hint in the customer display currency', () => {
+    const msg = formatDepositMessage('20.0000000', 'USDC', 1550, true, { currency: 'NGN' });
     assert.equal(msg, 'You received 20 USDC (~₦31,000).');
+  });
+
+  test('never defaults the hint to naira when no display currency is known', () => {
+    assert.equal(formatDepositMessage('20', 'USDC', 1550), 'You received 20 USDC.');
+    assert.equal(formatDepositMessage('20', 'USDC', 1550, true, { currency: null }), 'You received 20 USDC.');
   });
 
   test('formats native XLM (asset_type = native)', () => {
@@ -413,5 +418,130 @@ describe('formatDepositMessage', () => {
   test('omits fiat hint when rate is null', () => {
     const msg = formatDepositMessage('10', 'USDC', null);
     assert.equal(msg, 'You received 10 USDC.');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Localized deposit alerts and display-currency value hint (#1316)
+// ---------------------------------------------------------------------------
+describe('formatDepositMessage — locales and display currency', () => {
+  const NNBSP = '\u202f';
+  const cases = {
+    en: {
+      trusted: 'You received 20 USDC (~₦31,000).',
+      noRate: 'You received 20 USDC.',
+      untrusted: 'You received 20 USDC from an unrecognized issuer. This is not verified USDC and no value has been assigned to it. Contact support if you were not expecting this.',
+    },
+    fr: {
+      trusted: `Vous avez reçu 20 USDC (~31${NNBSP}000\u00a0₦).`,
+      noRate: 'Vous avez reçu 20 USDC.',
+      untrusted: 'Vous avez reçu 20 USDC d\'un émetteur non reconnu. Ce n\'est pas du USDC vérifié et aucune valeur ne lui a été attribuée. Contactez le support si vous ne vous y attendiez pas.',
+    },
+    es: {
+      trusted: 'Recibió 20 USDC (~31.000\u00a0₦).',
+      noRate: 'Recibió 20 USDC.',
+      untrusted: 'Recibió 20 USDC de un emisor no reconocido. No es USDC verificado y no se le ha asignado ningún valor. Contacte con soporte si no lo esperaba.',
+    },
+  };
+
+  for (const [locale, expected] of Object.entries(cases)) {
+    test(`${locale}: trusted deposit with an NGN hint, without a rate, and from an unrecognized issuer`, () => {
+      assert.equal(formatDepositMessage('20.0000000', 'USDC', 1550, true, { locale, currency: 'NGN' }), expected.trusted);
+      assert.equal(formatDepositMessage('20.0000000', 'USDC', null, true, { locale, currency: 'NGN' }), expected.noRate);
+      assert.equal(formatDepositMessage('20.0000000', 'USDC', 1550, false, { locale, currency: 'NGN' }), expected.untrusted);
+    });
+  }
+
+  test('amounts are formatted identically in every locale', () => {
+    for (const locale of ['en', 'fr', 'es']) {
+      assert.match(formatDepositMessage('1234.5000000', 'USDC', null, true, { locale }), /1,234\.5 USDC/);
+    }
+  });
+
+  test('a Ghanaian customer sees a cedi hint, not naira', () => {
+    const msg = formatDepositMessage('20', 'USDC', 12.5, true, { locale: 'en', currency: 'GHS' });
+    assert.equal(msg, 'You received 20 USDC (~GH₵250).');
+    assert.doesNotMatch(msg, /₦/);
+  });
+
+  test('an unsupported locale falls back to English', () => {
+    assert.equal(formatDepositMessage('20', 'USDC', null, true, { locale: 'de' }), 'You received 20 USDC.');
+  });
+});
+
+describe('pollWallet — alert locale and display currency (#1316)', () => {
+  const runPoll = async ({ wallet, users = {}, fetchRate }) => {
+    const prismaClient = {
+      ...makePrisma([wallet]),
+      user: { findUnique: async ({ where }) => users[where.id] || null },
+    };
+    const notified = [];
+    const notify = async (phone, text) => notified.push({ phone, text });
+    const record = makePayment({
+      to: WALLET_PUBLIC_KEY, from: 'G_OTHER', amount: '20', asset_issuer: TESTNET_USDC_ISSUER, paging_token: 'c1',
+    });
+    await pollWallet(wallet, { horizon: makeHorizon([[record]]), prismaClient, notify, fetchRate });
+    return notified;
+  };
+
+  test('writes the alert in the wallet owner\'s saved locale (fr) with the NGN hint for a Nigerian number', async () => {
+    const rateCalls = [];
+    const notified = await runPoll({
+      wallet: {
+        id: 'w1', userId: 'u1', publicKey: WALLET_PUBLIC_KEY, phoneNumber: PHONE, paymentCursor: 'c0', user: { locale: 'fr' },
+      },
+      fetchRate: async (currency) => { rateCalls.push(currency); return 1550; },
+    });
+    assert.equal(notified.length, 1);
+    assert.match(notified[0].text, /^Vous avez reçu 20 USDC \(~31.000.₦\)\.$/);
+    assert.deepEqual(rateCalls, ['NGN'], 'the rate is requested for the customer\'s currency');
+  });
+
+  test('looks the locale up when the wallet row does not carry it (es)', async () => {
+    const notified = await runPoll({
+      wallet: { id: 'w1', userId: 'u1', publicKey: WALLET_PUBLIC_KEY, phoneNumber: PHONE, paymentCursor: 'c0' },
+      users: { u1: { locale: 'es' } },
+      fetchRate: async () => 1550,
+    });
+    assert.match(notified[0].text, /^Recibió 20 USDC \(~31\.000.₦\)\.$/);
+  });
+
+  test('falls back to English when the user has no supported locale', async () => {
+    const notified = await runPoll({
+      wallet: { id: 'w1', userId: 'u1', publicKey: WALLET_PUBLIC_KEY, phoneNumber: PHONE, paymentCursor: 'c0' },
+      users: { u1: { locale: 'de' } },
+      fetchRate: async () => 1550,
+    });
+    assert.equal(notified[0].text, 'You received 20 USDC (~₦31,000).');
+  });
+
+  test('a non-NGN customer with no rate for their currency gets no hint and never a naira value', async () => {
+    const rateCalls = [];
+    const notified = await runPoll({
+      // Kenyan number: display currency KES, and no KES rate is available.
+      wallet: { id: 'w1', userId: 'u1', publicKey: WALLET_PUBLIC_KEY, phoneNumber: '+254712345678', paymentCursor: 'c0', user: { locale: 'en' } },
+      fetchRate: async (currency) => { rateCalls.push(currency); return currency === 'NGN' ? 1550 : null; },
+    });
+    assert.equal(notified[0].text, 'You received 20 USDC.');
+    assert.doesNotMatch(notified[0].text, /₦/);
+    assert.deepEqual(rateCalls, ['KES']);
+  });
+
+  test('a customer whose country has no display currency gets no hint and no rate lookup', async () => {
+    const rateCalls = [];
+    const notified = await runPoll({
+      wallet: { id: 'w1', userId: 'u1', publicKey: WALLET_PUBLIC_KEY, phoneNumber: '+447700900123', paymentCursor: 'c0', user: { locale: 'en' } },
+      fetchRate: async (currency) => { rateCalls.push(currency); return 1550; },
+    });
+    assert.equal(notified[0].text, 'You received 20 USDC.');
+    assert.deepEqual(rateCalls, []);
+  });
+
+  test('a Ghanaian customer with a GHS rate sees a cedi hint', async () => {
+    const notified = await runPoll({
+      wallet: { id: 'w1', userId: 'u1', publicKey: WALLET_PUBLIC_KEY, phoneNumber: '+233241234567', paymentCursor: 'c0', user: { locale: 'en' } },
+      fetchRate: async (currency) => (currency === 'GHS' ? 12.5 : null),
+    });
+    assert.equal(notified[0].text, 'You received 20 USDC (~GH₵250).');
   });
 });

@@ -70,12 +70,18 @@ const makeDb = ({ failCreate = null } = {}) => {
   };
 };
 
-const financial = { userId: 'u1', type: 'payment_sent', referenceType: 'Transaction', referenceId: 't1' };
+const financial = { userId: 'u1', type: 'transaction_receipt', referenceType: 'transaction', referenceId: 't1' };
 const chatty = { userId: 'u1', type: 'generic' };
 
 test('financial and compliance notifications require a durable record', () => {
-  assert.equal(outbox.requiresDurableRecord({ type: 'payment_sent' }), true);
+  assert.equal(outbox.requiresDurableRecord({ type: 'transaction_receipt' }), true);
+  assert.equal(outbox.requiresDurableRecord({ type: 'transaction_receipt_pdf' }), true);
+  assert.equal(outbox.requiresDurableRecord({ type: 'payment_reversal' }), true);
+  assert.equal(outbox.requiresDurableRecord({ type: 'deposit_received' }), true);
+  assert.equal(outbox.requiresDurableRecord({ type: 'unverified_asset_received' }), true);
   assert.equal(outbox.requiresDurableRecord({ type: 'kyc_status' }), true);
+  assert.equal(outbox.requiresDurableRecord({ type: 'payment_sent' }), false);
+  assert.equal(outbox.requiresDurableRecord({ type: 'refund_processed' }), false);
   assert.equal(outbox.requiresDurableRecord({ type: 'generic' }), false);
   assert.equal(outbox.requiresDurableRecord(null), false);
 });
@@ -84,7 +90,7 @@ test('the idempotency key is stable for the same logical send', () => {
   const a = outbox.buildIdempotencyKey(financial, '+1', 'hello');
   const b = outbox.buildIdempotencyKey(financial, '+1', 'hello');
   assert.equal(a, b);
-  assert.match(a, /Transaction:t1/);
+  assert.match(a, /transaction:t1/);
 });
 
 test('sends without a reference still get a deterministic key', () => {

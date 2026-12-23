@@ -524,3 +524,215 @@ test('notification falls back to the wallet number for its own owner', async () 
   });
   assert.equal(target, WALLET.phoneNumber);
 });
+
+// --- #1099: M... muxed accounts and W... muxed contract addresses (CAP-0084) ---
+//
+// The vectors below are the ones published in SEP-23 1.4.0
+// (stellar-protocol/ecosystem/sep-0023.md): the same 32 bytes as an account
+// (G...), a contract (C...), a muxed account (M...) and a muxed contract
+// (W...), with ids 0 and 2^63.
+
+const SEP23 = Object.freeze({
+  account: 'GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ',
+  contract: 'CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA',
+  muxedAccountId0: 'MA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAACJUQ',
+  muxedAccountIdBig: 'MA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVAAAAAAAAAAAAAJLK',
+  muxedContractId0: 'WA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAAAWWC',
+  muxedContractIdBig: 'WA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVAAAAAAAAAAAACWJY',
+});
+const TWO_POW_63 = '9223372036854775808';
+
+const {
+  MUXED_ADDRESS_TYPES,
+  MUXED_ADDRESS_INVALID_REASONS: REASONS,
+  classifyMuxedAddress,
+  isMuxedAccountAddress,
+  isMuxedContractAddress,
+} = muxed;
+
+test('an M... address is tagged muxed_account, with its G... account and id', () => {
+  assert.deepEqual(classifyMuxedAddress(SEP23.muxedAccountId0), {
+    valid: true,
+    type: 'muxed_account',
+    address: SEP23.muxedAccountId0,
+    baseAccount: SEP23.account,
+    muxedId: '0',
+  });
+  assert.equal(MUXED_ADDRESS_TYPES.MUXED_ACCOUNT, 'muxed_account');
+});
+
+test('a W... address is tagged muxed_contract, with its C... contract and id', () => {
+  assert.deepEqual(classifyMuxedAddress(SEP23.muxedContractId0), {
+    valid: true,
+    type: 'muxed_contract',
+    address: SEP23.muxedContractId0,
+    contractId: SEP23.contract,
+    muxedId: '0',
+  });
+  assert.equal(MUXED_ADDRESS_TYPES.MUXED_CONTRACT, 'muxed_contract');
+});
+
+test('an id above the signed 64-bit range survives exactly, for both kinds', () => {
+  // 2^63 is past Number.MAX_SAFE_INTEGER; a Number would round it.
+  const account = classifyMuxedAddress(SEP23.muxedAccountIdBig);
+  const contract = classifyMuxedAddress(SEP23.muxedContractIdBig);
+  assert.equal(account.muxedId, TWO_POW_63);
+  assert.equal(contract.muxedId, TWO_POW_63);
+  assert.equal(account.baseAccount, SEP23.account);
+  assert.equal(contract.contractId, SEP23.contract);
+  assert.equal(typeof account.muxedId, 'string');
+});
+
+test('the same 32 bytes and id give different, non-interchangeable M... and W... addresses', () => {
+  const account = classifyMuxedAddress(SEP23.muxedAccountId0);
+  const contract = classifyMuxedAddress(SEP23.muxedContractId0);
+  assert.notEqual(account.type, contract.type);
+  // A muxed contract has no account behind it, and the reverse.
+  assert.equal('baseAccount' in contract, false);
+  assert.equal('contractId' in account, false);
+
+  assert.equal(isMuxedAccountAddress(SEP23.muxedAccountId0), true);
+  assert.equal(isMuxedContractAddress(SEP23.muxedAccountId0), false);
+  assert.equal(isMuxedContractAddress(SEP23.muxedContractId0), true);
+  assert.equal(isMuxedAccountAddress(SEP23.muxedContractId0), false);
+});
+
+test('M... classification agrees with the Stellar SDK for random accounts and ids', () => {
+  const ids = ['0', '1', '4294967296', '9007199254740993', '18446744073709551615'];
+  for (const muxedId of ids) {
+    const baseAccount = StellarSdk.Keypair.random().publicKey();
+    const address = muxed.encodeMuxedAddress({ baseAccount, muxedId });
+    assert.equal(StellarSdk.StrKey.isValidMed25519PublicKey(address), true);
+    assert.deepEqual(classifyMuxedAddress(address), {
+      valid: true, type: 'muxed_account', address, baseAccount, muxedId,
+    });
+    // And with the module's existing decoder.
+    assert.deepEqual(muxed.decodeMuxedAddress(address), { baseAccount, muxedId });
+  }
+});
+
+test('G... and C... addresses are not muxed addresses, and say so', () => {
+  for (const address of [SEP23.account, SEP23.contract, BASE, 'alice*sendam.app', '', ' ']) {
+    assert.deepEqual(classifyMuxedAddress(address), { valid: false, type: null, reason: 'not_a_muxed_address' });
+    assert.equal(isMuxedAccountAddress(address), false);
+    assert.equal(isMuxedContractAddress(address), false);
+  }
+});
+
+test('the invalid W... vectors from SEP-23 are all rejected, each for its reason', () => {
+  const cases = [
+    // The unused trailing bit of the last symbol must be zero.
+    ['WA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAAAWWD', REASONS.INVALID_ENCODING],
+    // Length congruent to 6 mod 8.
+    ['WA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAAAWWCA', REASONS.WRONG_LENGTH],
+    // Decodes to 44 bytes, not 43.
+    ['WA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAAAAIOUI', REASONS.WRONG_LENGTH],
+    // Low 3 bits of the version byte are 7: no such algorithm.
+    ['W47QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAADXHW', REASONS.INVALID_VERSION_BYTE],
+    // Wrong checksum.
+    ['WA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAAAWWA', REASONS.INVALID_CHECKSUM],
+  ];
+  for (const [address, reason] of cases) {
+    assert.deepEqual(classifyMuxedAddress(address), { valid: false, type: 'muxed_contract', reason }, address);
+    assert.equal(isMuxedContractAddress(address), false);
+  }
+});
+
+test('the invalid M... vectors from SEP-23 are all rejected, as the SDK rejects them', () => {
+  const vectors = [
+    'MA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAACJUR',
+    'MA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVAAAAAAAAAAAAAJLKA',
+    'MA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVAAAAAAAAAAAAAAV75I',
+    'M47QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAACJUQ',
+    'MA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAACJUK===',
+    'MA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAACJUO',
+  ];
+  for (const address of vectors) {
+    const result = classifyMuxedAddress(address);
+    assert.equal(result.valid, false, address);
+    assert.equal(result.type, 'muxed_account');
+    assert.ok(Object.values(REASONS).includes(result.reason), `${address} has a known reason (${result.reason})`);
+    assert.equal(StellarSdk.StrKey.isValidMed25519PublicKey(address), false, `the SDK also rejects ${address}`);
+  }
+});
+
+test('every single-character change to a valid address is rejected (checksum or encoding)', () => {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  for (const [original, type] of [[SEP23.muxedAccountId0, 'muxed_account'], [SEP23.muxedContractIdBig, 'muxed_contract']]) {
+    let checked = 0;
+    // Position 0 is the type letter; changing it changes what the address claims to be.
+    for (let i = 1; i < original.length; i += 1) {
+      for (const ch of alphabet) {
+        if (ch === original[i]) continue;
+        const tampered = original.slice(0, i) + ch + original.slice(i + 1);
+        const result = classifyMuxedAddress(tampered);
+        assert.equal(result.valid, false, `${tampered} (position ${i}) must not validate`);
+        assert.equal(result.type, type);
+        checked += 1;
+      }
+    }
+    assert.equal(checked, 68 * 31);
+  }
+});
+
+test('swapping the type letter does not turn one kind into the other', () => {
+  // W + the rest of a valid M... address, and the reverse: the version byte no longer matches the checksum.
+  const asContract = `W${SEP23.muxedAccountId0.slice(1)}`;
+  const asAccount = `M${SEP23.muxedContractId0.slice(1)}`;
+  assert.equal(classifyMuxedAddress(asContract).valid, false);
+  assert.equal(classifyMuxedAddress(asContract).type, 'muxed_contract');
+  assert.equal(classifyMuxedAddress(asAccount).valid, false);
+  assert.equal(classifyMuxedAddress(asAccount).type, 'muxed_account');
+});
+
+test('wrong lengths are rejected without decoding', () => {
+  for (const base of [SEP23.muxedAccountId0, SEP23.muxedContractId0]) {
+    for (const address of [base.slice(0, 68), `${base}A`, base.slice(0, 56), base[0], `${base}${base}`]) {
+      const result = classifyMuxedAddress(address);
+      assert.deepEqual([result.valid, result.reason], [false, 'wrong_length'], `length ${address.length}`);
+    }
+  }
+});
+
+test('lower case, padding, whitespace and non-base32 characters are rejected', () => {
+  const w = SEP23.muxedContractId0;
+  const cases = [
+    w.toLowerCase().replace(/^w/, 'W'),
+    `${w.slice(0, 68)}=`,
+    `${w.slice(0, 68)} `,
+    `${w.slice(0, 30)}0${w.slice(31)}`, // 0, 1, 8 and 9 are not in the alphabet
+    `${w.slice(0, 30)}1${w.slice(31)}`,
+    `${w.slice(0, 30)}8${w.slice(31)}`,
+    `${w.slice(0, 30)}\u00e9${w.slice(31)}`,
+    `${w.slice(0, 68)}\n`,
+  ];
+  for (const address of cases) {
+    assert.deepEqual(
+      classifyMuxedAddress(address),
+      { valid: false, type: 'muxed_contract', reason: 'invalid_characters' },
+      JSON.stringify(address),
+    );
+  }
+  // A lower-case first letter is not M or W at all.
+  assert.equal(classifyMuxedAddress(w.toLowerCase()).reason, 'not_a_muxed_address');
+});
+
+test('nothing that is passed in makes it throw', () => {
+  const inputs = [
+    undefined, null, 0, 42, NaN, true, false, {}, [], ['W'], () => 'W', Symbol('W'), 10n,
+    Buffer.from(SEP23.muxedContractId0), new String(SEP23.muxedContractId0), { length: 69, 0: 'W' },
+    'W', 'M', 'W'.repeat(69), 'M'.repeat(69), 'W'.repeat(100_000), '\u0000'.repeat(69),
+  ];
+  for (const input of inputs) {
+    let result;
+    assert.doesNotThrow(() => { result = classifyMuxedAddress(input); });
+    assert.equal(result.valid, false);
+    assert.ok(Object.values(REASONS).includes(result.reason));
+    assert.doesNotThrow(() => isMuxedAccountAddress(input));
+    assert.doesNotThrow(() => isMuxedContractAddress(input));
+    assert.equal(isMuxedAccountAddress(input), false);
+    assert.equal(isMuxedContractAddress(input), false);
+  }
+  assert.equal(classifyMuxedAddress(42).reason, 'not_a_string');
+  assert.equal(classifyMuxedAddress(new String(SEP23.muxedContractId0)).reason, 'not_a_string');
+});

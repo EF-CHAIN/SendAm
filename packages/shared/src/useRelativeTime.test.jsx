@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
-import useRelativeTime from '@shared/useRelativeTime.js';
+import useRelativeTime from './useRelativeTime.js';
 
 const NOW = new Date('2026-10-15T12:00:00Z').getTime();
 const MIN = 60 * 1000;

@@ -20,6 +20,8 @@ const { canonicalizePhoneNumber } = require('../utils/validators');
 const { getRedisConnection } = require('../config/redis');
 const config = require('../config/env');
 const logger = require('../utils/logger');
+const { t } = require('../i18n/messages');
+const { isCancelReply, isConfirmReply } = require('./replyWords');
 
 // ── Constants & States ────────────────────────────────────────────────────────
 
@@ -69,6 +71,36 @@ const DRAFT_CONTEXT_KEYS = Object.freeze([
   'confirmedAt',
   'pin',
 ]);
+const SESSION_TTL_SECONDS = 10 * 60; // 10 minutes
+const DEFAULT_INACTIVITY_TTL_SECONDS = 15 * 60; // 15 minutes configurable inactivity timeout
+const EXPIRED_ARCHIVE_TTL_SECONDS = 30 * 60; // 30 minutes archive for resume prompt
+
+const ESCAPE_KEYWORDS = Object.freeze(['cancel', 'menu', 'balance', 'help']);
+const CANCEL_ESCAPE_KEYWORDS = new Set(['cancel', 'annuler']);
+const PASSTHROUGH_ESCAPE_KEYWORDS = new Set(['menu', 'balance', 'help']);
+
+const resolveInactivityTtlSeconds = (override) => {
+  const raw = override ?? config.whatsapp?.fsmInactivityTtlSeconds ?? process.env.FSM_INACTIVITY_TTL_SECONDS;
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_INACTIVITY_TTL_SECONDS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_INACTIVITY_TTL_SECONDS;
+};
+
+const isEscapeKeyword = (text) => {
+  const lower = String(text || '').trim().toLowerCase();
+  return CANCEL_ESCAPE_KEYWORDS.has(lower) || PASSTHROUGH_ESCAPE_KEYWORDS.has(lower);
+};
+
+const isSessionInactive = (session, { now = Date.now(), inactivityTtlSeconds } = {}) => {
+  if (!session || session.state === STATES.IDLE) return false;
+  const ttlSec = resolveInactivityTtlSeconds(inactivityTtlSeconds);
+  const updatedMs = session.updatedAt ? new Date(session.updatedAt).getTime() : NaN;
+  if (Number.isFinite(updatedMs) && (now - updatedMs) > ttlSec * 1000) {
+    return true;
+  }
+  const expireMs = session.expiresAt ? new Date(session.expiresAt).getTime() : NaN;
+  return Number.isFinite(expireMs) && expireMs < now;
+};
 
 const KEY_PREFIX = 'whatsapp:fsm:session:';
 const EXPIRED_KEY_PREFIX = 'whatsapp:fsm:expired:';
@@ -195,7 +227,7 @@ const saveSession = async (phoneNumber, sessionData, { redis: injectedRedis, ttl
  * Retrieves the active session for a phone number.
  * Checks for expiration and archives expired sessions for informative resume prompts.
  */
-const getSession = async (phoneNumber, { redis: injectedRedis, now = Date.now() } = {}) => {
+const getSession = async (phoneNumber, { redis: injectedRedis, now = Date.now(), inactivityTtlSeconds } = {}) => {
   const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
   const key = getSessionKey(canonicalPhone);
   const redis = getActiveRedis(injectedRedis);
@@ -212,7 +244,9 @@ const getSession = async (phoneNumber, { redis: injectedRedis, now = Date.now() 
 
   if (!raw && memorySessionStore.has(key)) {
     const mem = memorySessionStore.get(key);
-    if (mem.expiresAtMs < now) {
+    const inactive = mem.expiresAtMs < now
+      || isSessionInactive(mem.data, { now, inactivityTtlSeconds });
+    if (inactive) {
       memorySessionStore.delete(key);
       // Archive the expired session without its draft payload
       const archived = buildExpiredArchive(mem.data, now);
@@ -261,6 +295,9 @@ const getSession = async (phoneNumber, { redis: injectedRedis, now = Date.now() 
       // Session has expired: drop the draft and keep only a display summary
       const archived = buildExpiredArchive(session, now);
       await clearSession(canonicalPhone, { redis, archiveExpired: true, expiredSession: archived });
+    if (expireTime < now || isSessionInactive(session, { now, inactivityTtlSeconds })) {
+      // Session has expired
+      await clearSession(canonicalPhone, { redis, archiveExpired: true, expiredSession: session });
       return {
         phoneNumber: canonicalPhone,
         state: STATES.IDLE,
@@ -422,6 +459,12 @@ const transition = async (
 
 // ── Prompts & Inactivity Handling ─────────────────────────────────────────────
 
+const describeRecipient = (ctx, locale) =>
+  ctx.recipient || ctx.alias || t('fsm_recipient_fallback', {}, locale);
+
+const describeAmount = (ctx, locale) =>
+  (ctx.amount ? `${ctx.amount} ${ctx.asset || 'XLM'}` : t('fsm_amount_fallback', {}, locale));
+
 /**
  * Generates an informative prompt offering to resume an expired session.
  */
@@ -440,6 +483,10 @@ const getResumePrompt = (expiredSession, locale = 'en') => {
   }
 
   return `Your previous session to send ${amount} to ${recipient} timed out due to inactivity. Reply YES to resume where you left off, or CANCEL to start fresh.`;
+  return t('fsm_resume_prompt', {
+    amount: describeAmount(ctx, locale),
+    recipient: describeRecipient(ctx, locale),
+  }, locale);
 };
 
 /**
@@ -490,18 +537,43 @@ const handleFsmMessage = async (
     redis,
     user,
     locale = 'en',
+    now = Date.now(),
+    inactivityTtlSeconds,
     onComplete,
     onCancel,
+    onEscape,
     onRequestQuote,
   } = {}
 ) => {
   const trimmed = String(text || '').trim();
   const lower = trimmed.toLowerCase();
-  const session = await getSession(phoneNumber, { redis });
+  const session = await getSession(phoneNumber, { redis, now, inactivityTtlSeconds });
+
+  // 0. Global escape keywords (cancel, menu, balance, help) work from EVERY state
+  //    and cleanly wipe any partial draft or expired-session archive.
+  if (PASSTHROUGH_ESCAPE_KEYWORDS.has(lower)) {
+    const hadContext = session.state !== STATES.IDLE || Boolean(session.expired && session.previousSession);
+    if (hadContext) {
+      await clearSession(phoneNumber, { redis });
+      await clearExpiredArchive(phoneNumber, { redis });
+      if (typeof onEscape === 'function') {
+        await onEscape({ keyword: lower, session });
+      } else if (typeof onCancel === 'function') {
+        await onCancel(session);
+      }
+    }
+    return {
+      handled: false,
+      escaped: hadContext,
+      escapeKeyword: lower,
+      state: STATES.IDLE,
+      session: null,
+    };
+  }
 
   // 1. Check for expired session needing a resume prompt
   if (session.expired && session.previousSession) {
-    if (['yes', 'oui', 'si', 'resume', 'y'].includes(lower)) {
+    if (isConfirmReply(lower, ['resume', 'y'])) {
       const resumed = await resumeSession(phoneNumber, { redis });
       if (resumed) {
         const ctx = resumed.context || {};
@@ -509,6 +581,18 @@ const handleFsmMessage = async (
         // amount step instead of resurrecting an expired quote or confirmation.
         if (resumed.state === STATES.AWAITING_AMOUNT) {
           await notify(phoneNumber, `Resumed. How much would you like to send to ${ctx.recipient || ctx.alias || 'the recipient'}?`);
+        const recipient = describeRecipient(ctx, locale);
+        const amount = describeAmount(ctx, locale);
+        if (resumed.state === STATES.AWAITING_AMOUNT) {
+          await notify(phoneNumber, t('fsm_resumed_amount', { recipient }, locale));
+          return { handled: true, state: resumed.state, session: resumed };
+        }
+        if (resumed.state === STATES.AWAITING_CONFIRMATION) {
+          await notify(phoneNumber, t('fsm_resumed_confirm', { amount, recipient }, locale));
+          return { handled: true, state: resumed.state, session: resumed };
+        }
+        if (resumed.state === STATES.AWAITING_PIN) {
+          await notify(phoneNumber, t('fsm_resumed_pin', { amount, recipient }, locale));
           return { handled: true, state: resumed.state, session: resumed };
         }
         await notify(phoneNumber, 'Resumed. What would you like to do?');
@@ -525,6 +609,10 @@ const handleFsmMessage = async (
       }
       await notify(phoneNumber, 'Cancelled. How can I help you today?');
       return { handled: true, state: STATES.IDLE, session: null };
+    } else if (isCancelReply(lower, ['n'])) {
+      await clearExpiredArchive(phoneNumber, { redis });
+      await notify(phoneNumber, t('fsm_resume_declined', {}, locale));
+      return { handled: true, escaped: true, escapeKeyword: lower, state: STATES.IDLE, session: null };
     } else {
       // Informative resume prompt
       await notify(phoneNumber, getResumePrompt(session.previousSession, locale));
@@ -551,6 +639,15 @@ const handleFsmMessage = async (
       await notify(phoneNumber, 'Transaction cancelled. How else can I help you?');
       return { handled: true, state: STATES.IDLE, session: null };
     }
+  // 2. Cancellation at any active state
+  if (session.state !== STATES.IDLE && isCancelReply(lower, ['stop'])) {
+    await clearSession(phoneNumber, { redis });
+    await clearExpiredArchive(phoneNumber, { redis });
+    if (typeof onCancel === 'function') {
+      await onCancel(session);
+    }
+    await notify(phoneNumber, t('fsm_cancelled', {}, locale));
+    return { handled: true, escaped: true, escapeKeyword: lower, state: STATES.IDLE, session: null };
   }
 
   // 3. State-specific processing
@@ -558,7 +655,7 @@ const handleFsmMessage = async (
     case STATES.AWAITING_AMOUNT: {
       const amountMatch = trimmed.match(/^([\d.]+)\s*([a-zA-Z]{2,5})?$/);
       if (!amountMatch) {
-        await notify(phoneNumber, 'Please enter a valid amount (e.g., 50 or 50 XLM) or reply cancel.');
+        await notify(phoneNumber, t('fsm_amount_invalid', {}, locale));
         return { handled: true, state: STATES.AWAITING_AMOUNT, session };
       }
 
@@ -583,27 +680,27 @@ const handleFsmMessage = async (
         { redis }
       );
 
-      const recipient = nextSession.context.recipient || nextSession.context.alias || 'recipient';
-      const feeLine = quote?.fee ? `\nFee: ${quote.fee} ${asset}` : '';
+      const recipient = describeRecipient(nextSession.context, locale);
+      const feeLine = quote?.fee ? `\n${t('payment_fee', { amount: `${quote.fee} ${asset}` }, locale)}` : '';
       await notify(
         phoneNumber,
-        `Please confirm: Send ${amount} ${asset} to ${recipient}.${feeLine}\nReply YES to confirm or NO to cancel.`
+        t('fsm_confirm', { amount: `${amount} ${asset}`, recipient, feeLine }, locale)
       );
       return { handled: true, state: STATES.AWAITING_CONFIRMATION, session: nextSession };
     }
 
     case STATES.AWAITING_CONFIRMATION: {
-      if (['yes', 'oui', 'si', 'confirm', 'y'].includes(lower)) {
+      if (isConfirmReply(lower, ['confirm', 'y'])) {
         const nextSession = await transition(
           phoneNumber,
           STATES.AWAITING_PIN,
           { confirmedAt: new Date().toISOString() },
           { redis }
         );
-        await notify(phoneNumber, 'Please enter your 4-digit PIN to authorize this transfer:');
+        await notify(phoneNumber, t('fsm_pin_prompt', {}, locale));
         return { handled: true, state: STATES.AWAITING_PIN, session: nextSession };
       }
-      await notify(phoneNumber, 'Please reply YES to authorize the transfer or NO to cancel.');
+      await notify(phoneNumber, t('fsm_confirm_invalid', {}, locale));
       return { handled: true, state: STATES.AWAITING_CONFIRMATION, session };
     }
 
@@ -623,7 +720,7 @@ const handleFsmMessage = async (
         await clearSession(phoneNumber, { redis });
         return { handled: true, state: STATES.IDLE, session: null, completed: true };
       }
-      await notify(phoneNumber, 'Please enter a valid PIN (4 to 6 digits) or reply cancel.');
+      await notify(phoneNumber, t('fsm_pin_invalid', {}, locale));
       return { handled: true, state: STATES.AWAITING_PIN, session };
     }
 
@@ -641,9 +738,14 @@ module.exports = {
   CANCEL_KEYWORDS,
   isEscapeCommand,
   clearDraftPayload,
+  DEFAULT_INACTIVITY_TTL_SECONDS,
+  ESCAPE_KEYWORDS,
+  isEscapeKeyword,
+  isSessionInactive,
   saveSession,
   getSession,
   clearSession,
+  clearExpiredArchive,
   transition,
   resumeSession,
   getResumePrompt,

@@ -197,6 +197,7 @@ POST /api/compliance/pin         { phoneNumber, pin }
 ```text
 POST /api/sim/message           { phoneNumber, name?, text }   -> { replies: ["…"] }
 GET  /api/sim/messages/:phone?since=<ISO date>                 -> { messages: [{ direction, text, createdAt }] }
+GET  /api/sim/transfers/:phone                                 -> { transfers: [{ id, receiptId, amount, asset, status, txHash, explorerUrl, createdAt, updatedAt }] }
 ```
 
 Runs the same `processMessage` pipeline the WhatsApp webhook uses and returns its replies directly in the response instead of sending them through Meta, so a chat client can drive the bot without a WhatsApp number.
@@ -250,6 +251,11 @@ BOT_RATE_MAX=20
 # Stellar
 STELLAR_NETWORK=testnet
 STELLAR_HORIZON_URL=https://horizon-testnet.stellar.org
+# Fee bumps: fallback per-operation fee, and the most a fee bump may offer (stroops)
+STELLAR_BASE_FEE_STROOPS=100
+STELLAR_FEE_BUMP_MAX_FEE_STROOPS=1000000
+# Optional: startup fails if this is not the passphrase of STELLAR_NETWORK
+# STELLAR_NETWORK_PASSPHRASE="Test SDF Network ; September 2015"
 
 # Optional: expose the unauthenticated REST wallet API (off in prod by default)
 ENABLE_WALLET_REST_API=false

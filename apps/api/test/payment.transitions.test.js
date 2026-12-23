@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 
 const {
   PAYMENT_STATUSES,
+  PAYMENT_TRANSITIONS,
   PaymentTransitionError,
   isValidPaymentTransition,
   validatePaymentTransition,
@@ -171,5 +172,121 @@ describe('transitionPaymentState (Compare-And-Set & Actor Audit)', () => {
       },
       (err) => err instanceof PaymentTransitionError && err.code === 'CONCURRENCY_CONFLICT'
     );
+  });
+});
+
+// Written out by hand rather than derived from PAYMENT_TRANSITIONS, so that
+// loosening the production matrix fails here instead of silently passing.
+//
+// Issue #1127 names map to stored statuses as follows:
+//   COMPLETED -> success, REFUNDED -> reversed, CANCELLED -> cancelled.
+const EXPECTED_TRANSITIONS = {
+  processing: ['pending', 'success', 'failed', 'cancelled', 'reversed'],
+  pending: ['success', 'failed', 'expired', 'escalated', 'resolved', 'cancelled', 'processing', 'reversed'],
+  escalated: ['processing', 'resolved', 'failed', 'success', 'reversed'],
+  failed: ['processing', 'reversed'],
+  expired: ['processing'],
+  success: ['reversed'], // Settled: the only way out is a reversal.
+  cancelled: [],
+  resolved: [],
+  reversed: [],
+};
+const EXPECTED_STATUSES = Object.keys(EXPECTED_TRANSITIONS);
+const TERMINAL_STATUSES = ['cancelled', 'resolved', 'reversed'];
+
+const assertIllegalTransition = (err, from, to) => {
+  assert.ok(err instanceof PaymentTransitionError);
+  assert.equal(err.name, 'PaymentTransitionError');
+  assert.equal(err.code, 'INVALID_TRANSITION');
+  assert.equal(err.statusCode, 400);
+  assert.deepEqual(err.details, { currentStatus: from, targetStatus: to });
+  const allowed = EXPECTED_TRANSITIONS[from].join(', ') || 'none (terminal state)';
+  assert.equal(
+    err.message,
+    `Cannot transition payment from "${from}" to "${to}". Allowed next states: ${allowed}`
+  );
+  return true;
+};
+
+describe('Exhaustive (from, to) transition matrix (#1127)', () => {
+  test('the expected matrix covers every production status', () => {
+    assert.deepEqual([...PAYMENT_STATUSES].sort(), [...EXPECTED_STATUSES].sort());
+    assert.deepEqual(Object.keys(PAYMENT_TRANSITIONS).sort(), [...EXPECTED_STATUSES].sort());
+  });
+
+  for (const from of EXPECTED_STATUSES) {
+    for (const to of EXPECTED_STATUSES) {
+      const allowed = from === to || EXPECTED_TRANSITIONS[from].includes(to);
+
+      test(`${from} -> ${to} is ${allowed ? 'allowed' : 'rejected'}`, async () => {
+        assert.equal(isValidPaymentTransition(from, to), allowed);
+
+        if (allowed) {
+          assert.doesNotThrow(() => validatePaymentTransition(from, to));
+          return;
+        }
+
+        assert.throws(
+          () => validatePaymentTransition(from, to),
+          (err) => assertIllegalTransition(err, from, to)
+        );
+
+        // The write path must reject it too, before touching the row.
+        let writes = 0;
+        const write = async () => {
+          writes += 1;
+          return { count: 1 };
+        };
+        const db = {
+          transaction: {
+            findUnique: async () => ({ id: 'tx_matrix', status: from, metadata: {} }),
+            updateMany: write,
+            update: write,
+          },
+        };
+        await assert.rejects(
+          transitionPaymentState({ db, transactionId: 'tx_matrix', fromState: from, toState: to }),
+          (err) => assertIllegalTransition(err, from, to)
+        );
+        assert.equal(writes, 0);
+      });
+    }
+  }
+
+  for (const from of TERMINAL_STATUSES) {
+    test(`terminal state ${from} has zero outgoing transitions`, () => {
+      assert.deepEqual(PAYMENT_TRANSITIONS[from], []);
+      const reachable = PAYMENT_STATUSES.filter((to) => to !== from && isValidPaymentTransition(from, to));
+      assert.deepEqual(reachable, []);
+    });
+  }
+
+  test('success can only be reversed, never returned to an active or failed state', () => {
+    const reachable = PAYMENT_STATUSES.filter((to) => to !== 'success' && isValidPaymentTransition('success', to));
+    assert.deepEqual(reachable, ['reversed']);
+  });
+
+  for (const from of EXPECTED_STATUSES) {
+    test(`${from} -> unknown status is rejected with INVALID_STATUS`, () => {
+      assert.throws(
+        () => validatePaymentTransition(from, 'not_a_status'),
+        (err) => {
+          assert.ok(err instanceof PaymentTransitionError);
+          assert.equal(err.code, 'INVALID_STATUS');
+          assert.match(err.message, /Invalid payment status "not_a_status"/);
+          assert.deepEqual(err.details, { currentStatus: from, targetStatus: 'not_a_status' });
+          return true;
+        }
+      );
+    });
+  }
+
+  test('unknown current status is rejected for every target', () => {
+    for (const to of EXPECTED_STATUSES) {
+      assert.throws(
+        () => validatePaymentTransition('not_a_status', to),
+        (err) => err instanceof PaymentTransitionError && err.code === 'INVALID_TRANSITION'
+      );
+    }
   });
 });

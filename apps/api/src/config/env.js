@@ -18,7 +18,15 @@ const stellarAllowMainnet = String(process.env.STELLAR_ALLOW_MAINNET || '').toLo
 const { profile: stellarProfile, problems: stellarNetworkProblems } = resolveNetworkProfile({
   network: rawStellarNetwork,
   horizonUrl: process.env.STELLAR_HORIZON_URL || null,
-  horizonUrls: stellarHorizonUrls,
+  // HORIZON_URL is not read to pick an endpoint, but a deployment that sets
+  // it means it, so it is held to the same network as the rest (#1101).
+  horizonUrls: [...stellarHorizonUrls, ...(process.env.HORIZON_URL ? [process.env.HORIZON_URL.trim()] : [])],
+  networkPassphrase: process.env.STELLAR_NETWORK_PASSPHRASE || null,
+  sorobanRpcUrl: process.env.SOROBAN_RPC_URL || null,
+  sorobanRpcUrls: (process.env.SOROBAN_RPC_URLS || '')
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean),
   usdcIssuer: process.env.STELLAR_USDC_ISSUER || null,
   allowMainnet: stellarAllowMainnet,
   enableFriendbot: String(process.env.STELLAR_ENABLE_FRIENDBOT || '').toLowerCase() === 'true',
@@ -96,6 +104,14 @@ module.exports = {
     // reply such as "balance" is answered as a command instead of being read as
     // the next step of the abandoned draft.
     fsmInactivityTtlMinutes: Number(process.env.FSM_INACTIVITY_TTL_MINUTES || 15),
+    // SendAm locales (en, fr, es) the fallback template is approved in. A
+    // customer whose locale is not listed gets fallbackTemplateLanguage. Unset
+    // lists only that language, so nothing unapproved is ever requested.
+    fallbackTemplateLocales: (process.env.WHATSAPP_FALLBACK_TEMPLATE_LOCALES
+      || process.env.WHATSAPP_FALLBACK_TEMPLATE_LANGUAGE || 'en')
+      .split(',')
+      .map((locale) => locale.trim().toLowerCase())
+      .filter(Boolean),
   },
   limits: {
     maxSendAmount: Number(process.env.MAX_SEND_AMOUNT || 1000),
@@ -266,6 +282,7 @@ module.exports = {
     fxMaxRateAgeMs: Number(process.env.PRICING_FX_MAX_RATE_AGE_MS || 60000),
     fxMinProviders: Number(process.env.PRICING_FX_MIN_PROVIDERS || 1),
     fxMaxDisagreementBps: Number(process.env.PRICING_FX_MAX_DISAGREEMENT_BPS || 200),
+    maxSpreadBps: process.env.PRICING_FX_MAX_SPREAD_BPS ? Number(process.env.PRICING_FX_MAX_SPREAD_BPS) : null,
     fxAlertWebhookUrl: process.env.PRICING_FX_ALERT_WEBHOOK_URL || process.env.ERROR_MONITOR_WEBHOOK_URL,
     fxAlertToken: process.env.PRICING_FX_ALERT_TOKEN || process.env.ERROR_MONITOR_TOKEN,
     fxAlertCooldownMs: Number(process.env.PRICING_FX_ALERT_COOLDOWN_MS || 60000),
@@ -280,7 +297,7 @@ module.exports = {
     // component of the built-in fallback schedule used when no rule matches.
     feeRateBps: Number(process.env.PRICING_FEE_RATE_BPS || 100),
     feeRuleCacheTtlMs: Number(process.env.PRICING_FEE_RULE_CACHE_TTL_MS || 30000),
-    supportedFiatCurrencies: (process.env.SUPPORTED_FIAT_CURRENCIES || 'NGN,GHS,USD,EUR,GBP')
+    supportedFiatCurrencies: (process.env.SUPPORTED_FIAT_CURRENCIES || 'NGN,GHS,KES,USD,EUR,GBP')
       .split(',')
       .map((currency) => currency.trim().toUpperCase())
       .filter(Boolean),

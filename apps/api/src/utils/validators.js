@@ -3,6 +3,12 @@ const { assertValidAmount } = require('./money');
 
 const DEFAULT_REGION = process.env.DEFAULT_PHONE_REGION || 'NG';
 
+const RECIPIENT_COUNTRY_CURRENCIES = Object.freeze({
+  NG: 'NGN',
+  GH: 'GHS',
+  KE: 'KES',
+});
+
 /**
  * Canonicalizes a phone number into standard E.164 international format.
  *
@@ -125,8 +131,43 @@ const isValidAmount = (amount, asset = 'XLM') => {
   }
 };
 
+const getPhoneCountry = (phone, defaultRegion = DEFAULT_REGION) => {
+  if (typeof phone !== 'string' || !phone.trim()) return null;
+
+  const raw = phone.trim();
+  try {
+    const parsed = parsePhoneNumberWithError(raw, defaultRegion);
+    if (parsed && parsed.isValid() && parsed.country) {
+      return parsed.country;
+    }
+  } catch (_err) {
+    // Fall through to retry with leading +
+  }
+
+  if (!raw.startsWith('+')) {
+    try {
+      const parsed = parsePhoneNumberWithError(`+${raw}`, defaultRegion);
+      if (parsed && parsed.isValid() && parsed.country) {
+        return parsed.country;
+      }
+    } catch (_err) {
+      // Fall through
+    }
+  }
+
+  return null;
+};
+
+const getRecipientDisplayCurrency = (phone, defaultRegion = DEFAULT_REGION) => {
+  const country = getPhoneCountry(phone, defaultRegion);
+  return (country && RECIPIENT_COUNTRY_CURRENCIES[country]) || null;
+};
+
 module.exports = {
+  RECIPIENT_COUNTRY_CURRENCIES,
   canonicalizePhoneNumber,
   isValidPhoneNumber,
+  getPhoneCountry,
+  getRecipientDisplayCurrency,
   isValidAmount,
 };

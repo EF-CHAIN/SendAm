@@ -658,4 +658,96 @@ describe('voice controls and swipe integration', () => {
     expect(timeDisplay()).toBe('0:02 / 0:05');
     expect(Clipboard.setStringAsync).not.toHaveBeenCalled();
   });
+
+  it('renders expandable ASR transcript preview and parsed intent badge on voice bubbles', async () => {
+    const message = {
+      id: 'voice-asr',
+      sender: 'user',
+      type: 'voice',
+      isVoice: true,
+      duration: 6,
+      text: 'Voice note (0:06)',
+      transcript: 'Abeg send 5000 Naira to +2348000000002',
+      parsedIntent: {
+        action: 'send',
+        amount: 5000,
+        currency: 'NGN',
+        recipient: '+2348000000002',
+      },
+    };
+
+    await act(async () => {
+      renderer = create(<MessageList messages={[message]} />);
+    });
+
+    // Parsed intent badge is visible immediately
+    const intentBadge = findByTestID(renderer.toJSON(), 'voice-intent-badge');
+    expect(intentBadge).not.toBeNull();
+    expect(JSON.stringify(intentBadge)).toContain('SEND · 5000 NGN · → +2348000000002');
+
+    // Transcript panel is collapsed by default
+    expect(findByTestID(renderer.toJSON(), 'voice-transcript-panel')).toBeNull();
+    const toggle = renderer.root.findByProps({ testID: 'voice-transcript-toggle' });
+    expect(toggle.props.accessibilityState).toEqual({ expanded: false });
+
+    // Expand transcript
+    await act(async () => {
+      toggle.props.onPress();
+    });
+    const panel = findByTestID(renderer.toJSON(), 'voice-transcript-panel');
+    expect(panel).not.toBeNull();
+    expect(JSON.stringify(panel)).toContain(message.transcript);
+    expect(
+      renderer.root.findByProps({ testID: 'voice-transcript-toggle' }).props.accessibilityState,
+    ).toEqual({ expanded: true });
+
+    // Collapse transcript
+    await act(async () => {
+      renderer.root.findByProps({ testID: 'voice-transcript-toggle' }).props.onPress();
+    });
+    expect(findByTestID(renderer.toJSON(), 'voice-transcript-panel')).toBeNull();
+  });
+
+  it('handles missing audio playback APIs gracefully when toggling play/pause', async () => {
+    const originalSpeechSynthesis = global.window?.speechSynthesis;
+    if (global.window) {
+      delete global.window.speechSynthesis;
+    }
+
+    try {
+      const message = {
+        id: 'voice-headless',
+        sender: 'user',
+        type: 'voice',
+        isVoice: true,
+        duration: 4,
+        text: 'Voice note (0:04)',
+        transcript: 'Send 10 USDC to +2348000000003',
+      };
+
+      await act(async () => {
+        renderer = create(<MessageList messages={[message]} />);
+      });
+
+      const playBtn = renderer.root.findByProps({ testID: 'voice-play-button' });
+      expect(playBtn.props.accessibilityLabel).toBe('Play voice note');
+
+      await act(async () => {
+        playBtn.props.onPress();
+      });
+      expect(
+        renderer.root.findByProps({ testID: 'voice-play-button' }).props.accessibilityLabel,
+      ).toBe('Pause voice note');
+
+      await act(async () => {
+        jest.advanceTimersByTime(1100);
+      });
+      const timeDisplay = findByTestID(renderer.toJSON(), 'voice-time-display').children.join('');
+      expect(timeDisplay).toBe('0:01 / 0:04');
+    } finally {
+      if (global.window && originalSpeechSynthesis !== undefined) {
+        global.window.speechSynthesis = originalSpeechSynthesis;
+      }
+    }
+  });
 });

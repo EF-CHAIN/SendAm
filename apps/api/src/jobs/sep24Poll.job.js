@@ -6,6 +6,217 @@ const config = require('../config/env');
 const logger = require('../utils/logger');
 const { increment, setGauge } = require('../observability/metrics');
 const { outboundHeaders } = require('../observability/context');
+const { t } = require('../i18n/messages');
+
+/**
+ * Monotonic progression ranks for SEP-24 transaction lifecycle states (#1382).
+ * Active states advance monotonically; terminal states (>= 100) are immutable.
+ */
+const SEP24_STATUS_RANK = Object.freeze({
+  incomplete: 0,
+  pending_user_transfer_start: 10,
+  pending_user: 15,
+  pending_trust: 15,
+  pending_user_transfer_complete: 20,
+  pending_external: 30,
+  pending_anchor: 40,
+  pending_stellar: 50,
+  completed: 100,
+  refunded: 100,
+  expired: 100,
+  error: 100,
+  no_market: 100,
+  too_small: 100,
+  too_large: 100,
+});
+
+const SEP24_TERMINAL_SET = Object.freeze(new Set([
+  'completed',
+  'refunded',
+  'expired',
+  'error',
+  'no_market',
+  'too_small',
+  'too_large',
+]));
+
+const canTransitionSep24Status = (currentStatus, nextStatus) => {
+  const next = String(nextStatus || '').trim().toLowerCase();
+  if (!(next in SEP24_STATUS_RANK)) {
+    return {
+      allowed: false,
+      duplicate: false,
+      regressive: false,
+      terminalLocked: false,
+      reason: 'unknown_status',
+    };
+  }
+  const current = currentStatus ? String(currentStatus).trim().toLowerCase() : null;
+  if (!current || !(current in SEP24_STATUS_RANK)) {
+    return {
+      allowed: true,
+      duplicate: false,
+      regressive: false,
+      terminalLocked: false,
+      reason: 'initial_status',
+    };
+  }
+  if (current === next) {
+    return {
+      allowed: false,
+      duplicate: true,
+      regressive: false,
+      terminalLocked: SEP24_TERMINAL_SET.has(current),
+      reason: 'duplicate_status',
+    };
+  }
+  if (SEP24_TERMINAL_SET.has(current)) {
+    return {
+      allowed: false,
+      duplicate: false,
+      regressive: true,
+      terminalLocked: true,
+      reason: 'terminal_status_immutable',
+    };
+  }
+  if (SEP24_STATUS_RANK[next] < SEP24_STATUS_RANK[current]) {
+    return {
+      allowed: false,
+      duplicate: false,
+      regressive: true,
+      terminalLocked: false,
+      reason: 'regressive_status_transition',
+    };
+  }
+  return {
+    allowed: true,
+    duplicate: false,
+    regressive: false,
+    terminalLocked: false,
+    reason: 'forward_transition',
+  };
+};
+
+const reconcileCompletedSep24ToLedger = async ({
+  transaction,
+  anchorTransactionId,
+  kind = 'deposit',
+  assetCode = 'USDC',
+  amount = null,
+  amountFee = null,
+  stellarTransactionId = null,
+  prismaClient = null,
+  recordClearingTransferFn = null,
+} = {}) => {
+  const refBase = `sep24:${String(anchorTransactionId || transaction?.id || '').trim()}`;
+  const settlementRef = `${refBase}:settlement`;
+  const existingSep24 = transaction?.metadata?.sep24 || {};
+
+  if (existingSep24.ledgerReconciled && existingSep24.ledgerEntryId) {
+    return {
+      reconciled: false,
+      alreadyReconciled: true,
+      reference: existingSep24.ledgerReference || settlementRef,
+      ledgerEntryId: existingSep24.ledgerEntryId,
+    };
+  }
+
+  const resolvedAmount = amount != null && String(amount).trim() !== ''
+    ? String(amount).trim()
+    : (transaction?.amount != null ? String(transaction.amount).trim() : null);
+
+  if (!resolvedAmount || Number(resolvedAmount) <= 0 || !Number.isFinite(Number(resolvedAmount))) {
+    return {
+      reconciled: false,
+      alreadyReconciled: false,
+      skipped: true,
+      reason: 'non_positive_amount',
+      reference: settlementRef,
+    };
+  }
+
+  if (!recordClearingTransferFn && !prismaClient?.ledgerEntry?.create) {
+    return {
+      reconciled: false,
+      alreadyReconciled: false,
+      skipped: true,
+      reason: 'ledger_unavailable',
+      reference: settlementRef,
+    };
+  }
+
+  if (prismaClient?.ledgerEntry?.findFirst) {
+    const existing = await prismaClient.ledgerEntry.findFirst({
+      where: { reference: settlementRef },
+    });
+    if (existing) {
+      return {
+        reconciled: false,
+        alreadyReconciled: true,
+        reference: settlementRef,
+        ledgerEntryId: existing.id || null,
+      };
+    }
+  }
+
+  const { CLEARING_ACCOUNTS, recordClearingTransfer } = require('../payment/doubleEntryLedger');
+  const writer = recordClearingTransferFn || recordClearingTransfer;
+  const isWithdrawal = String(kind || '').toLowerCase().includes('withdraw');
+  const customerAccount = transaction?.userId
+    ? `user:${transaction.userId}`
+    : CLEARING_ACCOUNTS.CUSTOMER_DEPOSITS;
+  const currency = String(assetCode || transaction?.asset || 'USDC').trim().toUpperCase();
+
+  const entry = await writer({
+    debitAccountId: isWithdrawal ? customerAccount : CLEARING_ACCOUNTS.STELLAR_SETTLEMENT,
+    creditAccountId: isWithdrawal ? CLEARING_ACCOUNTS.OFFRAMP_SUSPENSE : customerAccount,
+    amount: resolvedAmount,
+    currency,
+    description: `SEP-24 ${isWithdrawal ? 'withdrawal' : 'deposit'} settlement (${anchorTransactionId})`,
+    transactionId: transaction?.id || null,
+    reference: settlementRef,
+    metadata: {
+      rail: 'sep24',
+      kind: isWithdrawal ? 'withdrawal' : 'deposit',
+      anchorTransactionId,
+      ...(stellarTransactionId ? { stellarTransactionId } : {}),
+    },
+    prisma: prismaClient,
+  });
+
+  let feeEntry = null;
+  if (amountFee != null && Number(amountFee) > 0 && Number.isFinite(Number(amountFee))) {
+    const feeRef = `${refBase}:fee`;
+    const existingFee = prismaClient?.ledgerEntry?.findFirst
+      ? await prismaClient.ledgerEntry.findFirst({ where: { reference: feeRef } })
+      : null;
+    if (!existingFee) {
+      feeEntry = await writer({
+        debitAccountId: customerAccount,
+        creditAccountId: CLEARING_ACCOUNTS.PLATFORM_FEE_REVENUE,
+        amount: String(amountFee).trim(),
+        currency,
+        description: `SEP-24 ${isWithdrawal ? 'withdrawal' : 'deposit'} anchor fee (${anchorTransactionId})`,
+        transactionId: transaction?.id || null,
+        reference: feeRef,
+        metadata: {
+          rail: 'sep24',
+          kind: isWithdrawal ? 'withdrawal' : 'deposit',
+          anchorTransactionId,
+        },
+        prisma: prismaClient,
+      });
+    }
+  }
+
+  return {
+    reconciled: true,
+    alreadyReconciled: false,
+    reference: settlementRef,
+    ledgerEntryId: entry?.id || null,
+    feeLedgerEntryId: feeEntry?.id || null,
+  };
+};
 
 const getDefaultPrisma = () => {
   try {
@@ -80,12 +291,114 @@ const SEP24_TO_INTERNAL_STATUS = Object.freeze({
 const DEFAULT_POLL_INTERVAL_MS = 15000;
 const DEFAULT_BATCH_SIZE = 50;
 
+// Adaptive polling backoff thresholds (#1382): fast initially (<10m),
+// slower after 10m, and gentle long-tail backoff after 60m or consecutive errors.
+const ADAPTIVE_POLL_FAST_MS = 15_000;
+const ADAPTIVE_POLL_SLOW_THRESHOLD_MS = 10 * 60 * 1000;
+const ADAPTIVE_POLL_MEDIUM_MS = 60_000;
+const ADAPTIVE_POLL_LONG_THRESHOLD_MS = 60 * 60 * 1000;
+const ADAPTIVE_POLL_SLOW_MS = 300_000;
+const ADAPTIVE_POLL_MAX_MS = 600_000;
+
+/**
+ * Computes the adaptive poll interval for an active SEP-24 transaction based on
+ * its elapsed age and consecutive error count.
+ *
+ * - Age < 10 minutes: fast polling (`15s` default)
+ * - 10 minutes <= Age < 60 minutes: medium polling (`60s` default)
+ * - Age >= 60 minutes: slow polling (`300s` default)
+ * - Consecutive poll errors multiply the base interval exponentially up to `maxMs`.
+ */
+const computeAdaptivePollIntervalMs = ({
+  createdAt = null,
+  startedAt = null,
+  consecutiveErrors = 0,
+  nowMs = Date.now(),
+  fastMs = ADAPTIVE_POLL_FAST_MS,
+  mediumMs = ADAPTIVE_POLL_MEDIUM_MS,
+  slowMs = ADAPTIVE_POLL_SLOW_MS,
+  slowAfterMs = ADAPTIVE_POLL_SLOW_THRESHOLD_MS,
+  longAfterMs = ADAPTIVE_POLL_LONG_THRESHOLD_MS,
+  maxMs = ADAPTIVE_POLL_MAX_MS,
+} = {}) => {
+  const originRaw = startedAt || createdAt;
+  const originMs = originRaw instanceof Date
+    ? originRaw.getTime()
+    : (typeof originRaw === 'number' ? originRaw : Date.parse(String(originRaw || '')));
+  const ageMs = Number.isFinite(originMs) ? Math.max(0, nowMs - originMs) : 0;
+
+  let baseIntervalMs = fastMs;
+  if (ageMs >= longAfterMs) {
+    baseIntervalMs = slowMs;
+  } else if (ageMs >= slowAfterMs) {
+    baseIntervalMs = mediumMs;
+  }
+
+  const errCount = Math.max(0, Math.floor(Number(consecutiveErrors) || 0));
+  const multiplier = errCount > 0 ? (2 ** Math.min(errCount, 4)) : 1;
+  return Math.min(maxMs, Math.round(baseIntervalMs * multiplier));
+};
+
+/**
+ * Determines whether a SEP-24 transaction is due for another poll tick at `nowMs`.
+ * Transactions that have never been polled are always immediately due.
+ */
+const isTransactionDueForPoll = (transaction, nowMs = Date.now(), options = {}) => {
+  const sep24 = transaction?.metadata?.sep24;
+  if (!sep24 || typeof sep24 !== 'object') return true;
+
+  if (sep24.nextPollAt) {
+    const nextMs = Date.parse(String(sep24.nextPollAt));
+    if (Number.isFinite(nextMs)) {
+      return nowMs >= nextMs;
+    }
+  }
+
+  if (!sep24.lastPolledAt) return true;
+  const lastMs = Date.parse(String(sep24.lastPolledAt));
+  if (!Number.isFinite(lastMs)) return true;
+
+  const intervalMs = computeAdaptivePollIntervalMs({
+    createdAt: transaction?.createdAt,
+    startedAt: sep24.startedAt,
+    consecutiveErrors: sep24.consecutivePollErrors || 0,
+    nowMs,
+    ...options,
+  });
+  return (nowMs - lastMs) >= intervalMs;
+};
+
 const isTerminalSep24Status = (status) =>
   SEP24_TERMINAL_STATUSES.includes(String(status || '').trim().toLowerCase());
 
 const isKnownSep24Status = (status) =>
   SEP24_STATUSES.includes(String(status || '').trim().toLowerCase());
 
+// Statuses that produce a customer alert; each has a `sep24_<status>` key in
+// i18n/messages.js (en, fr, es) — #1316.
+const SEP24_NOTIFIED_STATUSES = Object.freeze([
+  'pending_user_transfer_start',
+  'pending_user_transfer_complete',
+  'pending_trust',
+  'pending_user',
+  'pending_external',
+  'pending_anchor',
+  'pending_stellar',
+  'completed',
+  'refunded',
+  'expired',
+  'error',
+  'no_market',
+  'too_small',
+  'too_large',
+]);
+
+/**
+ * Customer-facing text for a SEP-24 status change, in the customer's locale
+ * (falls back to en). Amounts, references, anchor messages and links are
+ * passed through unchanged; only the surrounding wording is translated.
+ * Returns null for statuses that do not notify.
+ */
 const formatSep24StatusMessage = ({
   anchorStatus,
   kind = 'deposit',
@@ -95,50 +408,23 @@ const formatSep24StatusMessage = ({
   message,
   moreInfoUrl,
   stellarTransactionId,
+  locale = 'en',
 } = {}) => {
   const status = String(anchorStatus || '').trim().toLowerCase();
-  if (!status || status === 'incomplete') return null;
+  if (!SEP24_NOTIFIED_STATUSES.includes(status)) return null;
 
-  const actionLabel = String(kind).toLowerCase().includes('withdraw') ? 'withdrawal' : 'deposit';
-  const amountText = amount ? `${amount} ${assetCode}` : assetCode;
-  const refText = anchorTransactionId ? ` (Ref: ${anchorTransactionId})` : '';
-  const detailText = message ? `: ${message}` : '';
-  const linkText = moreInfoUrl ? ` Details: ${moreInfoUrl}` : '';
+  const isWithdrawal = String(kind).toLowerCase().includes('withdraw');
+  const params = {
+    action: t(isWithdrawal ? 'sep24_action_withdrawal' : 'sep24_action_deposit', {}, locale),
+    amount: amount ? `${amount} ${assetCode}` : assetCode,
+    asset: assetCode,
+    ref: anchorTransactionId ? t('sep24_ref', { id: anchorTransactionId }, locale) : '',
+    detail: message ? t('sep24_detail', { message }, locale) : '',
+    link: moreInfoUrl ? t('sep24_link', { url: moreInfoUrl }, locale) : '',
+    stellarTx: stellarTransactionId ? t('sep24_stellar_tx', { id: stellarTransactionId }, locale) : '',
+  };
 
-  switch (status) {
-    case 'pending_user_transfer_start':
-      return `Action needed: please send your ${amountText} to complete your ${actionLabel}${refText}.${linkText}`;
-    case 'pending_user_transfer_complete':
-      return `Transfer received: your ${amountText} ${actionLabel} is now being processed${refText}.`;
-    case 'pending_trust':
-      return `Action needed: please establish a trustline for ${assetCode} to receive your ${amountText} ${actionLabel}${refText}.`;
-    case 'pending_user':
-      return `Action required: our partner needs additional confirmation for your ${amountText} ${actionLabel}${refText}.${detailText}${linkText}`;
-    case 'pending_external':
-      return `Update: your ${amountText} ${actionLabel} is awaiting external payment rail confirmation${refText}.`;
-    case 'pending_anchor':
-      return `Update: your ${amountText} ${actionLabel} is being processed by our anchor partner${refText}.`;
-    case 'pending_stellar':
-      return `Update: your ${amountText} ${actionLabel} is settling on the Stellar network${refText}.`;
-    case 'completed':
-      return `Your ${amountText} ${actionLabel} has been completed${refText}.${
-        stellarTransactionId ? ` Stellar tx: ${stellarTransactionId}.` : ''
-      }`;
-    case 'refunded':
-      return `Your ${amountText} ${actionLabel} has been refunded${refText}${detailText}.`;
-    case 'expired':
-      return `Your ${amountText} ${actionLabel} session has expired${refText}. Please start a new request when ready.`;
-    case 'error':
-      return `Your ${amountText} ${actionLabel} failed${refText}${detailText}. Please contact support if funds were debited.`;
-    case 'no_market':
-      return `Your ${amountText} ${actionLabel} could not be completed because the market is currently unavailable${refText}.`;
-    case 'too_small':
-      return `Your ${amountText} ${actionLabel} failed because the amount is below the minimum limit${refText}.`;
-    case 'too_large':
-      return `Your ${amountText} ${actionLabel} failed because the amount exceeds the maximum limit${refText}.`;
-    default:
-      return null;
-  }
+  return t(`sep24_${status}`, params, locale);
 };
 
 const fetchAnchorTransaction = async ({
@@ -187,6 +473,8 @@ const applySep24StatusUpdate = async ({
   notify = getDefaultNotify(),
   writeAuditLog = getDefaultAuditLogger(),
   appendEvent = getDefaultEventAppender(),
+  recordClearingTransfer = null,
+  nowMs = Date.now(),
 } = {}) => {
   if (!transaction) {
     throw new Error('transaction is required to apply SEP-24 status update');
@@ -215,34 +503,43 @@ const applySep24StatusUpdate = async ({
     ? String(existingSep24.anchorStatus).trim().toLowerCase()
     : null;
 
-  if (currentAnchorStatus && isTerminalSep24Status(currentAnchorStatus)) {
+  const transition = canTransitionSep24Status(currentAnchorStatus, nextAnchorStatus);
+  if (!transition.allowed) {
+    if (transition.regressive) {
+      increment('sendam_sep24_regressive_transitions_blocked_total', {
+        from: currentAnchorStatus || 'none',
+        to: nextAnchorStatus,
+        source,
+      });
+      logger.warn('sep24_regressive_status_ignored', {
+        transactionId: transaction.id,
+        anchorTransactionId,
+        fromAnchorStatus: currentAnchorStatus,
+        attemptedAnchorStatus: nextAnchorStatus,
+        reason: transition.reason,
+        source,
+      });
+    }
     return {
       updated: false,
-      duplicate: currentAnchorStatus === nextAnchorStatus,
-      ignoredTerminal: currentAnchorStatus !== nextAnchorStatus,
+      duplicate: transition.duplicate,
+      ignoredTerminal: transition.terminalLocked && !transition.duplicate,
+      ignoredRegression: transition.regressive,
       transactionId: transaction.id,
       anchorTransactionId,
-      anchorStatus: currentAnchorStatus,
+      anchorStatus: currentAnchorStatus || nextAnchorStatus,
+      attemptedStatus: nextAnchorStatus,
       internalStatus: transaction.status,
       notified: false,
-    };
-  }
-
-  if (currentAnchorStatus === nextAnchorStatus) {
-    return {
-      updated: false,
-      duplicate: true,
-      ignoredTerminal: false,
-      transactionId: transaction.id,
-      anchorTransactionId,
-      anchorStatus: nextAnchorStatus,
-      internalStatus: transaction.status,
-      notified: false,
+      ledgerReconciliation: {
+        reconciled: false,
+        alreadyReconciled: Boolean(existingSep24.ledgerReconciled),
+      },
     };
   }
 
   const internalStatus = SEP24_TO_INTERNAL_STATUS[nextAnchorStatus];
-  const nowIso = new Date().toISOString();
+  const nowIso = new Date(nowMs).toISOString();
   const stellarTransactionId = anchorTransaction?.stellar_transaction_id
     || anchorTransaction?.stellar_tx_id
     || existingSep24.stellarTransactionId
@@ -280,6 +577,30 @@ const applySep24StatusUpdate = async ({
     ? [...existingSep24.notifiedStatuses]
     : [];
 
+  let ledgerReconciliation = null;
+  if (nextAnchorStatus === 'completed') {
+    ledgerReconciliation = await reconcileCompletedSep24ToLedger({
+      transaction,
+      anchorTransactionId,
+      kind,
+      assetCode,
+      amount: amountOut || amountIn || (transaction.amount && transaction.amount !== '0' ? transaction.amount : null),
+      amountFee,
+      stellarTransactionId,
+      prismaClient,
+      recordClearingTransferFn: recordClearingTransfer,
+    });
+  }
+
+  const pollIntervalMs = isTerminalSep24Status(nextAnchorStatus)
+    ? null
+    : computeAdaptivePollIntervalMs({
+      createdAt: transaction.createdAt,
+      startedAt: anchorTransaction?.started_at || existingSep24.startedAt || null,
+      consecutiveErrors: 0,
+      nowMs,
+    });
+
   let updatedSep24Meta = {
     ...existingSep24,
     anchorTransactionId,
@@ -300,6 +621,24 @@ const applySep24StatusUpdate = async ({
     updatedAt: nowIso,
     statusHistory: nextHistory,
     notifiedStatuses,
+    ...(source === 'poll' ? {
+      lastPolledAt: nowIso,
+      pollAttempts: (Number(existingSep24.pollAttempts) || 0) + 1,
+      consecutivePollErrors: 0,
+      ...(pollIntervalMs != null ? {
+        pollIntervalMs,
+        nextPollAt: new Date(nowMs + pollIntervalMs).toISOString(),
+      } : {
+        pollIntervalMs: null,
+        nextPollAt: null,
+      }),
+    } : {}),
+    ...(ledgerReconciliation?.reconciled ? {
+      ledgerReconciled: true,
+      ledgerReconciledAt: nowIso,
+      ledgerEntryId: ledgerReconciliation.ledgerEntryId,
+      ledgerReference: ledgerReconciliation.reference,
+    } : {}),
   };
 
   let updatedTransaction = transaction;
@@ -369,6 +708,8 @@ const applySep24StatusUpdate = async ({
     || null;
 
   const notificationText = formatSep24StatusMessage({
+    // Same resolution as the WhatsApp assistant: the user's saved locale, else en.
+    locale: transaction.user?.locale || 'en',
     anchorStatus: nextAnchorStatus,
     kind,
     amount: amountOut || amountIn || (transaction.amount && transaction.amount !== '0' ? transaction.amount : null),
@@ -458,6 +799,7 @@ const applySep24StatusUpdate = async ({
     updated: true,
     duplicate: false,
     ignoredTerminal: false,
+    ignoredRegression: false,
     transactionId: transaction.id,
     anchorTransactionId,
     previousAnchorStatus: currentAnchorStatus,
@@ -465,7 +807,49 @@ const applySep24StatusUpdate = async ({
     internalStatus,
     terminal: isTerminalSep24Status(nextAnchorStatus),
     notified,
+    ...(ledgerReconciliation ? { ledgerReconciliation } : {}),
   };
+};
+
+const recordPollBackoffMetadata = async ({
+  transaction,
+  prismaClient,
+  nowMs,
+  consecutivePollErrors = 0,
+  lastPollError = null,
+}) => {
+  if (!prismaClient?.transaction?.update || !transaction?.id) return;
+  const existingMeta = transaction.metadata && typeof transaction.metadata === 'object'
+    ? transaction.metadata
+    : {};
+  const existingSep24 = existingMeta.sep24 && typeof existingMeta.sep24 === 'object'
+    ? existingMeta.sep24
+    : {};
+  const pollIntervalMs = computeAdaptivePollIntervalMs({
+    createdAt: transaction.createdAt,
+    startedAt: existingSep24.startedAt || null,
+    consecutiveErrors: consecutivePollErrors,
+    nowMs,
+  });
+  const nowIso = new Date(nowMs).toISOString();
+
+  await prismaClient.transaction.update({
+    where: { id: transaction.id },
+    data: {
+      metadata: {
+        ...existingMeta,
+        sep24: {
+          ...existingSep24,
+          lastPolledAt: nowIso,
+          pollIntervalMs,
+          nextPollAt: new Date(nowMs + pollIntervalMs).toISOString(),
+          pollAttempts: (Number(existingSep24.pollAttempts) || 0) + 1,
+          consecutivePollErrors,
+          ...(lastPollError ? { lastPollError } : {}),
+        },
+      },
+    },
+  }).catch(() => {});
 };
 
 const pollSep24Transaction = async (transaction, deps = {}) => {
@@ -475,6 +859,7 @@ const pollSep24Transaction = async (transaction, deps = {}) => {
     throw new Error(`Transaction ${transaction?.id} is missing SEP-24 anchorTransactionId`);
   }
 
+  const nowMs = typeof deps.now === 'function' ? deps.now() : Date.now();
   const transferServerUrl = sep24Meta.transferServerUrl
     || deps.transferServerUrl
     || config?.stellar?.sep24Url;
@@ -492,7 +877,7 @@ const pollSep24Transaction = async (transaction, deps = {}) => {
     timeoutMs: deps.timeoutMs,
   });
 
-  return applySep24StatusUpdate({
+  const outcome = await applySep24StatusUpdate({
     transaction,
     anchorTransaction,
     source: 'poll',
@@ -500,16 +885,34 @@ const pollSep24Transaction = async (transaction, deps = {}) => {
     notify: deps.notify,
     writeAuditLog: deps.writeAuditLog,
     appendEvent: deps.appendEvent,
+    recordClearingTransfer: deps.recordClearingTransfer || null,
+    nowMs,
   });
+
+  if (!outcome.updated && !isTerminalSep24Status(outcome.anchorStatus)) {
+    await recordPollBackoffMetadata({
+      transaction,
+      prismaClient: deps.prismaClient,
+      nowMs,
+      consecutivePollErrors: 0,
+    });
+  }
+
+  return outcome;
 };
 
 const runSep24PollSweep = async (deps = {}) => {
   const prismaClient = deps.prismaClient || getDefaultPrisma();
   if (!prismaClient?.transaction?.findMany) {
-    return { ok: true, polled: 0, updated: 0, terminal: 0, unchanged: 0, errors: 0 };
+    return { ok: true, polled: 0, updated: 0, terminal: 0, unchanged: 0, skippedBackoff: 0, errors: 0 };
   }
 
   const batchSize = Number(deps.batchSize || DEFAULT_BATCH_SIZE);
+  const nowMs = typeof deps.now === 'function' ? deps.now() : Date.now();
+  const respectBackoff = deps.respectBackoff !== undefined
+    ? Boolean(deps.respectBackoff)
+    : typeof deps.now === 'function';
+
   let activeTransactions;
   try {
     activeTransactions = await prismaClient.transaction.findMany({
@@ -518,26 +921,32 @@ const runSep24PollSweep = async (deps = {}) => {
         status: { in: ['pending', 'processing'] },
       },
       include: {
-        user: { select: { id: true, phoneNumber: true } },
+        user: { select: { id: true, phoneNumber: true, locale: true } },
       },
       orderBy: { updatedAt: 'asc' },
       take: batchSize,
     });
   } catch (err) {
     logger.error('sep24_poller_load_failed', { message: err.message });
-    return { ok: false, polled: 0, updated: 0, terminal: 0, unchanged: 0, errors: 1 };
+    return { ok: false, polled: 0, updated: 0, terminal: 0, unchanged: 0, skippedBackoff: 0, errors: 1 };
   }
 
   let polled = 0;
   let updated = 0;
   let terminal = 0;
   let unchanged = 0;
+  let skippedBackoff = 0;
   let errors = 0;
 
   for (const tx of activeTransactions) {
+    if (respectBackoff && !isTransactionDueForPoll(tx, nowMs)) {
+      skippedBackoff += 1;
+      continue;
+    }
+
     polled += 1;
     try {
-      const outcome = await pollSep24Transaction(tx, { ...deps, prismaClient });
+      const outcome = await pollSep24Transaction(tx, { ...deps, prismaClient, now: () => nowMs });
       if (outcome.updated) {
         updated += 1;
         if (outcome.terminal) terminal += 1;
@@ -546,6 +955,14 @@ const runSep24PollSweep = async (deps = {}) => {
       }
     } catch (err) {
       errors += 1;
+      const prevErrors = Number(tx?.metadata?.sep24?.consecutivePollErrors) || 0;
+      await recordPollBackoffMetadata({
+        transaction: tx,
+        prismaClient,
+        nowMs,
+        consecutivePollErrors: prevErrors + 1,
+        lastPollError: err.message,
+      });
       logger.error('sep24_poll_transaction_failed', {
         transactionId: tx?.id,
         anchorTransactionId: tx?.providerTransactionId || tx?.metadata?.sep24?.anchorTransactionId,
@@ -554,7 +971,7 @@ const runSep24PollSweep = async (deps = {}) => {
     }
   }
 
-  return { ok: true, polled, updated, terminal, unchanged, errors };
+  return { ok: true, polled, updated, terminal, unchanged, skippedBackoff, errors };
 };
 
 const startSep24Poller = ({
@@ -566,6 +983,8 @@ const startSep24Poller = ({
   transferServerUrl = null,
   jwt = null,
   batchSize = DEFAULT_BATCH_SIZE,
+  respectBackoff = true,
+  recordClearingTransfer = null,
   runImmediately = true,
 } = {}) => {
   const deps = {
@@ -576,6 +995,8 @@ const startSep24Poller = ({
     transferServerUrl,
     jwt,
     batchSize,
+    respectBackoff,
+    recordClearingTransfer,
   };
 
   let lastSuccessfulSweepAt = 0;
@@ -716,6 +1137,7 @@ const handleSep24WebhookCallback = async (payload, options = {}) => {
     notify: options.notify || getDefaultNotify(),
     writeAuditLog: options.writeAuditLog || getDefaultAuditLogger(),
     appendEvent: options.appendEvent || getDefaultEventAppender(),
+    recordClearingTransfer: options.recordClearingTransfer || null,
   });
 
   increment('sendam_sep24_webhooks_total', {
@@ -767,11 +1189,22 @@ module.exports = {
   SEP24_ACTIVE_STATUSES,
   SEP24_TERMINAL_STATUSES,
   SEP24_STATUSES,
+  SEP24_STATUS_RANK,
   SEP24_TO_INTERNAL_STATUS,
   DEFAULT_POLL_INTERVAL_MS,
   DEFAULT_BATCH_SIZE,
+  ADAPTIVE_POLL_FAST_MS,
+  ADAPTIVE_POLL_SLOW_THRESHOLD_MS,
+  ADAPTIVE_POLL_MEDIUM_MS,
+  ADAPTIVE_POLL_LONG_THRESHOLD_MS,
+  ADAPTIVE_POLL_SLOW_MS,
+  ADAPTIVE_POLL_MAX_MS,
   isTerminalSep24Status,
   isKnownSep24Status,
+  canTransitionSep24Status,
+  computeAdaptivePollIntervalMs,
+  isTransactionDueForPoll,
+  reconcileCompletedSep24ToLedger,
   formatSep24StatusMessage,
   fetchAnchorTransaction,
   applySep24StatusUpdate,

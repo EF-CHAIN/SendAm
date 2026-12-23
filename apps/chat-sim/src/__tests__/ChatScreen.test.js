@@ -1,11 +1,11 @@
 import React from 'react';
-import { Alert } from 'react-native';
+import { Alert, Platform } from 'react-native';
 import { act, create } from 'react-test-renderer';
 import ChatScreen, { MessageStatus } from '../ChatScreen';
 
 jest.mock('../api', () => ({
+  ...jest.requireActual('../api'),
   fetchMessages: jest.fn().mockResolvedValue([]),
-  sendMessage: jest.fn().mockResolvedValue([]),
 }));
 
 describe('ChatScreen message receipt lifecycle & edge cases', () => {
@@ -190,10 +190,12 @@ describe('ChatScreen message receipt lifecycle & edge cases', () => {
     });
 
     const json = renderer.toJSON();
-    // Message reached delivered, but NEVER read
+    // Marked failed, and the delivery timers do not add ticks afterwards
+    expect(findOneByTestId(json, 'status-failed')).toBeTruthy();
+    expect(findOneByTestId(json, 'status-delivered')).toBeNull();
     expect(findOneByTestId(json, 'status-read')).toBeNull();
-    // Error bubble rendered for bot
-    expect(findOneByTestId(json, 'bubble-bot')).toBeTruthy();
+    // The error is shown on the message, not as a bot reply
+    expect(findOneByTestId(json, 'bubble-bot')).toBeNull();
   });
 
   it('8. handles multiple messages with independent status states and timers', async () => {
@@ -292,5 +294,96 @@ describe('ChatScreen message receipt lifecycle & edge cases', () => {
     const json = renderer.toJSON();
     expect(findOneByTestId(json, 'bubble-user')).toBeTruthy();
     expect(findOneByTestId(json, 'status-pending')).toBeTruthy();
+  });
+});
+
+// #1183: on web the message box is multiline. Enter sends, Shift+Enter adds a
+// line, and Enter that confirms an IME composition does neither.
+describe('ChatScreen web keyboard send (#1183)', () => {
+  const originalOS = Platform.OS;
+  let renderer;
+  const messageBox = () => renderer.root.findByProps({ accessibilityLabel: 'Message' });
+  const sentTexts = () => global.fetch.mock.calls.map(([, init]) => JSON.parse(init.body).text);
+  const keyPress = async (nativeEvent) => {
+    const event = { nativeEvent, preventDefault: jest.fn() };
+    await act(async () => messageBox().props.onKeyPress(event));
+    return event;
+  };
+
+  async function startChat(os) {
+    Platform.OS = os;
+    await act(async () => { renderer = create(<ChatScreen />); });
+    await act(async () => renderer.root.findByProps({ placeholder: '+2348000000001' }).props.onChangeText('+2348000000001'));
+    await act(async () => renderer.root.findByProps({ placeholder: '+2348000000001' }).props.onSubmitEditing());
+  }
+  const type = async (text) => { await act(async () => messageBox().props.onChangeText(text)); };
+
+  beforeEach(() => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ replies: [] }) });
+  });
+
+  afterEach(async () => {
+    await act(async () => renderer.unmount());
+    Platform.OS = originalOS;
+    jest.clearAllMocks();
+  });
+
+  it('is multiline with a key handler on web and unchanged on native', async () => {
+    await startChat('ios');
+    expect(messageBox().props.multiline).toBeUndefined();
+    expect(messageBox().props.onKeyPress).toBeUndefined();
+    expect(typeof messageBox().props.onSubmitEditing).toBe('function');
+    await act(async () => renderer.unmount());
+
+    await startChat('web');
+    expect(messageBox().props.multiline).toBe(true);
+    expect(typeof messageBox().props.onKeyPress).toBe('function');
+  });
+
+  it('sends on Enter and stops the default newline', async () => {
+    await startChat('web');
+    await type('balance');
+
+    const event = await keyPress({ key: 'Enter' });
+
+    expect(event.preventDefault).toHaveBeenCalled();
+    expect(sentTexts()).toEqual(['balance']);
+    expect(messageBox().props.value).toBe('');
+  });
+
+  it('leaves Shift+Enter to the browser and sends both lines on the next Enter', async () => {
+    await startChat('web');
+    await type('line one');
+
+    const shifted = await keyPress({ key: 'Enter', shiftKey: true });
+    expect(shifted.preventDefault).not.toHaveBeenCalled();
+    expect(global.fetch).not.toHaveBeenCalled();
+
+    await type('line one\nline two'); // what the textarea now holds
+    await keyPress({ key: 'Enter' });
+    expect(sentTexts()).toEqual(['line one\nline two']);
+  });
+
+  it('does not send while an IME composition is being confirmed', async () => {
+    await startChat('web');
+    await type('ni hao');
+
+    for (const nativeEvent of [{ key: 'Enter', isComposing: true }, { key: 'Enter', keyCode: 229 }]) {
+      const event = await keyPress(nativeEvent);
+      expect(event.preventDefault).not.toHaveBeenCalled();
+    }
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(messageBox().props.value).toBe('ni hao');
+  });
+
+  it('ignores other keys and does not send an empty message', async () => {
+    await startChat('web');
+    await type('hello');
+    const letter = await keyPress({ key: 'a' });
+    expect(letter.preventDefault).not.toHaveBeenCalled();
+
+    await type('   ');
+    await keyPress({ key: 'Enter' });
+    expect(global.fetch).not.toHaveBeenCalled();
   });
 });

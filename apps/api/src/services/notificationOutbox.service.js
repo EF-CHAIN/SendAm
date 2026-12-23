@@ -30,12 +30,12 @@ const STATUS = Object.freeze({
  * delayed one.
  */
 const DURABLE_REQUIRED_TYPES = new Set([
-  'payment_sent',
-  'payment_received',
+  'transaction_receipt',
+  'transaction_receipt_pdf',
+  'payment_reversal',
   'payment_failed',
   'deposit_received',
-  'refund_processed',
-  'withdrawal_processed',
+  'unverified_asset_received',
   'kyc_status',
   'compliance_notice',
   'security_alert',
