@@ -6,6 +6,12 @@
  * Includes state timeline recording, rollback, state inspection, and event dispatching.
  */
 
+import {
+  DEFAULT_QUOTE_TTL_MS,
+  buildQuotePreviewCard,
+  getQuoteCountdownState,
+} from "../paymentRequest";
+
 export const PaymentState = {
   IDLE: "Idle",
   PARSING_VOICE: "ParsingVoice",
@@ -24,6 +30,7 @@ export const PaymentEvent = {
   VOICE_PARSED: "VOICE_PARSED",
   PARSE_FAILED: "PARSE_FAILED",
   QUOTE_GENERATED: "QUOTE_GENERATED",
+  QUOTE_EXPIRED: "QUOTE_EXPIRED",
   SUBMIT_PIN: "SUBMIT_PIN",
   PIN_VALIDATED: "PIN_VALIDATED",
   PIN_INVALID: "PIN_INVALID",
@@ -38,7 +45,9 @@ export const PaymentEvent = {
 };
 
 export class PaymentStateMachine {
-  constructor(initialContext = {}) {
+  constructor(initialContext = {}, options = {}) {
+    this._now = typeof options.now === "function" ? options.now : () => Date.now();
+    this.quoteTtlMs = options.quoteTtlMs ?? DEFAULT_QUOTE_TTL_MS;
     this.initialContext = {
       amount: null,
       asset: "USDC",
@@ -46,6 +55,9 @@ export class PaymentStateMachine {
       recipientPhone: null,
       estimatedRate: null,
       fee: null,
+      quotePreview: null,
+      quoteExpiresAt: null,
+      quoteExpired: false,
       stellarTxHash: null,
       errorMessage: null,
       pinAttempts: 0,
@@ -57,6 +69,23 @@ export class PaymentStateMachine {
     this.history = [];
     this.listeners = new Set();
     this._recordSnapshot("INITIALIZE");
+  }
+
+  isQuoteExpired(nowMs = this._now()) {
+    if (!this.context.quotePreview) return false;
+    return getQuoteCountdownState(this.context.quotePreview, nowMs).expired;
+  }
+
+  getQuoteCountdown(nowMs = this._now()) {
+    if (!this.context.quotePreview) return null;
+    return getQuoteCountdownState(this.context.quotePreview, nowMs);
+  }
+
+  expireQuoteIfNeeded(nowMs = this._now()) {
+    if (this.state === PaymentState.RATE_QUOTED && this.isQuoteExpired(nowMs)) {
+      return this.transition(PaymentEvent.QUOTE_EXPIRED, { nowMs });
+    }
+    return null;
   }
 
   getState() {
@@ -143,9 +172,26 @@ export class PaymentStateMachine {
           updatedContext = { ...updatedContext, errorMessage: null };
         } else if (event === PaymentEvent.QUOTE_GENERATED) {
           nextState = PaymentState.RATE_QUOTED;
+          const nowMs = payload.nowMs ?? this._now();
+          const quotePreview = payload.quotePreview || buildQuotePreviewCard({
+            amount: payload.amount,
+            asset: payload.asset || updatedContext.asset,
+            targetCurrency: payload.targetCurrency || "NGN",
+            fxRate: payload.estimatedRate ?? payload.fxRate ?? 1.0,
+            fee: payload.fee,
+            recipient: payload.recipient,
+            estimatedDelivery: payload.estimatedDelivery,
+            quoteTtlMs: payload.quoteTtlMs ?? this.quoteTtlMs,
+            createdAtMs: nowMs,
+          });
           updatedContext = {
             ...updatedContext,
             ...payload,
+            estimatedRate: payload.estimatedRate ?? quotePreview.fxRate,
+            fee: payload.fee ?? quotePreview.fee.toFixed(2),
+            quotePreview,
+            quoteExpiresAt: quotePreview.expiresAtMs,
+            quoteExpired: false,
             errorMessage: null,
           };
         }
@@ -160,6 +206,18 @@ export class PaymentStateMachine {
             const rate =
               parsed.asset === "USD" || parsed.asset === "USDC" ? 1.0 : 0.5;
             const fee = (parsed.amount * 0.01).toFixed(2);
+            const nowMs = payload.nowMs ?? this._now();
+            const quotePreview = buildQuotePreviewCard({
+              amount: parsed.amount,
+              asset: parsed.asset,
+              targetCurrency: payload.targetCurrency || "NGN",
+              fxRate: rate,
+              fee: Number(fee),
+              recipient: parsed.recipient,
+              estimatedDelivery: payload.estimatedDelivery,
+              quoteTtlMs: payload.quoteTtlMs ?? this.quoteTtlMs,
+              createdAtMs: nowMs,
+            });
             updatedContext = {
               ...updatedContext,
               amount: parsed.amount,
@@ -170,6 +228,9 @@ export class PaymentStateMachine {
                 : `+234${Math.floor(8000000000 + Math.random() * 999999999)}`,
               estimatedRate: rate,
               fee,
+              quotePreview,
+              quoteExpiresAt: quotePreview.expiresAtMs,
+              quoteExpired: false,
               errorMessage: null,
             };
           } else {
@@ -185,11 +246,28 @@ export class PaymentStateMachine {
         break;
 
       case PaymentState.RATE_QUOTED:
-        if (event === PaymentEvent.SUBMIT_PIN) {
-          nextState = PaymentState.AWAITING_PIN;
-        } else if (event === PaymentEvent.AUTHORIZE || event === PaymentEvent.PIN_VALIDATED) {
-          nextState = PaymentState.AUTHORIZING;
-          updatedContext.pinAttempts = 0;
+        if (event === PaymentEvent.QUOTE_EXPIRED) {
+          nextState = PaymentState.ERROR;
+          updatedContext.quoteExpired = true;
+          updatedContext.errorMessage =
+            payload.error || "Quote expired. Request a new quote to confirm payment.";
+        } else if (
+          event === PaymentEvent.SUBMIT_PIN ||
+          event === PaymentEvent.AUTHORIZE ||
+          event === PaymentEvent.PIN_VALIDATED
+        ) {
+          const nowMs = payload.nowMs ?? this._now();
+          if (this.isQuoteExpired(nowMs)) {
+            nextState = PaymentState.ERROR;
+            updatedContext.quoteExpired = true;
+            updatedContext.errorMessage =
+              "Quote expired. Request a new quote to confirm payment.";
+          } else if (event === PaymentEvent.SUBMIT_PIN) {
+            nextState = PaymentState.AWAITING_PIN;
+          } else {
+            nextState = PaymentState.AUTHORIZING;
+            updatedContext.pinAttempts = 0;
+          }
         }
         break;
 
