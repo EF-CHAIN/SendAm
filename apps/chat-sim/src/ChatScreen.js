@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import QRCode from '@ttsalpha/qrcode';
 import {
   Alert,
@@ -21,6 +21,11 @@ import MessageList, {
   parseQuickReplies,
 } from './MessageList';
 import EmojiPicker from './EmojiPicker';
+import {
+  PRESET_PERSONAS,
+  getPersonaByPhone,
+  switchPersonaThread,
+} from './api';
 import usePolling from './usePolling';
 import {
   PaymentStateMachine,
@@ -268,7 +273,23 @@ export default function ChatScreen() {
   const recordTimerRef = useRef(null);
   const recordedPress = useRef(false);
   const [disabledReplies, setDisabledReplies] = useState({});
+  const personaThreadsRef = useRef({});
   const timersRef = useRef(new Set());
+
+  const handleSwitchPersona = useCallback((targetPhone) => {
+    const result = switchPersonaThread({
+      activePhone: phoneNumber,
+      targetPhone,
+      currentMessages: messages,
+      currentDisabledReplies: disabledReplies,
+      threadsByPhone: personaThreadsRef.current,
+    });
+    if (!result.switched) return;
+    personaThreadsRef.current = result.threadsByPhone;
+    setMessages(result.messages);
+    setDisabledReplies(result.disabledReplies);
+    setPhoneNumber(result.activePhone);
+  }, [phoneNumber, messages, disabledReplies]);
 
   // Clean up all active timers on unmount
   useEffect(() => {
@@ -650,6 +671,16 @@ export default function ChatScreen() {
     const duration = recordSeconds || 1;
     setRecordSeconds(0);
 
+    // The simulator records no audio, so the note's transcript is whatever was
+    // dictated into the message box, or a sample intent when that is empty.
+    // It goes to /api/sim/voice, which runs the API voice pipeline (#1281).
+    const sampleVoiceIntents = [
+      'Abeg send 5000 Naira to +2348000000002',
+      'Send 10 USDC to +2348000000003',
+      'Pay 2500 NGN to +2348000000004 for fuel',
+    ];
+    const transcript = inputText.trim() || sampleVoiceIntents[messages.length % sampleVoiceIntents.length];
+
     const voiceId = `v-${Date.now()}`;
     const formatted = `0:${duration < 10 ? '0' : ''}${duration}`;
     const voiceMsg = {
@@ -658,19 +689,12 @@ export default function ChatScreen() {
       type: 'voice',
       isVoice: true,
       duration,
-      text: `🎤 Voice note (${formatted})`,
+      transcript,
+      text: `🎤 Voice note (${formatted}): ${transcript}`,
     };
 
     setMessages((prev) => [...prev, voiceMsg]);
-
-    // Send Nigerian Pidgin / English voice intent to SendAm bot
-    const sampleVoiceIntents = [
-      'Abeg send 5000 Naira to +2348000000002',
-      'Send 10 USDC to +2348000000003',
-      'Pay 2500 NGN to +2348000000004 for fuel',
-    ];
-    const transcript = sampleVoiceIntents[messages.length % sampleVoiceIntents.length];
-    handleSend(transcript, true);
+    handleSend(transcript, true, { voice: true });
   }
 
   function cancelVoiceRecording() {
@@ -690,7 +714,7 @@ export default function ChatScreen() {
   }
 
   async function handleSend(customText, skipUserBubble = false, options = {}) {
-    const { interactiveReplyId } = options;
+    const { interactiveReplyId, voice = false } = options;
     const attachment = customText === undefined ? previewAttachment : null;
     const text = (customText !== undefined ? customText : attachment ? captionText : inputText).trim();
     if ((!text && !attachment) || sending) return;
@@ -759,11 +783,13 @@ export default function ChatScreen() {
         await new Promise((resolve) => setTimeout(resolve, networkProfile.delayMs));
       }
 
-      const requestBody = { phoneNumber, text: userMessageText };
-      if (typeof interactiveReplyId === 'string' && interactiveReplyId.trim()) {
+      const requestBody = voice
+        ? { phoneNumber, transcript: userMessageText }
+        : { phoneNumber, text: userMessageText };
+      if (!voice && typeof interactiveReplyId === 'string' && interactiveReplyId.trim()) {
         requestBody.interactiveReplyId = interactiveReplyId.trim();
       }
-      const response = await fetch(`${API_BASE_URL}/api/sim/message`, {
+      const response = await fetch(`${API_BASE_URL}/api/sim/${voice ? 'voice' : 'message'}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),
@@ -1184,6 +1210,39 @@ export default function ChatScreen() {
           >
             <Text className="text-xs font-semibold">{networkProfile.badgeLabel}</Text>
           </View>
+          <View
+            testID="persona-switcher-pill"
+            className="flex-row items-center rounded-full border border-emerald-200 bg-emerald-50/70 p-0.5 gap-0.5"
+          >
+            {PRESET_PERSONAS.map((persona) => {
+              const isActive = phoneNumber === persona.phoneNumber;
+              return (
+                <Pressable
+                  key={persona.id}
+                  testID={`persona-option-${persona.id}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Switch persona to ${persona.label}`}
+                  onPress={() => handleSwitchPersona(persona.phoneNumber)}
+                  className={`px-2 py-0.5 rounded-full ${
+                    isActive ? 'bg-emerald-600' : 'bg-transparent'
+                  }`}
+                >
+                  <Text
+                    className={`text-[11px] font-semibold ${
+                      isActive ? 'text-white' : 'text-emerald-800'
+                    }`}
+                  >
+                    {persona.shortLabel}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          {getPersonaByPhone(phoneNumber) ? (
+            <Text className="text-[11px] text-gray-500">
+              ({getPersonaByPhone(phoneNumber).label})
+            </Text>
+          ) : null}
         </View>
         <View className="flex-row items-center gap-2">
           <Pressable

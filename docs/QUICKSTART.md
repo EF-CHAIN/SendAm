@@ -1,103 +1,121 @@
-# Quickstart — local dev in ~10 minutes
+# Quickstart — local dev in one command
 
 Get the SendAm backend running locally without WhatsApp.
 
 ## Prerequisites
 
-- Node.js 20.19+ (or 22.12+ / 24+) and npm — Prisma 7 requires it
-- A PostgreSQL database — either:
-  - a free [Neon](https://neon.tech) database (fastest), or a free
-    [Supabase](https://supabase.com) project — use its **Session pooler**
-    connection string (port 5432); the direct connection is IPv6-only on the
-    free plan.
+- Node.js from [`.nvmrc`](../.nvmrc) (Prisma 7 needs 20.19+, 22.12+ or 24+) and npm
+- Docker with the Compose plugin (`docker compose version`)
 
-## 1. Install
+## 1. Install and set up
 
 ```bash
 git clone <repo-url> && cd SendAm
 npm install
+npm run setup:local
 ```
 
-## 2. Configure the API
+`npm run setup:local` ([`scripts/setup-local.js`](../scripts/setup-local.js)):
 
-```bash
-cp apps/api/.env.example apps/api/.env
-```
+1. Creates `apps/api/.env`, `apps/admin/.env` and `apps/landing/.env` from their
+   `.env.example` files **only when they do not exist**. An existing `.env` is
+   never changed. The API file gets:
+   - a fresh `ENCRYPTION_KEY`, `JWT_SECRET` and a random `ADMIN_PASSWORD`. The
+     password is printed once, together with the `admin@example.com` login;
+   - `DATABASE_URL` and `REDIS_URL` pointing at the local containers;
+   - an empty `ENABLE_CHAT_SIM`, which means on outside production, as the tests
+     expect.
+2. Starts Postgres 16 and Redis 7 from [`docker-compose.yml`](../docker-compose.yml)
+   and waits until both are healthy.
+3. Runs `prisma:generate` and `prisma:deploy`, then seeds demo data
+   (`npm run db:seed --workspace=apps/api`). The seeded users and wallets are
+   obviously fake (`GDEMO…` keys) and testnet only.
 
-Set these in `apps/api/.env` (the server **fails fast at startup** without
-them):
+Running it again is safe: it keeps your `.env` files and re-applies migrations
+and the idempotent seed. It refuses to migrate or seed a database that is not
+local, or a `STELLAR_NETWORK` other than `testnet`, unless you pass
+`--allow-remote`. Other flags: `--skip-docker` (the services are already
+running) and `--skip-seed`.
 
-```env
-DATABASE_URL=postgresql://...      # your Neon or Supabase connection string
-ENCRYPTION_KEY=<64-char hex>       # openssl rand -hex 32
-JWT_SECRET=<32+ chars>             # openssl rand -hex 32
-```
-
-If your database password has special characters, URL-encode them in
-`DATABASE_URL` (for example `@` becomes `%40`).
-
-Then change `ENABLE_CHAT_SIM=false` to `ENABLE_CHAT_SIM=` (empty). Empty means
-"default", which is on outside production, and the tests in step 6 expect it.
-
-Everything else can stay as it is in the example file: WhatsApp and Redis
-settings are only enforced in production, so the API starts without them
-locally.
-
-`ENABLE_WALLET_REST_API` ships as `false`, which keeps the wallet REST API
-off. Enabling it also needs `STELLAR_AUTH_SIGNING_KEY`, and every request
-needs a SEP-10 session — see [`STELLAR.md`](STELLAR.md).
-
-## 3. Database
-
-```bash
-npm run prisma:generate --workspace=apps/api
-npm run prisma:deploy --workspace=apps/api
-```
-
-## 4. Run
+## 2. Run
 
 ```bash
 npm run dev:api        # API on http://localhost:3002
 ```
 
-Health check (from a second terminal):
+Health checks (from a second terminal):
 
 ```bash
-curl http://localhost:3002/health/live
-# {"status":"ok","uptime":...}
+curl http://localhost:3002/health/live   # liveness
+curl http://localhost:3002/health        # readiness: database and Redis, 200 when both answer
 ```
 
-`/health` (readiness) also checks Redis and returns 503 "degraded" until
-`REDIS_URL` is set. That is expected locally.
+Stop the containers with `docker compose down` (add `-v` to also drop the
+database volume).
 
-## 5. Explore without WhatsApp
+## 3. Explore without WhatsApp
 
 - The chat simulator's interface is described in [`CHAT-SIM.md`](CHAT-SIM.md).
-- The REST wallet API is off by default and needs a SEP-10 session; see
-  [`STELLAR.md`](STELLAR.md).
+- The REST wallet API ships off (`ENABLE_WALLET_REST_API=false`). Enabling it
+  also needs `STELLAR_AUTH_SIGNING_KEY`, and every request needs a SEP-10
+  session; see [`STELLAR.md`](STELLAR.md).
 
-## 6. Tests
+## 4. Tests
 
 ```bash
 npm test               # API test suite, from the repo root (node:test, no extra deps)
 ```
 
-The tests read `apps/api/.env`, so keep `ENABLE_CHAT_SIM` empty as set in
-step 2. Landing page tests: `npm run test:landing`.
+The tests read `apps/api/.env`, so keep `ENABLE_CHAT_SIM` empty. Landing page
+tests: `npm run test:landing`.
 
 Every PR must ship tests — see CONTRIBUTING.md.
 
-## 7. Frontends (optional)
+## 5. Frontends (optional)
+
+`setup:local` already created `apps/admin/.env` and `apps/landing/.env`.
 
 ```bash
-cp apps/admin/.env.example apps/admin/.env   # sets VITE_API_BASE_URL
 npm run dev:landing    # public site
 npm run dev:admin      # admin dashboard
 ```
 
-To log in to the admin dashboard, set `ADMIN_PASSWORD` in `apps/api/.env`
-first; the first login for `ADMIN_BOOTSTRAP_EMAIL` (`admin@example.com` in the
-example file) provisions the administrator.
+Log in to the admin dashboard as `admin@example.com` with the `ADMIN_PASSWORD`
+that setup printed (it is also in `apps/api/.env`). The first login provisions
+the administrator.
+
+## Alternative: a cloud database instead of Docker
+
+If you prefer a hosted Postgres, use a free [Neon](https://neon.tech) database
+or a [Supabase](https://supabase.com) project. For Supabase, use its **Session
+pooler** connection string (port 5432), since the direct connection is
+IPv6-only on the free plan.
+
+```bash
+cp apps/api/.env.example apps/api/.env
+```
+
+Then set these in `apps/api/.env`. The server fails fast at startup without
+them:
+
+```env
+DATABASE_URL=postgresql://...      # your Neon or Supabase connection string
+ENCRYPTION_KEY=<64-char hex>       # openssl rand -hex 32
+JWT_SECRET=<32+ chars>             # openssl rand -hex 32
+ENABLE_CHAT_SIM=
+```
+
+URL-encode special characters in the password (`@` becomes `%40`). Then run:
+
+```bash
+npm run prisma:generate --workspace=apps/api
+npm run prisma:deploy --workspace=apps/api
+npm run db:seed --workspace=apps/api     # optional demo data
+```
+
+Without `REDIS_URL`, `/health` (readiness) returns 503 "degraded".
+`/health/live` still answers 200. Redis and WhatsApp settings are only enforced
+in production.
 
 ## Where to go next
 

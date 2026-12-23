@@ -172,8 +172,8 @@ const validateApplicant = (applicant) => {
   }
 };
 
-const startKycVerification = async ({ user, applicant }) => {
-  if (config.compliance.provider !== 'smileid') {
+const startKycVerification = async ({ user, applicant, allowFallback = false }) => {
+  if (!allowFallback && config.compliance.provider !== 'smileid') {
     const error = new Error(`Unsupported KYC provider: ${config.compliance.provider}`);
     error.statusCode = 503;
     throw error;
