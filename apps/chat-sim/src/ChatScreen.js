@@ -33,7 +33,7 @@ import {
   PaymentEvent,
 } from './engine/paymentStateMachine';
 import { voiceService } from './engine/voiceService';
-import { API_BASE_URL } from './config';
+import { ApiError, sendMessage } from './api';
 import { buildSep7PaymentUri, isValidSep7Uri, normalizeSep7Uri } from './paymentRequest';
 import { WHATSAPP_THEMES } from './theme';
 
@@ -239,6 +239,7 @@ export const MessageStatus = {
   SENT: 'sent',
   DELIVERED: 'delivered',
   READ: 'read',
+  FAILED: 'failed',
 };
 
 const STATUS_PRIORITY = {
@@ -529,7 +530,7 @@ export default function ChatScreen() {
   function updateMessageStatus(id, newStatus) {
     setMessages((prev) =>
       prev.map((m) => {
-        if (m.id !== id) return m;
+        if (m.clientId !== id) return m;
         const currentPriority = STATUS_PRIORITY[m.status] ?? -1;
         const newPriority = STATUS_PRIORITY[newStatus] ?? -1;
         if (newPriority > currentPriority) {
@@ -685,16 +686,18 @@ export default function ChatScreen() {
     const formatted = `0:${duration < 10 ? '0' : ''}${duration}`;
     const voiceMsg = {
       id: voiceId,
+      clientId: voiceId,
       sender: 'user',
       type: 'voice',
       isVoice: true,
       duration,
       transcript,
+      status: MessageStatus.PENDING,
       text: `🎤 Voice note (${formatted}): ${transcript}`,
     };
 
     setMessages((prev) => [...prev, voiceMsg]);
-    handleSend(transcript, true, { voice: true });
+    handleSend(transcript, voiceId, { voice: true });
   }
 
   function cancelVoiceRecording() {
@@ -713,7 +716,8 @@ export default function ChatScreen() {
     handleSend();
   }
 
-  async function handleSend(customText, skipUserBubble = false, options = {}) {
+  // `bubbleId` is set when the caller already added the user's bubble.
+  async function handleSend(customText, bubbleId = null, options = {}) {
     const { interactiveReplyId, voice = false } = options;
     const attachment = customText === undefined ? previewAttachment : null;
     const text = (customText !== undefined ? customText : attachment ? captionText : inputText).trim();
@@ -722,12 +726,14 @@ export default function ChatScreen() {
     const quotedReply = replyTo
       ? { id: replyTo.id, text: replyTo.text, sender: replyTo.sender }
       : null;
-    const userMsgId = `u-${Date.now()}`;
+    const userMsgId = bubbleId || `u-${Date.now()}`;
     const timestamp = new Date().toISOString();
 
-    if (!skipUserBubble) {
+    if (!bubbleId) {
       setMessages((prev) => [...prev, {
         id: userMsgId,
+        // Polling replaces `id` with the server's, so sends are tracked by this.
+        clientId: userMsgId,
         text,
         attachment: attachment || undefined,
         sender: 'user',
@@ -741,13 +747,6 @@ export default function ChatScreen() {
     setInputSelection({ start: 0, end: 0 });
     setEmojiPickerOpen(false);
     setReplyTo(null);
-    setSending(true);
-
-    // Schedule micro-delays for receipt progression:
-    // Clock -> Single grey tick (~300ms)
-    // Single grey tick -> Double grey ticks (~600ms)
-    scheduleStatus(userMsgId, MessageStatus.SENT, 300);
-    scheduleStatus(userMsgId, MessageStatus.DELIVERED, 600);
 
     // If current state machine is awaiting PIN and user enters a 4-6 digit PIN
     if (
@@ -774,9 +773,33 @@ export default function ChatScreen() {
       }
     }
 
+    await deliverMessage(userMsgId, userMessageText);
+  }
+
+  function handleRetry(message) {
+    if (sending) return;
+    setMessages((prev) => prev.map((m) => (m.clientId === message.clientId
+      // Dropping createdAt lets polling match the resent row to this bubble.
+      ? { ...m, status: MessageStatus.PENDING, sendError: undefined, createdAt: undefined }
+      : m)));
+    deliverMessage(message.clientId, message.sendError.text);
+  }
+
+  // Sends `text` for the user message `clientId` and shows the outcome on it.
+  async function deliverMessage(clientId, text) {
+    setSending(true);
+
+    // Schedule micro-delays for receipt progression:
+    // Clock -> Single grey tick (~300ms)
+    // Single grey tick -> Double grey ticks (~600ms)
+    const statusTimers = [
+      scheduleStatus(clientId, MessageStatus.SENT, 300),
+      scheduleStatus(clientId, MessageStatus.DELIVERED, 600),
+    ];
+
     try {
       if (networkProfile.offline) {
-        throw new Error('Network error: Device is offline');
+        throw new ApiError('Network error: Device is offline');
       }
 
       if (networkProfile.delayMs > 0) {
@@ -803,7 +826,7 @@ export default function ChatScreen() {
         : (data.replies ?? []);
 
       // Bot replied: mark user message as read (double blue ticks)
-      updateMessageStatus(userMsgId, MessageStatus.READ);
+      updateMessageStatus(clientId, MessageStatus.READ);
       appendBotReplies(replies);
       if (
         machineSnapshot.state === 'AUTHORIZING' ||
@@ -817,14 +840,18 @@ export default function ChatScreen() {
         });
       }
     } catch (error) {
-      const errorReply = `Couldn't reach SendAm: ${error.message}`;
-      const errTimestamp = new Date().toISOString();
-      setMessages((prev) => [
-        ...prev,
-        { id: `err-${Date.now()}`, text: errorReply, sender: 'bot', timestamp: errTimestamp },
-      ]);
+      statusTimers.forEach((id) => {
+        clearTimeout(id);
+        timersRef.current.delete(id);
+      });
+      // `text` is what Retry resends: a voice note or an attachment without a
+      // caption sends something other than its bubble text.
+      const sendError = { message: error.message, correlationId: error.correlationId, text };
+      setMessages((prev) => prev.map((m) => (
+        m.clientId === clientId ? { ...m, status: MessageStatus.FAILED, sendError } : m
+      )));
       if (voiceSynthesizeEnabled) {
-        voiceService.speak(errorReply);
+        voiceService.speak(error.message);
       }
     } finally {
       setSending(false);
@@ -1594,6 +1621,7 @@ export default function ChatScreen() {
           disabledReplies={disabledReplies}
           sending={sending}
           onReply={setReplyTo}
+          onRetry={handleRetry}
           searchQuery={searchOpen ? searchQuery : ''}
           activeMatchId={searchOpen ? activeMatchId : null}
           darkMode={darkMode}

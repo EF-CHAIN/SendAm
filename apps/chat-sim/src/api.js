@@ -5,10 +5,11 @@ import { API_BASE_URL } from './config';
  * Custom error class for API communication issues.
  */
 export class ApiError extends Error {
-  constructor(message, status) {
+  constructor(message, status, correlationId) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.correlationId = correlationId;
   }
 }
 
@@ -17,14 +18,16 @@ export class ApiError extends Error {
  */
 async function handleResponse(response) {
   if (!response.ok) {
+    let correlationId;
     let errorMsg = `Network response error: ${response.status} ${response.statusText}`;
     try {
       const errorData = await response.json();
       if (errorData?.message) errorMsg = errorData.message;
+      correlationId = errorData?.error?.correlationId ?? undefined;
     } catch {
       // Fallback if parsing JSON fails
     }
-    throw new ApiError(errorMsg, response.status);
+    throw new ApiError(errorMsg, response.status, correlationId);
   }
   return response.json();
 }
