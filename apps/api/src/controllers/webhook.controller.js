@@ -56,6 +56,8 @@ const processMessage = async ({ message, value }) => {
     return { outcome: OUTCOMES.INVALID };
   }
 
+  // Session button/list replies (`interactive`) and template quick-reply
+  // buttons (`button`) are all forwarded as their id/payload text.
   const interactiveReply = parseInteractiveInbound(message);
   const isInteractiveSupported = Boolean(interactiveReply);
   const isImageOrDoc = ['image', 'document'].includes(message.type);

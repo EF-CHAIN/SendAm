@@ -5,6 +5,8 @@ const { JOB_NAME, runRotationHealthCheck, rotateCategorySecret } = require('./se
 const { registerKeyRotationJob } = require('./keyRotation.job');
 const { startLedgerReconciliationScheduler } = require('./reconcileLedger.job');
 const { startRecurringPaymentScheduler } = require('../payment/recurringPayments');
+const { startClaimNotificationScheduler } = require('../whatsapp/pendingClaim');
+const { sendTextMessage } = require('../services/whatsapp.service');
 const { startQueueHistoryPurge } = require('./purgeQueueHistory.job');
 const { startWebhookInboxDrain, startOutboxReconciler } = require('./messaging.jobs');
 const { startSep24Poller } = require('./sep24Poll.job');
@@ -86,6 +88,7 @@ const registerJobs = () => {
   registerPaymentReversalJobs();
   const ledgerReconciler = startLedgerReconciliationScheduler();
   const recurringPayments = startRecurringPaymentScheduler();
+  const claimNotifications = startClaimNotificationScheduler({ prisma, notify: sendTextMessage });
   return {
     whatsappWorker,
     depositPoller,
@@ -98,6 +101,7 @@ const registerJobs = () => {
     sep24Poller,
     ledgerReconciler,
     recurringPayments,
+    claimNotifications,
     processorNames: ['whatsapp-inbound', PARTNER_WEBHOOK_QUEUE, RECEIPT_QUEUE, BATCH_SETTLEMENT_QUEUE, REVERSAL_QUEUE],
     stop: async () => {
       depositPoller.stop();
@@ -109,6 +113,7 @@ const registerJobs = () => {
       sep24Poller?.stop();
       ledgerReconciler.stop();
       recurringPayments.stop();
+      claimNotifications.stop();
     },
   };
 };

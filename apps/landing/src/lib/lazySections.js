@@ -2,3 +2,4 @@
 // site becomes its own chunk; Home.jsx wraps them in React.lazy.
 export const loadCurrencyCalculator = () => import('@/components/CurrencyCalculator.jsx');
 export const loadCorridorGlobe = () => import('@/components/CorridorGlobe.jsx');
+export const loadOnboardingWizard = () => import('@/components/OnboardingWizard.jsx');

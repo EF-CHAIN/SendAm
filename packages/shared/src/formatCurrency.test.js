@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatCurrency } from '@shared/formatCurrency.js';
+import { formatCurrency, formatAmountSafe } from './formatCurrency.js';
 
 describe('formatCurrency', () => {
   it.each([
@@ -55,5 +55,25 @@ describe('formatCurrency', () => {
 
   it.each([undefined, null, '', ' ', 123, {}, 'US D', '$USD', 'XLM:issuer', 'TOKEN12345678'])('rejects invalid currency code %s', (code) => {
     expect(() => formatCurrency(1, code)).toThrow(TypeError);
+  });
+});
+
+describe('formatAmountSafe', () => {
+  it('formats valid NGN and 7-decimal USDC strings without precision loss', () => {
+    expect(formatAmountSafe('25000', 'NGN')).toBe('₦25,000.00');
+    expect(formatAmountSafe('12.3456789', 'USDC')).toBe('12.3456789 USDC');
+  });
+
+  it('returns an em dash for empty amounts', () => {
+    expect(formatAmountSafe(null, 'USD')).toBe('—');
+    expect(formatAmountSafe(undefined, 'USDC')).toBe('—');
+    expect(formatAmountSafe('  ', 'NGN')).toBe('—');
+  });
+
+  it('falls back to raw "<amount> <code>" for invalid amounts or missing codes instead of throwing', () => {
+    expect(formatAmountSafe('not-a-number', 'USDC')).toBe('not-a-number USDC');
+    expect(formatAmountSafe('42', '')).toBe('42');
+    expect(formatAmountSafe('42', null)).toBe('42');
+    expect(formatAmountSafe('1,000', 'USD')).toBe('1,000 USD');
   });
 });

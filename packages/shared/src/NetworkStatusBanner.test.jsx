@@ -171,6 +171,24 @@ describe('NetworkStatusBanner', () => {
     expect(dialog.textContent).toContain('Operation #3');
   });
 
+  it('keeps an explicit pendingActions count while offline, across the offline poll', () => {
+    vi.useFakeTimers();
+    try {
+      const { getByTestId } = render(<NetworkStatusBanner pendingActions={2} />);
+
+      act(() => {
+        window.dispatchEvent(new Event('offline'));
+      });
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+
+      expect(getByTestId('pending-actions-badge').textContent).toBe('2 actions queued for replay when online');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('increments badge as actions are queued offline and decrements as replay succeeds', async () => {
     const { getByTestId, queryByTestId, rerender } = render(
       <NetworkStatusBanner pendingActions={0} />

@@ -2,8 +2,21 @@ import { useEffect, useState } from 'react';
 import { ExternalLink } from 'lucide-react';
 import { ADMIN_URL, GITHUB_URL, STELLAR_URL, STELLAR_STATUS_URL, whatsappUrl } from '@/lib/links.js';
 
+// Map Statuspage's indicator to a label. Anything we can't read (request
+// blocked, e.g. by the production CSP's connect-src 'self'; network error;
+// non-2xx; unknown indicator) is "Status unavailable", never a guess.
+const STATUS_UNAVAILABLE = 'Status unavailable';
+const STATUS_CHECKING = 'Checking…';
+
+const statusFromIndicator = (indicator) => {
+  if (indicator === 'none') return 'Operational';
+  if (indicator === 'minor') return 'Degraded';
+  if (indicator === 'major' || indicator === 'critical') return 'Incident';
+  return STATUS_UNAVAILABLE;
+};
+
 export function StellarStatusBadge() {
-  const [status, setStatus] = useState('Operational');
+  const [status, setStatus] = useState(STATUS_CHECKING);
 
   useEffect(() => {
     let active = true;
@@ -15,21 +28,15 @@ export function StellarStatusBadge() {
           signal: controller.signal,
           headers: { Accept: 'application/json' },
         });
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (active) setStatus(STATUS_UNAVAILABLE);
+          return;
+        }
         const data = await res.json();
-        const indicator = data?.status?.indicator;
         if (!active) return;
-        if (indicator === 'none') {
-          setStatus('Operational');
-        } else if (indicator === 'minor') {
-          setStatus('Degraded');
-        } else if (indicator === 'major' || indicator === 'critical') {
-          setStatus('Incident');
-        }
+        setStatus(statusFromIndicator(data?.status?.indicator));
       } catch {
-        if (active) {
-          setStatus('Operational');
-        }
+        if (active) setStatus(STATUS_UNAVAILABLE);
       }
     }
 
@@ -43,6 +50,7 @@ export function StellarStatusBadge() {
     };
   }, []);
 
+  const isOperational = status === 'Operational';
   const isDegraded = status === 'Degraded';
   const isIncident = status === 'Incident';
 
@@ -58,10 +66,18 @@ export function StellarStatusBadge() {
         pingDot: 'bg-amber-400',
         solidDot: 'bg-amber-500',
       }
-    : {
+    : isOperational
+    ? {
         badge: 'border-emerald-200/80 bg-emerald-50/80 text-emerald-800 hover:border-emerald-300 hover:bg-emerald-100/80',
         pingDot: 'bg-emerald-400',
         solidDot: 'bg-emerald-500',
+      }
+    : {
+        // Neutral: checking, or the status could not be read. No pulse, so it
+        // never looks like a live "all good" signal.
+        badge: 'border-slate-200/80 bg-slate-50/80 text-slate-700 hover:border-slate-300 hover:bg-slate-100/80',
+        pingDot: null,
+        solidDot: 'bg-slate-400',
       };
 
   return (
@@ -70,16 +86,18 @@ export function StellarStatusBadge() {
       target="_blank"
       rel="noopener noreferrer"
       title="View official Stellar network status page"
-      aria-label={`Network status: Stellar Mainnet: ${status} (opens in new window)`}
+      aria-label={`Current Stellar network status: ${status} (opens in new window)`}
       className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${colorStyles.badge}`}
     >
       <span className="relative flex h-2 w-2" aria-hidden="true">
-        <span
-          className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-75 motion-reduce:hidden ${colorStyles.pingDot}`}
-        />
+        {colorStyles.pingDot && (
+          <span
+            className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-75 motion-reduce:hidden ${colorStyles.pingDot}`}
+          />
+        )}
         <span className={`relative inline-flex h-2 w-2 rounded-full ${colorStyles.solidDot}`} />
       </span>
-      <span>Stellar Mainnet: {status}</span>
+      <span>Stellar network status: {status}</span>
       <span className="sr-only">(opens in new window)</span>
     </a>
   );

@@ -228,6 +228,7 @@ Two flows that are often assumed to be buttons are worth calling out:
 
 - Every SendAm flow is text-first, so a WhatsApp client that does not render interactive elements loses nothing: the same commands and confirmation tokens are sent as messages and voice notes.
 - Inbound types other than `text`, `audio`, and `voice` — including `interactive`, `location`, `image`, `document`, and `sticker` — pass schema validation but are dropped as `unsupported` instead of failing the batch.
+- `WHATSAPP_FALLBACK_TEMPLATE_NAME` sets a template used automatically for notifications outside the 24-hour window. It goes out in the customer's language when that language is in `WHATSAPP_FALLBACK_TEMPLATE_LOCALES` (comma list of `en`, `fr`, `es`), otherwise in `WHATSAPP_FALLBACK_TEMPLATE_LANGUAGE`.
 - Outside Meta's 24-hour customer service window, free-form text is refused: the caller must supply an approved `templateName` (the template payload above) or the send is recorded as a permanent failure with `Meta customer service window expired (24h). Approved template required.`
 - When a sender exceeds the per-sender rate limit, the bot sends one `replies.rateLimited()` notice and then stays quiet, rather than returning a non-2xx that would make Meta retry the webhook.
 
@@ -304,6 +305,11 @@ Notes for the deployment checklist:
 - `VITE_WS_URL` is read by the admin websocket client but is **not** present in
   `apps/admin/.env.example`. Leave it unset unless the API's websocket is served from a different
   host or path than `<admin-host>:3002/ws`; the default already matches the local API port.
+  The API serves that socket itself (`apps/api/src/realtime/adminFeedServer.js`): the client
+  sends `{"type":"auth","token":"…"}` as its first message (the token is never put in the URL),
+  needs the `admin.read` permission, and is closed if it has not authenticated within 5 seconds.
+  Transaction events cross from the worker to the API over Redis pub/sub when `REDIS_URL` is
+  set, and stay in-process otherwise.
 - No analytics variable is consumed by the frontend today — a repo-wide search for `VITE_*` in
   application source returns only the four variables above. Adding one (for example a Vercel
   Analytics or Sentry DSN) requires a code change first; setting the variable alone does nothing.
@@ -461,7 +467,7 @@ npm test                            # from the repo root
 npm run test --workspace=apps/api   # equivalently
 ```
 
-The other workspaces have their own suites. CI runs the admin, landing and chat-sim ones; `test:shared` and the Playwright suites are run locally (`test:visual` has its own workflow):
+The other workspaces have their own suites. CI runs the admin, landing, chat-sim and shared ones; the Playwright suites are run locally (`test:visual` has its own workflow):
 
 ```bash
 npm run test:admin       # admin dashboard (Vitest + jest-axe)
@@ -473,6 +479,8 @@ npm test --workspace=apps/chat-sim   # chat simulator (Jest + jest-expo)
 Playwright suites: `npm run test:e2e:landing`, `test:e2e:admin`, `test:e2e:chat-sim`, and `npm run test:visual`.
 
 CI also fails a PR that touches `apps/api/src/**` without touching `apps/api/test/**` (see the `api-test-coverage` job in `.github/workflows/ci.yml`). It's a crude heuristic — maintainers can override — meant to catch untested backend changes before merge.
+
+CI also runs `node scripts/check-unused-modules.js`. It follows `require()` calls from the API and worker entry points and fails when a module under `apps/api/src` is never reached and is not listed, with a reason, in `apps/api/dormant-modules.json`, or when a listed module has become reachable. When you wire up or delete a dormant module, remove its entry; when you add code that is deliberately not wired yet, list it.
 
 ## Deployment
 
@@ -532,9 +540,10 @@ Routes are declared in `apps/landing/src/App.jsx` and `apps/admin/src/App.jsx`.
 - The admin `*` route renders the Dashboard **inside** the admin shell, so an
   unknown admin path looks like a working page rather than a 404.
 - `/onboarding` reads `GET /api/compliance/onboarding`, which requires an
-  authenticated REST session (`requireRestSession`). Without one the API
-  answers 401/403 and the page falls back to a built-in sample checklist so
-  it stays demoable.
+  authenticated REST session. Without one the API answers 401/403, the page
+  stops polling, and shows a signed-out state directing visitors to WhatsApp.
+  Sample data is shown only in dev mock mode (`VITE_USE_MSW=true`) with a
+  "Sample data" label.
 
 ## Security Notes
 

@@ -250,6 +250,8 @@ BOT_RATE_MAX=20
 # Stellar
 STELLAR_NETWORK=testnet
 STELLAR_HORIZON_URL=https://horizon-testnet.stellar.org
+# Optional: startup fails if this is not the passphrase of STELLAR_NETWORK
+# STELLAR_NETWORK_PASSPHRASE="Test SDF Network ; September 2015"
 
 # Optional: expose the unauthenticated REST wallet API (off in prod by default)
 ENABLE_WALLET_REST_API=false

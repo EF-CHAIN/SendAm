@@ -3,9 +3,13 @@ const assert = require('node:assert/strict');
 const {
   runLedgerReconciliation,
   startLedgerReconciliationScheduler,
+  triageDiscrepancy,
+  reconcileBalancesWithTriage,
   DISCREPANCY,
+  DRIFT_CATEGORY,
   REPORT_ACTION,
 } = require('../src/jobs/reconcileLedger.job');
+const { getReconciliationReports } = require('../src/payment/reconciliation.controller');
 
 const NOW = new Date('2026-11-21T01:00:00.000Z');
 const silentLog = { info: () => {}, warn: () => {}, error: () => {} };
@@ -207,4 +211,154 @@ test('scheduler waits for the configured hour and survives job failures', async 
   });
   assert.equal(await failing.tick(), null);
   failing.stop();
+});
+
+test('reconcileBalancesWithTriage reports zero false-positive drift on exact 7-decimal stroop matches', () => {
+  const exact = reconcileBalancesWithTriage({
+    horizonBalances: [
+      { account: ACCOUNT, asset: 'XLM', balance: '1234.5678901' },
+      { account: ACCOUNT, asset: 'USDC', balance: '50.0000000' },
+    ],
+    internalBalances: [
+      { account: ACCOUNT, asset: 'XLM', balance: '1234.5678901' },
+      { account: ACCOUNT, asset: 'USDC', balance: '50' },
+    ],
+  });
+
+  assert.equal(exact.balanced, true);
+  assert.equal(exact.driftCount, 0);
+  assert.deepEqual(exact.findings, []);
+});
+
+test('classifies unrecorded fee drift, missing deposits, and unexpected external debits and emits ops alert', async () => {
+  // 1. Balance-level triage: fee drift vs missing deposit vs unexpected external debit
+  const balanceReport = reconcileBalancesWithTriage({
+    horizonBalances: [
+      { account: 'G_FEE', asset: 'XLM', balance: '99.9999000' }, // 0.0001 XLM (1000 stroops) fee drift
+      { account: 'G_DEP', asset: 'USDC', balance: '150.0000000' }, // 50 USDC unrecorded deposit
+      { account: 'G_EXT', asset: 'USDC', balance: '20.0000000' }, // 80 USDC unexpected external debit
+    ],
+    internalBalances: [
+      { account: 'G_FEE', asset: 'XLM', balance: '100.0000000', unrecordedFeeEstimate: '0.0001000' },
+      { account: 'G_DEP', asset: 'USDC', balance: '100.0000000' },
+      { account: 'G_EXT', asset: 'USDC', balance: '100.0000000' },
+    ],
+  });
+
+  assert.equal(balanceReport.balanced, false);
+  assert.equal(balanceReport.driftCount, 3);
+  const byAccount = Object.fromEntries(balanceReport.findings.map((f) => [f.account, f]));
+  assert.equal(byAccount.G_FEE.category, DRIFT_CATEGORY.UNRECORDED_FEE);
+  assert.equal(byAccount.G_FEE.driftStroops, '-1000');
+  assert.equal(byAccount.G_DEP.category, DRIFT_CATEGORY.MISSING_INTERNAL_TX);
+  assert.equal(byAccount.G_DEP.driftAmount, '50.0000000');
+  assert.equal(byAccount.G_EXT.category, DRIFT_CATEGORY.UNEXPECTED_EXTERNAL_DEBIT);
+  assert.equal(byAccount.G_EXT.severity, 'critical');
+
+  // 2. End-of-day job: fee drift + missing incoming deposit + unexpected external outgoing debit
+  const alerts = [];
+  const audits = [];
+  const horizon = horizonWith({
+    records: [
+      payment({ transaction_hash: 'h_fee', amount: '10.0001000' }), // 1000 stroops fee drift
+      payment({
+        transaction_hash: 'h_dep',
+        from: 'GEXTERNAL_SENDER',
+        to: ACCOUNT,
+        amount: '25.0000000',
+        asset_type: 'credit_alphanum4',
+        asset_code: 'USDC',
+      }),
+      payment({ transaction_hash: 'h_ext', from: ACCOUNT, to: 'GUNKNOWN', amount: '40.0000000' }),
+    ],
+  });
+  const prisma = makePrisma({
+    rows: [row({ id: 'tx_fee', txHash: 'h_fee', amount: '10.0000000', asset: 'XLM' })],
+  });
+
+  const report = await runLedgerReconciliation({
+    prisma,
+    horizonServer: horizon,
+    now: () => NOW,
+    includeIncomingDeposits: true,
+    audit: async (entry) => audits.push(entry),
+    alertOps: async (payload) => alerts.push(payload),
+    log: silentLog,
+  });
+
+  assert.equal(report.discrepancyCount, 3);
+  assert.equal(report.alertEmitted, true);
+  assert.equal(report.triageSummary.highestSeverity, 'critical');
+  assert.deepEqual(report.triageSummary.countsByCategory, {
+    [DRIFT_CATEGORY.UNRECORDED_FEE]: 1,
+    [DRIFT_CATEGORY.MISSING_INTERNAL_TX]: 1,
+    [DRIFT_CATEGORY.UNEXPECTED_EXTERNAL_DEBIT]: 1,
+  });
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].event, 'ledger.drift_detected');
+  assert.equal(alerts[0].drillDown.length, 3);
+
+  // Verify direct triageDiscrepancy helper
+  const triaged = triageDiscrepancy({ type: DISCREPANCY.AMOUNT_MISMATCH, dbAmount: '10.0000000', chainAmount: '10.0000100' });
+  assert.equal(triaged.category, DRIFT_CATEGORY.UNRECORDED_FEE);
+  assert.equal(triaged.driftStroops, '100');
+});
+
+test('getReconciliationReports exposes admin filterable drift reports by category and severity', async () => {
+  const storedLog = {
+    id: 'audit_1',
+    entityId: '2026-11-21',
+    createdAt: NOW,
+    metadata: {
+      reportDate: '2026-11-21',
+      complete: true,
+      accountsScanned: 2,
+      discrepancyCount: 2,
+      triageSummary: {
+        highestSeverity: 'critical',
+        countsByCategory: { unrecorded_fee: 1, unexpected_external_debit: 1 },
+        countsBySeverity: { medium: 1, critical: 1 },
+      },
+      discrepancies: [
+        { type: DISCREPANCY.AMOUNT_MISMATCH, txHash: 'h_fee', triage: { category: 'unrecorded_fee', severity: 'medium' } },
+        { type: DISCREPANCY.MISSING_IN_DB, txHash: 'h_ext', triage: { category: 'unexpected_external_debit', severity: 'critical' } },
+      ],
+    },
+  };
+
+  const makeRes = () => {
+    const out = { statusCode: null, body: null };
+    out.status = (code) => { out.statusCode = code; return out; };
+    out.json = (payload) => { out.body = payload; return out; };
+    return out;
+  };
+
+  const mockApp = {
+    locals: {
+      prisma: {
+        auditLog: { findMany: async () => [storedLog] },
+      },
+    },
+  };
+
+  // Unauthenticated caller denied
+  const unauthRes = makeRes();
+  await getReconciliationReports({ user: null, query: {}, app: mockApp }, unauthRes);
+  assert.equal(unauthRes.statusCode, 401);
+
+  // Invalid category rejected
+  const badRes = makeRes();
+  await getReconciliationReports({ user: { id: 'admin_1' }, query: { category: 'bogus' }, app: mockApp }, badRes);
+  assert.equal(badRes.statusCode, 400);
+
+  // Filtered by category=unrecorded_fee
+  const okRes = makeRes();
+  await getReconciliationReports(
+    { user: { id: 'admin_1' }, query: { reportDate: '2026-11-21', category: 'unrecorded_fee' }, app: mockApp },
+    okRes
+  );
+  assert.equal(okRes.statusCode, 200);
+  assert.equal(okRes.body.data.reports.length, 1);
+  assert.equal(okRes.body.data.reports[0].filteredDiscrepancyCount, 1);
+  assert.equal(okRes.body.data.reports[0].discrepancies[0].txHash, 'h_fee');
 });

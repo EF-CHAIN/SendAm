@@ -8,10 +8,11 @@ const requireRestApiEnabled = require('../middlewares/requireRestApiEnabled');
 const requireRestSession = require('../middlewares/requireRestSession');
 const { validateRequest } = require('../middlewares/validateRequest');
 
-// Admin single-user lookup
+// Admin single-user lookup. requireAdmin is a factory: it must be called with a
+// permission. Passed bare, Express runs it as a middleware that never answers.
 router.get(
   '/kyc/:phone',
-  requireAdmin,
+  requireAdmin('compliance.read'),
   validateRequest({
     params: {
       allowedKeys: ['phone'],
@@ -81,6 +82,52 @@ router.post(
     },
   }),
   controller.verifyRegionalId,
+);
+
+// Admin KYC review & maker-checker override approval (#1282)
+router.post(
+  '/kyc/:id/review',
+  requireAdmin('compliance.write'),
+  validateRequest({
+    body: {
+      allowedKeys: [
+        'status',
+        'reason',
+        'updatedAt',
+        'deniedReason',
+        'tier',
+        'riskScore',
+        'sanctionsStatus',
+        'custodyStatus',
+        'passkeyAssertion',
+        'passkeyFallback',
+      ],
+      required: ['updatedAt'],
+      fields: {
+        status: { type: 'string', optional: true },
+        reason: { type: 'string', optional: true },
+        updatedAt: { type: 'string' },
+        deniedReason: { type: 'string', optional: true },
+        tier: { type: 'number', optional: true },
+        riskScore: { type: 'number', optional: true },
+        sanctionsStatus: { type: 'string', optional: true },
+        custodyStatus: { type: 'string', optional: true },
+      },
+    },
+  }),
+  controller.reviewKyc,
+);
+
+router.post(
+  '/kyc/:id/approve',
+  requireAdmin('compliance.write'),
+  validateRequest({
+    body: {
+      allowedKeys: ['passkeyAssertion', 'passkeyFallback'],
+      fields: {},
+    },
+  }),
+  controller.approveOverride,
 );
 
 // Provider callback for Smile ID

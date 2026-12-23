@@ -159,4 +159,17 @@ describe('CorridorGlobe', () => {
     expect(screen.queryByTestId('corridor-diagram-fallback')).not.toBeInTheDocument();
     expect(screen.getByRole('img', { name: /interactive 3d globe/i })).toBeInTheDocument();
   });
+
+  it('does not render invented speeds, fees, or Optimal status, and shows real availability', () => {
+    const { container } = render(<CorridorGlobe />);
+    const text = container.textContent;
+    expect(text).not.toMatch(/3\.1s|2\.8s|3\.4s|2\.9s|3\.3s/);
+    expect(text).not.toMatch(/0\.1%|0\.15%|Fee 0\./);
+    expect(text).not.toMatch(/Optimal/);
+    expect(text).not.toMatch(/NGNC|GHSC|KESC/);
+
+    expect(screen.getAllByText('Testnet').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText('Planned').length).toBeGreaterThanOrEqual(3);
+    expect(screen.getAllByText('Not live for real money').length).toBeGreaterThanOrEqual(CORRIDORS.length);
+  });
 });

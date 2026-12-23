@@ -297,6 +297,49 @@ const getBalanceSummary = async () => {
   }));
 };
 
+const CORRIDOR_LOOKBACK_DAYS = 365;
+
+const mapCorridorAnalyticsRows = (rows = []) => rows.map((row) => ({
+  timestamp: row.bucket instanceof Date ? row.bucket.toISOString() : new Date(row.bucket).toISOString(),
+  corridor: row.corridor,
+  volume: Number(row.volume ?? 0),
+  txCount: Number(row.txCount ?? 0),
+  fees: Number(row.fees ?? 0),
+  avgLatencyMs: row.avgLatencyMs === null || row.avgLatencyMs === undefined ? null : Number(row.avgLatencyMs),
+}));
+
+const getCorridorAnalytics = async ({
+  since = new Date(Date.now() - CORRIDOR_LOOKBACK_DAYS * 24 * 60 * 60 * 1000),
+  client = prisma,
+} = {}) => {
+  if (typeof client?.$queryRaw !== 'function') {
+    return [];
+  }
+  const rows = await client.$queryRaw`
+    SELECT
+      date_trunc('day', "createdAt" AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS "bucket",
+      UPPER("fiatCurrency") AS "corridor",
+      COALESCE(SUM("regulatoryAmount"), 0)::double precision AS "volume",
+      COUNT(*)::integer AS "txCount",
+      COALESCE(SUM(
+        CASE
+          WHEN jsonb_typeof("metadata"->'fee') = 'number' THEN ("metadata"->>'fee')::double precision
+          WHEN jsonb_typeof("metadata"->'fee') = 'string' AND ("metadata"->>'fee') ~ '^-?\d+(\.\d+)?$' THEN ("metadata"->>'fee')::double precision
+          ELSE 0
+        END
+      ), 0)::double precision AS "fees",
+      AVG(EXTRACT(EPOCH FROM ("updatedAt" - "createdAt")) * 1000)::double precision AS "avgLatencyMs"
+    FROM "Transaction"
+    WHERE "status" = 'success'
+      AND "createdAt" >= ${since}
+      AND "fiatCurrency" IS NOT NULL
+      AND BTRIM("fiatCurrency") <> ''
+    GROUP BY 1, 2
+    ORDER BY 1 ASC, 2 ASC
+  `;
+  return mapCorridorAnalyticsRows(rows);
+};
+
 const getStats = async (req, res, next) => {
   try {
     const [
@@ -309,6 +352,7 @@ const getStats = async (req, res, next) => {
       pendingKyc,
       voiceCommands,
       balances,
+      corridorAnalytics,
     ] = await Promise.all([
       prisma.user.count(),
       prisma.wallet.count(),
@@ -319,6 +363,7 @@ const getStats = async (req, res, next) => {
       prisma.kycProfile.count({ where: { status: { in: ['pending', 'review'] } } }),
       prisma.voiceCommand.count(),
       getBalanceSummary(),
+      getCorridorAnalytics(),
     ]);
 
     sendSuccess(res, {
@@ -331,9 +376,55 @@ const getStats = async (req, res, next) => {
       pendingKyc,
       voiceCommands,
       balances,
+      corridorAnalytics,
     });
   } catch (error) {
     next(error);
+  }
+};
+
+const maskPhoneForDetail = (phone) => {
+  if (typeof phone !== 'string' || !phone.trim()) return null;
+  const trimmed = phone.trim();
+  if (trimmed.length <= 4) return '****';
+  return `***${trimmed.slice(-4)}`;
+};
+
+const getUser = async (req, res, next) => {
+  try {
+    const user = await prisma.user.findUnique({
+      where: { id: req.params.id },
+      include: {
+        wallets: {
+          select: {
+            id: true,
+            chain: true,
+            publicKey: true,
+            network: true,
+            funded: true,
+            fundingState: true,
+            trustlineState: true,
+            createdAt: true,
+          },
+        },
+      },
+    });
+    if (!user) return sendError(res, 'User not found', 404);
+    const sanitized = {
+      ...user,
+      phoneNumber: maskPhoneForDetail(user.phoneNumber),
+      pinHash: undefined,
+      encryptedSecretKey: undefined,
+      wallets: Array.isArray(user.wallets)
+        ? withIdAliases(user.wallets.map((w) => ({ ...w, encryptedSecretKey: undefined })))
+        : [],
+    };
+    delete sanitized.pinHash;
+    delete sanitized.encryptedSecretKey;
+    const item = withIdAliases([sanitized])[0];
+    return sendSuccess(res, item);
+  } catch (error) {
+    return next(error);
   }
 };
 
@@ -357,6 +448,35 @@ const getUsers = async (req, res, next) => {
     const items = withIdAliases(result.items.map((user) => ({ ...user, pinHash: undefined })));
     sendCursorPaginated(res, items, { limit, nextCursor: result.nextCursor, prevCursor: result.prevCursor, total });
   } catch (error) { return next(error); }
+};
+
+const getWallet = async (req, res, next) => {
+  try {
+    const wallet = await prisma.wallet.findUnique({
+      where: { id: req.params.id },
+      include: { user: { select: { id: true, phoneNumber: true, whatsappName: true } } },
+    });
+    if (!wallet) return sendError(res, 'Wallet not found', 404);
+    const sanitizedOwner = wallet.user
+      ? {
+          id: wallet.user.id,
+          _id: wallet.user.id,
+          phoneNumber: maskPhoneForDetail(wallet.user.phoneNumber),
+          whatsappName: wallet.user.whatsappName,
+        }
+      : null;
+    const sanitized = {
+      ...wallet,
+      encryptedSecretKey: undefined,
+      userId: sanitizedOwner,
+    };
+    delete sanitized.encryptedSecretKey;
+    delete sanitized.user;
+    const item = withIdAliases([sanitized])[0];
+    return sendSuccess(res, item);
+  } catch (error) {
+    return next(error);
+  }
 };
 
 const getWallets = async (req, res, next) => {
@@ -824,11 +944,19 @@ const verifyAuditLogs = async (req, res, next) => {
 const getWorkflowEvents = async (req, res, next) => {
   try {
     const limit = parseLimit(req.query.limit);
+    let aggregateId;
+    if (req.query.aggregateId !== undefined) {
+      if (typeof req.query.aggregateId !== 'string' || req.query.aggregateId.trim().length === 0 || req.query.aggregateId.length > 128) {
+        return sendError(res, 'Invalid aggregateId query parameter', 400);
+      }
+      aggregateId = req.query.aggregateId.trim();
+    }
     const result = await queryEvents({
       eventType: req.query.eventType,
       actorType: req.query.actorType,
       actorId: req.query.actorId,
       aggregateType: req.query.aggregateType,
+      aggregateId,
       from: req.query.from,
       to: req.query.to,
       limit,
@@ -1214,7 +1342,9 @@ module.exports = {
   resetCredential,
   revokeAdministratorSessions,
   getStats,
+  getUser,
   getUsers,
+  getWallet,
   getWallets,
   getTransaction,
   getTransactions,
@@ -1260,6 +1390,8 @@ module.exports = {
   validateStellarToml,
   getMemoReconciliationCheckpoints,
   resolveMemoReconciliationCheckpoint,
+  mapCorridorAnalyticsRows,
+  getCorridorAnalytics,
 };
 
 

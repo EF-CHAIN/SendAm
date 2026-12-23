@@ -8,6 +8,11 @@
 //  3. Contract WASM optimization (`stellar contract optimize` / `soroban contract optimize`).
 //  4. Uploading WASM bytecode & deploying/initializing contracts via Soroban RPC.
 //  5. Writing resulting contract IDs and WASM hashes into `.env` with StrKey validation.
+//
+// `--verify-wiring` (#1218) is read-only: it reads every configured contract's
+// on-chain instance over RPC, checks the admin and settlement token links
+// against expected values, and emits a deployment manifest JSON. It exits
+// non-zero when any link is wrong or a contract is missing.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -50,6 +55,11 @@ const parseCliArgs = (argv = process.argv.slice(2)) => {
     skipBuild: false,
     skipOptimize: false,
     dryRun: false,
+    verifyWiring: false,
+    expectedAdmin: null,
+    expectedWalletWasmHash: null,
+    corridors: {},
+    manifestPath: null,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -80,6 +90,18 @@ const parseCliArgs = (argv = process.argv.slice(2)) => {
       args.skipOptimize = true;
     } else if (token === '--dry-run') {
       args.dryRun = true;
+    } else if (token === '--verify-wiring') {
+      args.verifyWiring = true;
+    } else if (token === '--expected-admin' && argv[i + 1]) {
+      args.expectedAdmin = argv[++i];
+    } else if (token === '--expected-wallet-wasm-hash' && argv[i + 1]) {
+      args.expectedWalletWasmHash = argv[++i];
+    } else if (token === '--corridor' && argv[i + 1]) {
+      // --corridor NGN_GHS=C... : the token the settlement corridor must use.
+      const [corridorId, tokenAddress] = argv[++i].split('=');
+      args.corridors[corridorId] = tokenAddress;
+    } else if (token === '--manifest' && argv[i + 1]) {
+      args.manifestPath = path.resolve(argv[++i]);
     }
   }
 
@@ -236,6 +258,52 @@ const writeContractIdsToEnv = ({ envPath, updates = {} }) => {
 };
 
 /**
+ * Fail unless the RPC node reports the passphrase of the network we target.
+ */
+const assertRemoteNetwork = async ({ client, networkId, allowMainnet }) => {
+  const networkInfo = await client.getNetwork();
+  const remotePassphrase = networkInfo?.passphrase;
+  const passphraseCheck = validateSorobanNetworkPassphrase({
+    network: networkId,
+    networkPassphrase: remotePassphrase,
+    allowMainnet,
+  });
+  if (!passphraseCheck.valid) {
+    throw new Error(
+      `Remote Soroban RPC passphrase validation failed:\n  - ${passphraseCheck.problems.join('\n  - ')}`,
+    );
+  }
+};
+
+/**
+ * Poll `getTransaction` until the network has applied a submitted transaction.
+ * `sendTransaction` only queues it, so its result says nothing about success.
+ *
+ * @returns {Promise<object>} The SUCCESS response, including `returnValue`.
+ */
+const waitForTransaction = async ({
+  client,
+  hash,
+  label,
+  pollIntervalMs = 1000,
+  timeoutMs = 60000,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+}) => {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const response = await client.getTransaction(hash);
+    if (response.status === 'SUCCESS') return response;
+    if (response.status === 'FAILED') {
+      throw new Error(`${label} transaction ${hash} failed on-chain.`);
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`${label} transaction ${hash} was not confirmed within ${timeoutMs} ms.`);
+    }
+    await sleep(pollIntervalMs);
+  }
+};
+
+/**
  * Deploy a compiled `.wasm` contract via Soroban RPC, verifying the remote RPC node's
  * network passphrase matches the target network profile (`testnet` or `public`).
  *
@@ -248,6 +316,7 @@ const writeContractIdsToEnv = ({ envPath, updates = {} }) => {
  * @param {boolean} [options.dryRun=false] - Skip live network submission and derive deterministic IDs.
  * @param {object} [options.rpcClient] - Injectable RPC client for testing.
  * @param {function} [options.deployerFn] - Injectable transaction submission helper for testing.
+ * @param {object} [options.pollOptions] - `getTransaction` polling overrides (`pollIntervalMs`, `timeoutMs`, `sleep`).
  */
 const deployContractToNetwork = async ({
   wasmBuffer,
@@ -258,6 +327,7 @@ const deployContractToNetwork = async ({
   dryRun = false,
   rpcClient = null,
   deployerFn = null,
+  pollOptions = {},
 } = {}) => {
   if (!Buffer.isBuffer(wasmBuffer) || wasmBuffer.length === 0) {
     throw new Error('A non-empty WASM Buffer is required for deployment.');
@@ -286,21 +356,19 @@ const deployContractToNetwork = async ({
 
   // If an RPC client is provided or we are not in offline dry-run mode, verify the remote network passphrase
   if (rpcClient || !dryRun) {
-    const networkInfo = await client.getNetwork();
-    const remotePassphrase = networkInfo?.passphrase;
-    const passphraseCheck = validateSorobanNetworkPassphrase({
-      network: networkId,
-      networkPassphrase: remotePassphrase,
-      allowMainnet,
-    });
-    if (!passphraseCheck.valid) {
-      throw new Error(
-        `Remote Soroban RPC passphrase validation failed:\n  - ${passphraseCheck.problems.join('\n  - ')}`,
-      );
-    }
+    await assertRemoteNetwork({ client, networkId, allowMainnet });
   }
 
-  if (dryRun || (!secretKey && !deployerFn)) {
+  // A missing key used to fall through to a dry run that still reported
+  // "deployed". Only an explicit --dry-run derives offline IDs.
+  if (!dryRun && !secretKey && !deployerFn) {
+    throw new Error(
+      'A deployer secret key is required (SOROBAN_DEPLOYER_SECRET_KEY or --secret-key). '
+      + 'Pass --dry-run to derive contract IDs offline.',
+    );
+  }
+
+  if (dryRun) {
     const derived = deriveDeterministicContractId(wasmBuffer, expectedPassphrase);
     return {
       network: networkId,
@@ -352,6 +420,7 @@ const deployContractToNetwork = async ({
   if (uploadSendRes.status === 'ERROR') {
     throw new Error(`Failed to upload contract WASM: ${uploadSendRes.errorResult}`);
   }
+  await waitForTransaction({ client, hash: uploadSendRes.hash, label: 'WASM upload', ...pollOptions });
 
   const wasmHash = crypto.createHash('sha256').update(wasmBuffer).digest('hex');
 
@@ -377,8 +446,17 @@ const deployContractToNetwork = async ({
     throw new Error(`Failed to create Soroban contract instance: ${createSendRes.errorResult}`);
   }
 
-  const derived = deriveDeterministicContractId(wasmBuffer, expectedPassphrase, keypair.publicKey());
-  const contractId = createSendRes.contractId || derived.contractId;
+  // The new contract's address is the create transaction's return value.
+  // sendTransaction's response has no contract ID.
+  const created = await waitForTransaction({
+    client, hash: createSendRes.hash, label: 'Contract creation', ...pollOptions,
+  });
+  const contractId = created.returnValue
+    ? StellarSdk.Address.fromScVal(created.returnValue).toString()
+    : null;
+  if (!isContractStrkey(contractId)) {
+    throw new Error(`Contract creation ${createSendRes.hash} returned no contract address.`);
+  }
 
   return {
     network: networkId,
@@ -429,6 +507,7 @@ const runDeployPipeline = async (options = {}) => {
     dryRun: args.dryRun,
     rpcClient: args.rpcClient,
     deployerFn: args.deployerFn,
+    pollOptions: args.pollOptions,
   });
 
   const envUpdates = {
@@ -440,10 +519,13 @@ const runDeployPipeline = async (options = {}) => {
     SOROBAN_SMART_WALLET_WASM_HASH: deployResult.wasmHash,
   };
 
-  writeContractIdsToEnv({
-    envPath: args.envPath,
-    updates: envUpdates,
-  });
+  // A dry-run ID was never deployed, so it must not land in .env as if live.
+  if (!deployResult.dryRun) {
+    writeContractIdsToEnv({
+      envPath: args.envPath,
+      updates: envUpdates,
+    });
+  }
 
   return {
     ...deployResult,
@@ -452,24 +534,228 @@ const runDeployPipeline = async (options = {}) => {
     cliUsed,
     envPath: args.envPath,
     envUpdates,
+    envWritten: !deployResult.dryRun,
   };
 };
 
-if (require.main === module) {
+// ── Wiring verification (#1218) ──────────────────────────────────────────────
+
+// The contracts this repo deploys and the .env keys that hold their IDs.
+// Escrow stores no admin (it takes its token per deposit), so only its
+// presence and code hash are checked.
+const WIRED_CONTRACTS = Object.freeze([
+  { name: 'smartWalletFactory', envKeys: ['SOROBAN_SMART_WALLET_FACTORY_ID', 'SOROBAN_FACTORY_CONTRACT_ID'], hasAdmin: true },
+  { name: 'settlement', envKeys: ['SOROBAN_SETTLEMENT_CONTRACT_ID'], hasAdmin: true },
+  { name: 'attestation', envKeys: ['SOROBAN_ATTESTATION_CONTRACT_ID'], hasAdmin: true },
+  { name: 'oracle', envKeys: ['SOROBAN_ORACLE_CONTRACT_ID'], hasAdmin: true },
+  { name: 'escrow', envKeys: ['SOROBAN_ESCROW_CONTRACT_ID'], hasAdmin: false },
+]);
+
+/**
+ * Read KEY=VALUE pairs from a .env file. Missing file → {}.
+ */
+const readEnvFile = (envPath) => {
+  if (!envPath || !fs.existsSync(envPath)) return {};
+  const values = {};
+  for (const line of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+    const match = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
+    if (match) values[match[1]] = match[2].replace(/^(['"])(.*)\1$/, '$2');
+  }
+  return values;
+};
+
+/**
+ * Contract IDs for every wired contract, from the given env values.
+ * A contract with no ID configured maps to null.
+ */
+const resolveWiredContractIds = (envValues) => Object.fromEntries(
+  WIRED_CONTRACTS.map(({ name, envKeys }) => [
+    name,
+    envKeys.map((key) => (envValues[key] || '').trim()).find(Boolean) || null,
+  ]),
+);
+
+// `#[contracttype] enum DataKey { Admin, Corridor(Symbol) }` encodes as a
+// vector whose first element is the variant name.
+const dataKey = (variant, ...args) => StellarSdk.xdr.ScVal.scvVec([
+  StellarSdk.xdr.ScVal.scvSymbol(variant),
+  ...args,
+]);
+
+const sameScVal = (a, b) => a.toXDR('base64') === b.toXDR('base64');
+
+/**
+ * Read a contract's instance entry: its code hash and instance storage.
+ */
+const readContractInstance = async (client, contractId) => {
+  const entry = await client.getContractData(
+    contractId,
+    StellarSdk.xdr.ScVal.scvLedgerKeyContractInstance(),
+    StellarSdk.rpc.Durability.Persistent,
+  );
+  const instance = entry.val.contractData().val().instance();
+  const executable = instance.executable();
+  const wasmHash = executable.switch().name === 'contractExecutableWasm'
+    ? executable.wasmHash().toString('hex')
+    : null;
+  const storage = instance.storage() || [];
+  return {
+    wasmHash,
+    get: (key) => storage.find((item) => sameScVal(item.key(), key))?.val(),
+  };
+};
+
+const scValToAddress = (val) => (val ? StellarSdk.Address.fromScVal(val).toString() : null);
+
+/**
+ * Read the cross-contract links of a deployment and compare them with the
+ * expected values. Read-only: nothing is signed or submitted.
+ *
+ * @param {object} options
+ * @param {object} options.client - Soroban RPC client (`getContractData`).
+ * @param {Record<string, string|null>} options.contractIds - From resolveWiredContractIds.
+ * @param {object} options.expected
+ * @param {string} options.expected.admin - Address every admin-holding contract must name.
+ * @param {Record<string, string>} [options.expected.corridors] - Settlement corridor id → token address.
+ * @param {string} [options.expected.walletWasmHash] - Hex hash the factory must deploy wallets from.
+ * @returns {Promise<{ ok: boolean, contracts: object, checks: object[] }>}
+ */
+const verifyDeploymentWiring = async ({ client, contractIds, expected }) => {
+  const checks = [];
+  const contracts = {};
+  const check = (contract, link, expectedValue, actual) => {
+    checks.push({ contract, link, expected: expectedValue, actual, ok: actual === expectedValue });
+  };
+
+  for (const { name, envKeys, hasAdmin } of WIRED_CONTRACTS) {
+    const contractId = contractIds[name];
+    if (!contractId) {
+      checks.push({ contract: name, link: 'configured', ok: false, problem: `no contract ID in ${envKeys.join(' or ')}` });
+      continue;
+    }
+
+    let instance;
+    try {
+      instance = await readContractInstance(client, contractId);
+    } catch (err) {
+      checks.push({ contract: name, link: 'deployed', contractId, ok: false, problem: err.message || String(err) });
+      continue;
+    }
+
+    contracts[name] = { contractId, wasmHash: instance.wasmHash };
+    if (hasAdmin) {
+      const admin = scValToAddress(instance.get(dataKey('Admin')));
+      contracts[name].admin = admin;
+      check(name, 'admin', expected.admin, admin);
+    }
+
+    if (name === 'smartWalletFactory' && expected.walletWasmHash) {
+      const hash = instance.get(dataKey('WalletWasmHash'));
+      check(name, 'walletWasmHash', expected.walletWasmHash, hash ? hash.bytes().toString('hex') : null);
+    }
+
+    if (name === 'settlement') {
+      for (const [corridorId, token] of Object.entries(expected.corridors || {})) {
+        let actual = null;
+        try {
+          const entry = await client.getContractData(
+            contractId,
+            dataKey('Corridor', StellarSdk.xdr.ScVal.scvSymbol(corridorId)),
+            StellarSdk.rpc.Durability.Persistent,
+          );
+          const fields = StellarSdk.scValToNative(entry.val.contractData().val());
+          actual = fields.token ? String(fields.token) : null;
+        } catch (_err) {
+          // Corridor not configured: reported as a null token below.
+        }
+        check(name, `corridor ${corridorId} token`, token, actual);
+      }
+    }
+  }
+
+  return { ok: checks.every((c) => c.ok), contracts, checks };
+};
+
+/**
+ * `--verify-wiring`: resolve IDs from the env file, check the network, read
+ * the links over RPC and build a manifest. Never writes .env.
+ */
+const runVerifyWiring = async (options = {}) => {
+  const args = { ...parseCliArgs([]), ...options };
+
+  const { networkId, expectedPassphrase } = assertSorobanNetworkPassphrase({
+    network: args.network,
+    allowMainnet: args.allowMainnet,
+  });
+
+  const expectedAdmin = args.expectedAdmin
+    || (args.secretKey ? StellarSdk.Keypair.fromSecret(args.secretKey).publicKey() : null);
+  if (!expectedAdmin) {
+    throw new Error('Pass --expected-admin <address> (or a deployer key) so admin links can be checked.');
+  }
+
+  const targetRpcUrl = args.rpcUrl || DEFAULT_SOROBAN_RPC_URLS[networkId];
+  const client = args.rpcClient || new StellarSdk.rpc.Server(targetRpcUrl, {
+    allowHttp: targetRpcUrl.startsWith('http://'),
+  });
+  await assertRemoteNetwork({ client, networkId, allowMainnet: args.allowMainnet });
+
+  const contractIds = args.contractIds
+    || resolveWiredContractIds({ ...process.env, ...readEnvFile(args.envPath) });
+  const result = await verifyDeploymentWiring({
+    client,
+    contractIds,
+    expected: {
+      admin: expectedAdmin,
+      corridors: args.corridors,
+      walletWasmHash: args.expectedWalletWasmHash,
+    },
+  });
+
+  const manifest = {
+    network: networkId,
+    networkPassphrase: expectedPassphrase,
+    rpcUrl: targetRpcUrl,
+    generatedAt: (args.now || new Date()).toISOString(),
+    ...result,
+  };
+
+  if (args.manifestPath) {
+    fs.mkdirSync(path.dirname(args.manifestPath), { recursive: true });
+    fs.writeFileSync(args.manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  }
+  return manifest;
+};
+
+if (require.main === module && parseCliArgs(process.argv.slice(2)).verifyWiring) {
+  runVerifyWiring(parseCliArgs(process.argv.slice(2)))
+    .then((manifest) => {
+      console.log(JSON.stringify(manifest, null, 2));
+      if (!manifest.ok) {
+        const failed = manifest.checks.filter((c) => !c.ok);
+        console.error(`Wiring check failed: ${failed.length} link(s) wrong or missing.`);
+        process.exit(1);
+      }
+    })
+    .catch((err) => {
+      console.error(`Soroban wiring verification failed: ${err.message}`);
+      process.exit(1);
+    });
+} else if (require.main === module) {
   const cliArgs = parseCliArgs(process.argv.slice(2));
   runDeployPipeline(cliArgs)
     .then((result) => {
       console.log(
         JSON.stringify(
           {
-            status: 'deployed',
+            status: result.dryRun ? 'dry-run' : 'deployed',
             network: result.network,
             networkPassphrase: result.networkPassphrase,
             rpcUrl: result.rpcUrl,
             contractId: result.contractId,
             wasmHash: result.wasmHash,
             optimized: result.optimized,
-            envPath: result.envPath,
+            envPath: result.envWritten ? result.envPath : null,
             dryRun: result.dryRun,
           },
           null,
@@ -493,4 +779,10 @@ module.exports = {
   writeContractIdsToEnv,
   deployContractToNetwork,
   runDeployPipeline,
+  waitForTransaction,
+  WIRED_CONTRACTS,
+  readEnvFile,
+  resolveWiredContractIds,
+  verifyDeploymentWiring,
+  runVerifyWiring,
 };

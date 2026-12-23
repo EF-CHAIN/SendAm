@@ -147,7 +147,7 @@ describe('admin dashboard accessibility', () => {
       await waitFor(() => {
         expect(screen.getByRole('heading', { name: 'Dashboard Overview' })).toBeInTheDocument();
       }, { timeout: 5000 });
-      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+      expect(loadingStatus).not.toBeInTheDocument();
       expectNoSkippedHeadingLevels();
 
       // Stat values are data, not headings.
@@ -175,7 +175,7 @@ describe('admin dashboard accessibility', () => {
       const table = screen.getByRole('table');
       const headers = within(table).getAllByRole('columnheader');
       expect(headers.map((h) => h.textContent)).toEqual([
-        'ID / Hash', 'User Phone', 'Type', 'Amount', 'Rail', 'Destination', 'Receipt', 'Status', 'Date',
+        'ID / Hash', 'User Phone', 'Type', 'Amount', 'Rail', 'Destination', 'Receipt', 'Status', 'Payout', 'Date',
       ]);
       for (const th of headers) {
         expect(th).toHaveAttribute('scope', 'col');
