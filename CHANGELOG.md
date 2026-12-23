@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Attestation contract: `revoke_attestation(signer, subject, reason_code)` records a structured revocation reason readable through `get_revocation`, and `batch_attest` writes up to 20 attestations in one transaction, with typed `RevocationReasonRecorded` and `BatchAttested` events (#1096).
 - API `wallet/muxedAccounts.js` classifies and validates multiplexed addresses: `M...` muxed accounts and the Protocol 30 `W...` muxed contract addresses (CAP-0084), with a type tag, the underlying `G...` or `C...` address and the 64-bit id (#1099).
 - API anchor registry reports a fetched `stellar.toml` that does not match its pinned SHA-256 (`stellar_toml_pin_mismatch`) or whose `SIGNING_KEY` changed since the last probe (`stellar_toml_signing_key_drift`), and the anchor snapshot shows the key it saw and when it drifted (#1103).
 - API startup refuses a deployment whose `STELLAR_NETWORK_PASSPHRASE`, `HORIZON_URL` or Soroban RPC endpoints (`SOROBAN_RPC_URL`, `SOROBAN_RPC_URLS`) belong to a different network than `STELLAR_NETWORK`, and lists every mismatch in one error (#1101).
