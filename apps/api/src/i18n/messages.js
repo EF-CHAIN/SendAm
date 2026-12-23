@@ -38,6 +38,7 @@ const catalog = {
     pin_reply_hint: 'Please reply with your 4-6 digit PIN to approve this payment, or reply "no" to cancel.',
     pin_voice_not_accepted: 'For your safety, PINs are not accepted by voice note. Please type your 4-6 digit PIN, or reply "no" to cancel.',
     already_processed: 'That payment was already processed or cancelled.',
+    wallet_prepare_failed: 'Could not prepare a wallet for {recipient}. No payment was sent. Please try again.',
     payment_success: 'Payment {status}. Receipt: {receiptId}',
     // Why a payment failed after the PIN (whatsapp/paymentFailure.js), #1267.
     payment_failed_quote: 'The quote for this payment is no longer valid, so no money was sent. Please start again to get a new quote.',
@@ -180,6 +181,7 @@ const catalog = {
     pin_reply_hint: 'Veuillez répondre avec votre code PIN à 4-6 chiffres pour approuver ce paiement, ou répondre "non" pour annuler.',
     pin_voice_not_accepted: 'Pour votre sécurité, le code PIN n\'est pas accepté par message vocal. Veuillez saisir votre code PIN à 4-6 chiffres, ou répondre "non" pour annuler.',
     already_processed: 'Ce paiement a déjà été traité ou annulé.',
+    wallet_prepare_failed: 'Impossible de préparer un portefeuille pour {recipient}. Aucun paiement n’a été envoyé. Veuillez réessayer.',
     payment_success: 'Paiement {status}. Reçu : {receiptId}',
     // Why a payment failed after the PIN (whatsapp/paymentFailure.js), #1267.
     payment_failed_quote: 'Le devis de ce paiement n\'est plus valable, aucun argent n\'a donc été envoyé. Veuillez recommencer pour obtenir un nouveau devis.',
@@ -322,6 +324,7 @@ const catalog = {
     pin_reply_hint: 'Responda con su PIN de 4-6 dígitos para aprobar este pago, o responda "cancelar" para cancelar.',
     pin_voice_not_accepted: 'Por su seguridad, no se aceptan PIN por nota de voz. Escriba su PIN de 4-6 dígitos, o responda "cancelar" para cancelar.',
     already_processed: 'Ese pago ya fue procesado o cancelado.',
+    wallet_prepare_failed: 'No se pudo preparar una billetera para {recipient}. No se envió ningún pago. Inténtalo de nuevo.',
     payment_success: 'Pago {status}. Recibo: {receiptId}',
     // Why a payment failed after the PIN (whatsapp/paymentFailure.js), #1267.
     payment_failed_quote: 'La cotización de este pago ya no es válida, por lo que no se envió dinero. Comience de nuevo para obtener una nueva cotización.',
