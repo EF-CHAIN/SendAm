@@ -8,8 +8,16 @@ const { canonicalizePhoneNumber } = require('../utils/validators');
  * Prisma directly.
  */
 
-const appendMessage = ({ phoneNumber, direction, text }) =>
-  prisma.simMessage.create({ data: { phoneNumber: canonicalizePhoneNumber(phoneNumber), direction, text } });
+const appendMessage = ({ phoneNumber, direction, text, interactive, voice }) =>
+  prisma.simMessage.create({
+    data: {
+      phoneNumber: canonicalizePhoneNumber(phoneNumber),
+      direction,
+      text,
+      ...(interactive ? { interactive } : {}),
+      ...(voice ? { voice: true } : {}),
+    },
+  });
 
 const listMessages = (phoneNumber) =>
   prisma.simMessage.findMany({

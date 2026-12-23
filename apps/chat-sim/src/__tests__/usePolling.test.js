@@ -75,6 +75,28 @@ describe('usePolling hook', () => {
     expect(api.fetchMessages).toHaveBeenCalledWith('+2348000000001', '2026-07-23T12:00:00.000Z');
   });
 
+  it('dedupes on message id, keeping distinct messages that share a createdAt', async () => {
+    const createdAt = '2026-07-23T12:00:00.000Z';
+    api.fetchMessages.mockResolvedValue([
+      { id: 'm1', direction: 'in', text: 'hello', createdAt },
+      { id: 'm2', direction: 'out', text: 'hi', createdAt },
+    ]);
+
+    await act(async () => {
+      create(<TestComponent phoneNumber="+2348000000001" setMessages={setMessagesMock} />);
+    });
+
+    const updater = setMessagesMock.mock.calls[0][0];
+    const first = updater([{ id: 'local-1', text: 'hello', sender: 'user' }]);
+    expect(first).toEqual([
+      { id: 'm1', text: 'hello', sender: 'user', createdAt },
+      { id: 'm2', text: 'hi', sender: 'bot', createdAt },
+    ]);
+
+    // The same rows delivered again add nothing
+    expect(updater(first)).toEqual(first);
+  });
+
   it('stops polling on unmount', async () => {
     api.fetchMessages.mockResolvedValue([]);
 

@@ -42,6 +42,7 @@ const fakePrisma = {
 
 const pipelineCalls = [];
 inject('common/prisma', fakePrisma);
+inject('services/simMessage.service', require('./mocks/simMessageStore')());
 inject('services/whatsapp.service', {
   sendTextMessage: async () => { throw new Error('the simulator must not send through WhatsApp'); },
   sendInteractiveMessage: async () => ({ outcome: 'accepted' }),

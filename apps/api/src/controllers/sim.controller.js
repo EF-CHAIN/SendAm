@@ -2,6 +2,7 @@ const { isValidPhoneNumber, canonicalizePhoneNumber } = require('../utils/valida
 const { sendError } = require('../utils/response');
 
 const serializeMessage = (message) => ({
+  id: message.id,
   direction: message.direction,
   text: message.text,
   ...(message.interactive ? { interactive: message.interactive } : {}),
@@ -13,10 +14,6 @@ const serializeMessage = (message) => ({
 // so tests can inject a fake pipeline without pulling in assistant.service.js
 // (and, transitively, the Prisma client) at all.
 //
-// The conversation store is an interim in-memory Map. It stands in for the
-// SimMessage table + simMessage.service.js (see issue #9, not merged yet) so
-// these endpoints (#10) can ship independently. It resets on process restart
-// and isn't shared across instances — swap for the real store once #9 lands.
 // The latest transfers for a phone (#1278), so chat-sim can show a transfer's
 // real status instead of simulated timers. Same fields the receipt shows.
 const SIM_TRANSFER_LIMIT = 10;
@@ -34,29 +31,17 @@ const serializeTransfer = (tx) => ({
 
 // `processSimVoiceNote` likewise defaults to voice.service.js, required on
 // first use of /api/sim/voice only.
-const createSimController = ({ processMessage, processSimVoiceNote, prisma } = {}) => {
+// `store` defaults to the SimMessage table (simMessage.service.js), the same
+// table the sim transport writes to, so messages sent outside a request
+// (deposit alerts, worker receipts) show up in the conversation too.
+const createSimController = ({ processMessage, processSimVoiceNote, prisma, store } = {}) => {
   const pipeline = processMessage || require('../whatsapp/assistant.service').processMessage;
   const voiceNote = (...args) =>
     (processSimVoiceNote || require('../voice/voice.service').processSimVoiceNote)(...args);
   // Lazily required, like the pipeline, so tests that never read transfers
   // don't load the Prisma client.
   const db = () => prisma || require('../common/prisma');
-  const conversations = new Map();
-
-  const appendMessage = (phoneNumber, direction, text, interactive, extra) => {
-    const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
-    const message = {
-      direction,
-      text,
-      ...(interactive ? { interactive } : {}),
-      ...(extra || {}),
-      createdAt: new Date(),
-    };
-    const history = conversations.get(canonicalPhone) || [];
-    history.push(message);
-    conversations.set(canonicalPhone, history);
-    return message;
-  };
+  const messageStore = store || require('../services/simMessage.service');
 
   // POST /api/sim/message — runs the real assistant pipeline (the same
   // processMessage the WhatsApp webhook uses) and returns its replies
@@ -76,7 +61,7 @@ const createSimController = ({ processMessage, processSimVoiceNote, prisma } = {
         typeof interactiveReplyId === 'string' && interactiveReplyId.trim()
           ? interactiveReplyId.trim()
           : text;
-      appendMessage(canonicalPhone, 'in', text);
+      await messageStore.appendMessage({ phoneNumber: canonicalPhone, direction: 'in', text });
 
       const replies = [];
       const messages = [];
@@ -88,7 +73,7 @@ const createSimController = ({ processMessage, processSimVoiceNote, prisma } = {
             text: replyText,
             ...(interactive ? { interactive } : {}),
           });
-          appendMessage(canonicalPhone, 'out', replyText, interactive);
+          await messageStore.appendMessage({ phoneNumber: canonicalPhone, direction: 'out', text: replyText, interactive });
         },
       });
 
@@ -114,7 +99,7 @@ const createSimController = ({ processMessage, processSimVoiceNote, prisma } = {
       }
 
       const canonicalPhone = canonicalizePhoneNumber(phoneNumber);
-      appendMessage(canonicalPhone, 'in', transcript, undefined, { voice: true });
+      await messageStore.appendMessage({ phoneNumber: canonicalPhone, direction: 'in', text: transcript, voice: true });
 
       const replies = [];
       const messages = [];
@@ -125,7 +110,7 @@ const createSimController = ({ processMessage, processSimVoiceNote, prisma } = {
           text: replyText,
           ...(interactive ? { interactive } : {}),
         });
-        appendMessage(canonicalPhone, 'out', replyText, interactive);
+        await messageStore.appendMessage({ phoneNumber: canonicalPhone, direction: 'out', text: replyText, interactive });
       };
 
       const result = await voiceNote({
@@ -154,25 +139,27 @@ const createSimController = ({ processMessage, processSimVoiceNote, prisma } = {
 
   // GET /api/sim/messages/:phone?since=<ISO date> — the ordered conversation
   // for that phone, optionally narrowed to messages newer than `since`.
-  const listMessages = (req, res) => {
-    const { phone } = req.params;
-    if (!isValidPhoneNumber(phone)) {
-      return sendError(res, 'A valid phone number is required');
-    }
+  const listMessages = async (req, res, next) => {
+    try {
+      const { phone } = req.params;
+      if (!isValidPhoneNumber(phone)) {
+        return sendError(res, 'A valid phone number is required');
+      }
 
-    const canonicalPhone = canonicalizePhoneNumber(phone);
-    let history = conversations.get(canonicalPhone) || [];
-
-    const { since } = req.query;
-    if (since !== undefined) {
-      const sinceDate = new Date(since);
-      if (Number.isNaN(sinceDate.getTime())) {
+      const { since } = req.query;
+      if (since !== undefined && Number.isNaN(new Date(since).getTime())) {
         return sendError(res, 'since must be a valid ISO date');
       }
-      history = history.filter((message) => message.createdAt > sinceDate);
-    }
 
-    return res.status(200).json({ messages: history.map(serializeMessage) });
+      const canonicalPhone = canonicalizePhoneNumber(phone);
+      const history = since === undefined
+        ? await messageStore.listMessages(canonicalPhone)
+        : await messageStore.listMessagesSince(canonicalPhone, since);
+
+      return res.status(200).json({ messages: history.map(serializeMessage) });
+    } catch (error) {
+      next(error);
+    }
   };
 
   // GET /api/sim/transfers/:phone — that phone's latest transfers, newest

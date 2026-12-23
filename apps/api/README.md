@@ -196,7 +196,7 @@ POST /api/compliance/pin         { phoneNumber, pin }
 
 ```text
 POST /api/sim/message           { phoneNumber, name?, text }   -> { replies: ["…"] }
-GET  /api/sim/messages/:phone?since=<ISO date>                 -> { messages: [{ direction, text, createdAt }] }
+GET  /api/sim/messages/:phone?since=<ISO date>                 -> { messages: [{ id, direction, text, createdAt }] }
 GET  /api/sim/transfers/:phone                                 -> { transfers: [{ id, receiptId, amount, asset, status, txHash, explorerUrl, createdAt, updatedAt }] }
 ```
 

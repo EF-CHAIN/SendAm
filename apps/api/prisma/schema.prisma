@@ -805,6 +805,9 @@ model SimMessage {
   phoneNumber String
   direction   String
   text        String
+  /// Buttons or list payload sent with a reply, so the simulator can redraw it.
+  interactive Json?
+  voice       Boolean  @default(false)
   createdAt   DateTime @default(now())
 
   @@index([phoneNumber, createdAt])

@@ -127,11 +127,6 @@
       "tracking": "#1315"
     },
     {
-      "path": "services/simMessage.service.js",
-      "reason": "Not reached from any API or worker entry point; only its tests require it (test/simMessage.test.js).",
-      "tracking": "#1315"
-    },
-    {
       "path": "services/userErasure.service.js",
       "reason": "Not reached from any API or worker entry point; only its tests require it (test/legalHold.test.js, test/userErasure.service.test.js).",
       "tracking": "#1315"

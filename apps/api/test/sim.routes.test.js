@@ -3,11 +3,12 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const path = require('node:path');
 const express = require('express');
+const createFakeSimMessageStore = require('./mocks/simMessageStore');
 
 // Route-level coverage for sim.routes.js (#435). The router is mounted over
 // HTTP behind the chat-sim feature gate, with the real sim controller and
-// request validation. Only the assistant pipeline is stubbed, so no Prisma or
-// WhatsApp dependency is loaded.
+// request validation. Only the assistant pipeline and the message store are
+// stubbed, so no Prisma or WhatsApp dependency is loaded.
 const inject = (relative, exports) => {
   const filename = path.resolve(__dirname, '../src', `${relative}.js`);
   require.cache[filename] = { id: filename, filename, loaded: true, exports };
@@ -21,6 +22,8 @@ inject('whatsapp/assistant.service', {
     await notify(phoneNumber, `echo: ${text}`);
   },
 });
+
+inject('services/simMessage.service', createFakeSimMessageStore());
 
 const simRoutes = require('../src/routes/sim.routes');
 const errorHandler = require('../src/middlewares/errorHandler');
@@ -85,6 +88,7 @@ test('flag enabled: POST /message runs the pipeline and GET /messages/:phone ret
         { direction: 'out', text: 'echo: balance' },
       ],
     );
+    assert.equal(new Set(messages.map(({ id }) => id)).size, 3, 'every message has its own id');
     for (const message of messages) {
       assert.ok(!Number.isNaN(Date.parse(message.createdAt)), 'createdAt is an ISO timestamp');
     }

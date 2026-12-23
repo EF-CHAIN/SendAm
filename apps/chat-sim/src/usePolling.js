@@ -68,6 +68,10 @@ export default function usePolling(phoneNumber, setMessages) {
 
             for (const msg of sorted) {
               const sender = msg.direction === 'in' ? 'user' : 'bot';
+              // createdAt is only a fallback for an API without message ids
+              const id = msg.id ?? msg.createdAt;
+
+              if (updatedList.some((m) => m.id === id)) continue;
 
               // Find if there is a local message that matches (same text and sender, and no createdAt)
               const matchIndex = updatedList.findIndex(
@@ -78,22 +82,16 @@ export default function usePolling(phoneNumber, setMessages) {
                 // Update the local message with the API's metadata
                 updatedList[matchIndex] = {
                   ...updatedList[matchIndex],
-                  id: msg.createdAt,
+                  id,
                   createdAt: msg.createdAt,
                 };
               } else {
-                // If it's not a local message we already have, check if it's already in there by id/createdAt
-                const alreadyExists = updatedList.some(
-                  (m) => m.id === msg.createdAt || m.createdAt === msg.createdAt
-                );
-                if (!alreadyExists) {
-                  updatedList.push({
-                    id: msg.createdAt,
-                    text: msg.text,
-                    sender,
-                    createdAt: msg.createdAt,
-                  });
-                }
+                updatedList.push({
+                  id,
+                  text: msg.text,
+                  sender,
+                  createdAt: msg.createdAt,
+                });
               }
             }
             return updatedList;
