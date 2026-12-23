@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import QRCode from '@ttsalpha/qrcode';
 import {
   Alert,
@@ -21,6 +21,11 @@ import MessageList, {
   parseQuickReplies,
 } from './MessageList';
 import EmojiPicker from './EmojiPicker';
+import {
+  PRESET_PERSONAS,
+  getPersonaByPhone,
+  switchPersonaThread,
+} from './api';
 import usePolling from './usePolling';
 import {
   PaymentStateMachine,
@@ -268,7 +273,23 @@ export default function ChatScreen() {
   const recordTimerRef = useRef(null);
   const recordedPress = useRef(false);
   const [disabledReplies, setDisabledReplies] = useState({});
+  const personaThreadsRef = useRef({});
   const timersRef = useRef(new Set());
+
+  const handleSwitchPersona = useCallback((targetPhone) => {
+    const result = switchPersonaThread({
+      activePhone: phoneNumber,
+      targetPhone,
+      currentMessages: messages,
+      currentDisabledReplies: disabledReplies,
+      threadsByPhone: personaThreadsRef.current,
+    });
+    if (!result.switched) return;
+    personaThreadsRef.current = result.threadsByPhone;
+    setMessages(result.messages);
+    setDisabledReplies(result.disabledReplies);
+    setPhoneNumber(result.activePhone);
+  }, [phoneNumber, messages, disabledReplies]);
 
   // Clean up all active timers on unmount
   useEffect(() => {
@@ -1189,6 +1210,39 @@ export default function ChatScreen() {
           >
             <Text className="text-xs font-semibold">{networkProfile.badgeLabel}</Text>
           </View>
+          <View
+            testID="persona-switcher-pill"
+            className="flex-row items-center rounded-full border border-emerald-200 bg-emerald-50/70 p-0.5 gap-0.5"
+          >
+            {PRESET_PERSONAS.map((persona) => {
+              const isActive = phoneNumber === persona.phoneNumber;
+              return (
+                <Pressable
+                  key={persona.id}
+                  testID={`persona-option-${persona.id}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Switch persona to ${persona.label}`}
+                  onPress={() => handleSwitchPersona(persona.phoneNumber)}
+                  className={`px-2 py-0.5 rounded-full ${
+                    isActive ? 'bg-emerald-600' : 'bg-transparent'
+                  }`}
+                >
+                  <Text
+                    className={`text-[11px] font-semibold ${
+                      isActive ? 'text-white' : 'text-emerald-800'
+                    }`}
+                  >
+                    {persona.shortLabel}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          {getPersonaByPhone(phoneNumber) ? (
+            <Text className="text-[11px] text-gray-500">
+              ({getPersonaByPhone(phoneNumber).label})
+            </Text>
+          ) : null}
         </View>
         <View className="flex-row items-center gap-2">
           <Pressable
