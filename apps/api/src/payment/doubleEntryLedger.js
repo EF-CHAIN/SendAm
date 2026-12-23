@@ -4,6 +4,20 @@ const defaultPrisma = () => require('../common/prisma');
 const logger = require('../utils/logger');
 const { assertValidAmount, parseUnits, formatUnits, getAssetRule } = require('../utils/money');
 
+const LEDGER_ERROR_CODES = Object.freeze({
+  UNBALANCED_LEDGER_ENTRY: 'UNBALANCED_LEDGER_ENTRY',
+});
+
+class UnbalancedLedgerEntryError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.name = 'UnbalancedLedgerEntryError';
+    this.code = LEDGER_ERROR_CODES.UNBALANCED_LEDGER_ENTRY;
+    this.details = details;
+    this.statusCode = 400;
+  }
+}
+
 const CLEARING_ACCOUNTS = Object.freeze({
   CUSTOMER_DEPOSITS: 'clearing:customer_deposits',
   STELLAR_SETTLEMENT: 'clearing:stellar_settlement',
@@ -50,6 +64,299 @@ const validateLedgerEntryInput = ({
     creditAccountId: creditAccountId.trim(),
     amount: normalizedAmount,
     currency: effectiveCurrency,
+  };
+};
+
+/**
+ * Pre-commit zero-sum invariant assertion helper for journal batches.
+ * Rejects empty/zero-line batches and any batch where sum(debits) !== sum(credits)
+ * for any currency using exact BigInt minor-unit math (1 stroop sensitivity).
+ *
+ * Accepts either:
+ *  - Single-sided journal lines: `{ accountId, side: 'debit'|'credit', amount, currency }`
+ *    (or `{ accountId, debit, credit, currency }`)
+ *  - Paired transfer lines: `{ debitAccountId, creditAccountId, amount, currency }`
+ *    (or explicit `{ debitAmount, creditAmount }`)
+ *
+ * @param {Array<object>} lines
+ * @returns {{ balanced: true, lineCount: number, totalsByCurrency: Record<string, { debits: string, credits: string, precision: number }> }}
+ */
+const assertZeroSumJournal = (lines) => {
+  if (!Array.isArray(lines) || lines.length === 0) {
+    throw new UnbalancedLedgerEntryError(
+      'Journal batch must contain at least one ledger line.',
+      { reason: 'empty_journal_batch', lineCount: 0 }
+    );
+  }
+
+  const perCurrency = new Map();
+
+  const ensureBucket = (rawCurrency, index) => {
+    if (!rawCurrency || typeof rawCurrency !== 'string' || !rawCurrency.trim()) {
+      throw new UnbalancedLedgerEntryError(
+        `Journal line ${index} is missing a valid currency code.`,
+        { reason: 'invalid_currency', lineIndex: index }
+      );
+    }
+    const currency = rawCurrency.trim().toUpperCase();
+    const rule = getAssetRule(currency);
+    if (!perCurrency.has(currency)) {
+      perCurrency.set(currency, { debits: 0n, credits: 0n, precision: rule.precision });
+    }
+    return { currency, bucket: perCurrency.get(currency), precision: rule.precision };
+  };
+
+  const parseStrictPositiveUnits = (rawAmount, currency, precision, index, label) => {
+    let normalized;
+    try {
+      normalized = assertValidAmount(rawAmount, currency);
+    } catch (err) {
+      throw new UnbalancedLedgerEntryError(
+        `Journal line ${index} has invalid ${label} amount: ${err.message}`,
+        { reason: 'invalid_amount', lineIndex: index, currency }
+      );
+    }
+    const units = parseUnits(normalized, precision);
+    if (units <= 0n) {
+      throw new UnbalancedLedgerEntryError(
+        `Journal line ${index} ${label} amount must be strictly positive.`,
+        { reason: 'non_positive_amount', lineIndex: index, currency }
+      );
+    }
+    return units;
+  };
+
+  lines.forEach((line, index) => {
+    if (!line || typeof line !== 'object') {
+      throw new UnbalancedLedgerEntryError(
+        `Journal line ${index} must be an object.`,
+        { reason: 'invalid_line', lineIndex: index }
+      );
+    }
+
+    const { currency, bucket, precision } = ensureBucket(line.currency, index);
+
+    // Paired entry format: { debitAccountId, creditAccountId, amount | debitAmount & creditAmount }
+    if (line.debitAccountId !== undefined || line.creditAccountId !== undefined) {
+      if (!line.debitAccountId || typeof line.debitAccountId !== 'string' || !line.debitAccountId.trim()) {
+        throw new UnbalancedLedgerEntryError(
+          `Journal line ${index} requires a non-empty debitAccountId.`,
+          { reason: 'invalid_account', lineIndex: index }
+        );
+      }
+      if (!line.creditAccountId || typeof line.creditAccountId !== 'string' || !line.creditAccountId.trim()) {
+        throw new UnbalancedLedgerEntryError(
+          `Journal line ${index} requires a non-empty creditAccountId.`,
+          { reason: 'invalid_account', lineIndex: index }
+        );
+      }
+      if (line.debitAccountId.trim() === line.creditAccountId.trim()) {
+        throw new UnbalancedLedgerEntryError(
+          `Journal line ${index} debitAccountId and creditAccountId cannot be the same account.`,
+          { reason: 'same_account', lineIndex: index }
+        );
+      }
+      const debitRaw = line.debitAmount !== undefined ? line.debitAmount : line.amount;
+      const creditRaw = line.creditAmount !== undefined ? line.creditAmount : line.amount;
+      bucket.debits += parseStrictPositiveUnits(debitRaw, currency, precision, index, 'debit');
+      bucket.credits += parseStrictPositiveUnits(creditRaw, currency, precision, index, 'credit');
+      return;
+    }
+
+    // Single-sided journal line format: { accountId, side: 'debit'|'credit', amount } or { accountId, debit, credit }
+    if (!line.accountId || typeof line.accountId !== 'string' || !line.accountId.trim()) {
+      throw new UnbalancedLedgerEntryError(
+        `Journal line ${index} requires a non-empty accountId.`,
+        { reason: 'invalid_account', lineIndex: index }
+      );
+    }
+
+    if (line.side !== undefined) {
+      const side = String(line.side).trim().toLowerCase();
+      if (side !== 'debit' && side !== 'credit') {
+        throw new UnbalancedLedgerEntryError(
+          `Journal line ${index} side must be "debit" or "credit".`,
+          { reason: 'invalid_side', lineIndex: index }
+        );
+      }
+      const units = parseStrictPositiveUnits(line.amount, currency, precision, index, side);
+      if (side === 'debit') bucket.debits += units;
+      else bucket.credits += units;
+      return;
+    }
+
+    const hasDebit = line.debit !== undefined && line.debit !== null && line.debit !== '' && String(line.debit) !== '0';
+    const hasCredit = line.credit !== undefined && line.credit !== null && line.credit !== '' && String(line.credit) !== '0';
+    if (hasDebit === hasCredit) {
+      throw new UnbalancedLedgerEntryError(
+        `Journal line ${index} must specify exactly one positive debit or credit side.`,
+        { reason: 'invalid_line_sides', lineIndex: index }
+      );
+    }
+    if (hasDebit) {
+      bucket.debits += parseStrictPositiveUnits(line.debit, currency, precision, index, 'debit');
+    } else {
+      bucket.credits += parseStrictPositiveUnits(line.credit, currency, precision, index, 'credit');
+    }
+  });
+
+  const imbalances = [];
+  const totalsByCurrency = {};
+
+  for (const [currency, stat] of perCurrency.entries()) {
+    const diff = stat.debits - stat.credits;
+    totalsByCurrency[currency] = {
+      debits: formatUnits(stat.debits, stat.precision),
+      credits: formatUnits(stat.credits, stat.precision),
+      precision: stat.precision,
+    };
+    if (diff !== 0n) {
+      imbalances.push({
+        currency,
+        debits: formatUnits(stat.debits, stat.precision),
+        credits: formatUnits(stat.credits, stat.precision),
+        difference: formatUnits(diff < 0n ? -diff : diff, stat.precision),
+        differenceMinorUnits: diff.toString(),
+      });
+    }
+  }
+
+  if (imbalances.length > 0) {
+    const summary = imbalances
+      .map((item) => `${item.currency} (debits=${item.debits}, credits=${item.credits}, diff=${item.differenceMinorUnits} minor units)`)
+      .join('; ');
+    throw new UnbalancedLedgerEntryError(
+      `Unbalanced double-entry journal batch: ${summary}`,
+      { reason: 'debits_credits_mismatch', imbalances }
+    );
+  }
+
+  return {
+    balanced: true,
+    lineCount: lines.length,
+    totalsByCurrency,
+  };
+};
+
+/**
+ * Converts balanced single-sided or paired journal lines into normalized
+ * paired double-entry rows ready for `ledgerEntry.create`, validating the
+ * zero-sum invariant first.
+ */
+const decomposeBalancedJournalToPairs = (lines) => {
+  assertZeroSumJournal(lines);
+
+  const pairs = [];
+  const singleSidedByCurrency = new Map();
+
+  for (const line of lines) {
+    const currency = String(line.currency).trim().toUpperCase();
+    const { precision } = getAssetRule(currency);
+    if (line.debitAccountId && line.creditAccountId) {
+      const amount = assertValidAmount(line.debitAmount ?? line.amount, currency);
+      pairs.push({
+        debitAccountId: line.debitAccountId.trim(),
+        creditAccountId: line.creditAccountId.trim(),
+        amount,
+        currency,
+        description: line.description ?? null,
+        reference: line.reference ?? null,
+        metadata: line.metadata ?? {},
+      });
+      continue;
+    }
+
+    if (!singleSidedByCurrency.has(currency)) {
+      singleSidedByCurrency.set(currency, { debits: [], credits: [], precision });
+    }
+    const bucket = singleSidedByCurrency.get(currency);
+    const isDebit = line.side
+      ? String(line.side).trim().toLowerCase() === 'debit'
+      : Boolean(line.debit && String(line.debit) !== '0');
+    const rawAmt = line.side ? line.amount : (isDebit ? line.debit : line.credit);
+    const units = parseUnits(assertValidAmount(rawAmt, currency), precision);
+    const entry = {
+      accountId: line.accountId.trim(),
+      remaining: units,
+      description: line.description ?? null,
+      reference: line.reference ?? null,
+      metadata: line.metadata ?? {},
+    };
+    if (isDebit) bucket.debits.push(entry);
+    else bucket.credits.push(entry);
+  }
+
+  for (const [currency, { debits, credits, precision }] of singleSidedByCurrency.entries()) {
+    let di = 0;
+    let ci = 0;
+    while (di < debits.length && ci < credits.length) {
+      const d = debits[di];
+      const c = credits[ci];
+      const matched = d.remaining < c.remaining ? d.remaining : c.remaining;
+      if (matched > 0n) {
+        pairs.push({
+          debitAccountId: d.accountId,
+          creditAccountId: c.accountId,
+          amount: formatUnits(matched, precision),
+          currency,
+          description: d.description || c.description || null,
+          reference: d.reference || c.reference || null,
+          metadata: { ...c.metadata, ...d.metadata },
+        });
+        d.remaining -= matched;
+        c.remaining -= matched;
+      }
+      if (d.remaining === 0n) di += 1;
+      if (c.remaining === 0n) ci += 1;
+    }
+  }
+
+  return pairs;
+};
+
+/**
+ * Validates a multi-leg journal batch against the zero-sum invariant BEFORE
+ * inserting into the database. Throws `UnbalancedLedgerEntryError` with zero
+ * DB writes if unbalanced or empty.
+ */
+const createJournalBatch = async ({
+  lines,
+  description = null,
+  transactionId = null,
+  reference = null,
+  metadata = {},
+  prisma = defaultPrisma(),
+}) => {
+  const validation = assertZeroSumJournal(lines);
+  const pairs = decomposeBalancedJournalToPairs(lines);
+
+  const client = prisma || defaultPrisma();
+  const persist = async (tx) => {
+    const created = [];
+    for (const pair of pairs) {
+      const row = await createLedgerEntry({
+        debitAccountId: pair.debitAccountId,
+        creditAccountId: pair.creditAccountId,
+        amount: pair.amount,
+        currency: pair.currency,
+        description: pair.description || description,
+        transactionId,
+        reference: pair.reference || reference,
+        metadata: { ...metadata, ...pair.metadata },
+        prisma: tx,
+      });
+      created.push(row);
+    }
+    return created;
+  };
+
+  const entries = typeof client.$transaction === 'function'
+    ? await client.$transaction((tx) => persist(tx))
+    : await persist(client);
+
+  return {
+    entries,
+    validation,
   };
 };
 
@@ -216,7 +523,11 @@ const runDailyLedgerInvariantCheck = async ({
 
 module.exports = {
   CLEARING_ACCOUNTS,
+  LEDGER_ERROR_CODES,
+  UnbalancedLedgerEntryError,
   validateLedgerEntryInput,
+  assertZeroSumJournal,
+  createJournalBatch,
   createLedgerEntry,
   recordClearingTransfer,
   checkLedgerInvariants,

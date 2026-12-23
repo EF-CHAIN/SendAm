@@ -8,7 +8,10 @@ const {
   detectAmbiguousIntent,
   buildDisambiguationOptions,
   formatDisambiguationPrompt,
+  maskPhoneNumber,
+  resolveContactDisambiguation,
 } = require('../src/whatsapp/disambiguation');
+const { rankContactCandidates } = require('../src/services/contactMatcher');
 const { processMessage } = require('../src/whatsapp/assistant.service');
 
 describe('Conversational Disambiguation Flow (#980)', () => {
@@ -234,5 +237,105 @@ describe('Conversational Disambiguation Flow (#980)', () => {
     assert.equal(replies.length, 1);
     assert.ok(replies[0].includes('Payment cancelled'));
     assert.ok(!userState.pendingSend || typeof userState.pendingSend === 'symbol' || Object.keys(userState.pendingSend).length === 0);
+  });
+});
+
+describe('Fuzzy Contact Disambiguation Ranking & Nickname Matching (#1118)', () => {
+  test('ranks matching contacts by exact match -> recent transfer frequency -> recency -> alphabetical and masks phones', () => {
+    const contacts = [
+      {
+        label: 'Emeka Zulu',
+        phone: '+2348011112222',
+        target: '+2348011112222',
+        transferCount: 1,
+        lastTransferAt: '2026-11-10T10:00:00Z',
+      },
+      {
+        label: 'Emeka Okafor',
+        phone: '+2348099998888',
+        target: '+2348099998888',
+        transferCount: 6,
+        lastTransferAt: '2026-11-18T10:00:00Z',
+      },
+      {
+        label: 'Emeka',
+        phone: '+2348033334444',
+        target: '+2348033334444',
+        transferCount: 0,
+        lastTransferAt: null,
+      },
+      {
+        label: 'Emeka Adeyemi',
+        phone: '+2348055556666',
+        target: '+2348055556666',
+        transferCount: 1,
+        lastTransferAt: '2026-11-10T10:00:00Z',
+      },
+    ];
+
+    const resolution = resolveContactDisambiguation('Emeka', contacts);
+
+    // Must never auto-select when multiple matching contacts tie closely
+    assert.equal(resolution.status, 'ambiguous');
+    assert.equal(resolution.selected, null);
+    assert.deepEqual(
+      resolution.candidates.map((c) => c.label),
+      ['Emeka', 'Emeka Okafor', 'Emeka Adeyemi', 'Emeka Zulu']
+    );
+
+    // Masked last-4 digits displayed; zero raw phone numbers leaked in prompt
+    assert.equal(resolution.options[0].maskedPhone, '***4444');
+    assert.equal(resolution.options[1].maskedPhone, '***8888');
+    assert.ok(resolution.prompt.includes('1. Emeka (***4444)'));
+    assert.ok(resolution.prompt.includes('2. Emeka Okafor (***8888)'));
+    assert.ok(!resolution.prompt.includes('234809999'));
+    assert.ok(!resolution.prompt.includes('234803333'));
+  });
+
+  test('never auto-selects when three Emeka contacts tie closely, even with differing transfer frequencies', () => {
+    const contacts = [
+      { label: 'Emeka Nwosu', phone: '+2348010001111', target: 't1', transferCount: 12, lastTransferAt: '2026-11-20T00:00:00Z' },
+      { label: 'Emeka Eze', phone: '+2348010002222', target: 't2', transferCount: 2, lastTransferAt: '2026-11-15T00:00:00Z' },
+      { label: 'Emeka Bello', phone: '+2348010003333', target: 't3', transferCount: 2, lastTransferAt: '2026-11-19T00:00:00Z' },
+    ];
+
+    const resolution = resolveContactDisambiguation('Emeka', contacts);
+    assert.equal(resolution.status, 'ambiguous');
+    assert.equal(resolution.selected, null);
+    assert.deepEqual(
+      resolution.candidates.map((c) => c.label),
+      ['Emeka Nwosu', 'Emeka Bello', 'Emeka Eze']
+    );
+  });
+
+  test('matches saved nicknames and selects cleanly when only one contact matches', () => {
+    const contacts = [
+      { label: 'Chukwuemeka Okafor', nicknames: ['Emy', 'Chief'], phone: '+2348077779012', target: '+2348077779012', transferCount: 4 },
+      { label: 'Tunde Bakare', nicknames: ['TB'], phone: '+2348066663456', target: '+2348066663456', transferCount: 9 },
+    ];
+
+    const byNick = resolveContactDisambiguation('Emy', contacts);
+    assert.equal(byNick.status, 'selected');
+    assert.equal(byNick.selected.label, 'Chukwuemeka Okafor');
+    assert.equal(byNick.options[0].maskedPhone, '***9012');
+
+    // Nickname tie prompts user choice
+    const tiedContacts = [
+      ...contacts,
+      { label: 'Emmanuel Obi', nickname: 'Emy', phone: '+2348088885432', target: '+2348088885432', transferCount: 2 },
+    ];
+    const tied = resolveContactDisambiguation('Emy', tiedContacts);
+    assert.equal(tied.status, 'ambiguous');
+    assert.equal(tied.candidates.length, 2);
+    assert.equal(tied.candidates[0].label, 'Chukwuemeka Okafor');
+    assert.equal(tied.candidates[1].label, 'Emmanuel Obi');
+  });
+
+  test('maskPhoneNumber masks phone numbers to last 4 digits and shortens Stellar addresses', () => {
+    assert.equal(maskPhoneNumber('+2348012345678'), '***5678');
+    assert.equal(maskPhoneNumber('0801-234-9876'), '***9876');
+    assert.equal(maskPhoneNumber('GCFUBXHMSAG6SQ64VDW24EATZ6VSCCDGAN57X2HGBUXLUUPUC4XR5S6Z'), 'GCFU...5S6Z');
+    assert.equal(maskPhoneNumber(''), '***');
+    assert.deepEqual(rankContactCandidates('Nobody', []), []);
   });
 });

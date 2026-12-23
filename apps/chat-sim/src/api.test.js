@@ -45,6 +45,19 @@ describe('Chat Simulator API Client Modules', () => {
     });
   });
 
+  it('should carry the correlation id of the error envelope', async () => {
+    global.fetch.mockResolvedValue({
+      ok: false,
+      status: 400,
+      statusText: 'Bad Request',
+      json: async () => ({ success: false, message: 'text is required', error: { correlationId: 'corr-1' } }),
+    });
+
+    await expect(sendMessage('+2348000000001', 'hi')).rejects.toMatchObject({
+      message: 'text is required', status: 400, correlationId: 'corr-1',
+    });
+  });
+
   describe('fetchMessages', () => {
     it('should encode URL parameters cleanly, map target endpoints, and process query strings', async () => {
       const mockMessages = [{ direction: 'out', text: 'Alert', createdAt: '2026-01-01T00:00:00.000Z' }];

@@ -44,3 +44,24 @@ export const formatCurrency = (amount, currencyCode) => {
   // Stellar asset codes are case-sensitive: Token and TOKEN are distinct.
   return `${formatted} ${assetCode}`;
 };
+
+/**
+ * Safe wrapper around formatCurrency for UI display.
+ * Falls back to raw "<amount> <code>" (or an em dash when amount is empty)
+ * instead of throwing on invalid input.
+ * @param {number|string|null|undefined} amount
+ * @param {string|null|undefined} currencyCode
+ * @returns {string}
+ */
+export const formatAmountSafe = (amount, currencyCode) => {
+  if (amount === null || amount === undefined || (typeof amount === 'string' && amount.trim() === '')) {
+    return '\u2014';
+  }
+  try {
+    return formatCurrency(amount, currencyCode);
+  } catch {
+    const rawAmount = String(amount).trim();
+    const rawCode = currencyCode === null || currencyCode === undefined ? '' : String(currencyCode).trim();
+    return rawCode ? `${rawAmount} ${rawCode}` : rawAmount;
+  }
+};

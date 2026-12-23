@@ -62,6 +62,18 @@ POST /api/sim/message
   → runs the exact assistant pipeline
   → 200 { "replies": ["Your SendAm balances: ..."] }
 
+POST /api/sim/voice
+  body: { "phoneNumber": "+2348000000001", "name": "Ada", "transcript": "send 10 USDC to +2348000000003" }
+  → runs the voice pipeline from the transcript onwards (processVoiceTranscript,
+    the same code a WhatsApp voice note uses after transcription): records a
+    VoiceCommand with metadata.source = "sim", applies the confidence guard,
+    sends the readback, then runs the assistant pipeline
+  → media download and speaker verification are skipped (listed in voice.skipped)
+  → an empty transcript returns the "record again" retry prompt
+  → 200 { "replies": [...], "messages": [...],
+          "voice": { "voiceCommandId", "source": "sim", "status": "transcribed" | "low_confidence",
+                     "transcript", "skipped": ["media_download", "speaker_verification"] } }
+
 GET /api/sim/messages/:phone?since=<ISO date or message id>
   → 200 { "messages": [ { direction, text, createdAt }, ... ] }
   → the conversation held by the interim in-memory store; poll this to render it
@@ -80,7 +92,11 @@ Minimal single-screen chat app (scaffolded by the maintainer):
 1. Enter a phone number (your simulated identity).
 2. Type commands (see [`COMMANDS.md`](COMMANDS.md)); each send hits
    `POST /api/sim/message`.
-3. A polling hook fetches `GET /api/sim/messages/:phone` every few seconds —
+3. A recorded voice note (🎤, or hold the MIC button) is sent to
+   `POST /api/sim/voice`. Its transcript is the text dictated into the message
+   box, or a sample payment intent when the box is empty, and it is shown
+   under the voice bubble.
+4. A polling hook fetches `GET /api/sim/messages/:phone` every few seconds —
    replies and deposit alerts appear like incoming chat messages.
 
 Config: API base URL in one config file — point it at

@@ -151,12 +151,13 @@ const getEventsForAggregate = async ({ aggregateType, aggregateId, limit = 100 }
 /**
  * Query events by type with optional date range.
  */
-const queryEvents = async ({ eventType, actorType, actorId, aggregateType, from, to, limit = 100, after } = {}) => {
+const queryEvents = async ({ eventType, actorType, actorId, aggregateType, aggregateId, from, to, limit = 100, after } = {}) => {
   const where = {};
   if (eventType) where.eventType = eventType;
   if (actorType) where.actorType = actorType;
   if (actorId) where.actorId = actorId;
   if (aggregateType) where.aggregateType = aggregateType;
+  if (aggregateId) where.aggregateId = aggregateId;
   if (from || to) {
     where.createdAt = {};
     if (from) where.createdAt.gte = new Date(from);

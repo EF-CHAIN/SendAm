@@ -1,5 +1,6 @@
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
+import fs from 'node:fs';
 import path from 'node:path';
 import { visualizer } from 'rollup-plugin-visualizer';
 import { VitePWA } from 'vite-plugin-pwa';
@@ -15,9 +16,35 @@ const alias = {
   '@shared': path.resolve(__dirname, '../../packages/shared/src'),
 };
 
+function stripMockServiceWorker(outDir = 'dist') {
+  return {
+    name: 'strip-mock-service-worker',
+    apply: 'build',
+    closeBundle() {
+      const target = path.resolve(__dirname, outDir, 'mockServiceWorker.js');
+      if (fs.existsSync(target)) {
+        fs.unlinkSync(target);
+      }
+    },
+  };
+}
+
 // https://vite.dev/config/
-export default defineConfig({
-  plugins: [react(), offlinePage(), visualizer({
+export default defineConfig(({ command, mode }) => {
+  const env = loadEnv(mode, __dirname, '');
+  if (
+    command === 'build' &&
+    mode === 'production' &&
+    env.VITE_ENABLE_TRACK_PAGE === 'true' &&
+    !env.VITE_API_BASE_URL
+  ) {
+    throw new Error(
+      'Missing VITE_API_BASE_URL for production landing build with VITE_ENABLE_TRACK_PAGE=true.'
+    );
+  }
+
+  return {
+  plugins: [react(), offlinePage(), stripMockServiceWorker(), visualizer({
     filename: path.resolve(__dirname, 'dist/stats.html'),
     title: 'SendAm Landing Bundle Analysis',
     template: 'treemap',
@@ -37,7 +64,7 @@ export default defineConfig({
     filename: 'sw.js',
     injectManifest: {
       globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
-      globIgnores: ['stats.html'],
+      globIgnores: ['stats.html', 'mockServiceWorker.js'],
       rollupFormat: 'iife',
     },
     includeAssets: ['favicon.svg', 'icons/*.png', 'icons/*.svg'],
@@ -155,4 +182,5 @@ export default defineConfig({
     css: false,
     exclude: ['**/node_modules/**', '**/e2e/**', '**/dist/**'],
   },
+  };
 });

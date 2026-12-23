@@ -10,6 +10,9 @@ const DEFAULT_MAX_BUMP_ATTEMPTS = 3;
 const DEFAULT_MAX_FEE_CAP_STROOPS = 1_000_000; // 0.1 XLM max fee cap
 const DEFAULT_MIN_BUMP_STEP_STROOPS = 100;
 const DEFAULT_BASE_FEE_STROOPS = 100;
+// The network will not take less than this per operation.
+const MIN_FEE_STROOPS = 100;
+const DEFAULT_FEE_STATS_CACHE_TTL_MS = 15_000;
 
 class FeeBumpExhaustedError extends Error {
   constructor(message, { innerHash, lastFeeBumpHash = null, bumpCount = 0, lastFeeStroops = null } = {}) {
@@ -164,7 +167,190 @@ const buildFeeBumpEnvelope = ({
 };
 
 /**
+ * A positive whole number of stroops, or null. Horizon sends fees as strings.
+ */
+const positiveStroops = (value) => {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+};
+
+/**
+ * Fee settings an operator can set (#1104):
+ *  - STELLAR_BASE_FEE_STROOPS: the per-operation fee used when Horizon cannot
+ *    be asked. Default 100, the network minimum.
+ *  - STELLAR_FEE_BUMP_MAX_FEE_STROOPS: the most a fee bump may ever offer, in
+ *    stroops, for the whole transaction. Default 1,000,000 (0.1 XLM).
+ * A value that is not a positive number is ignored, not guessed at.
+ *
+ * @param {object} [env=process.env] - Environment variable map.
+ * @returns {{ baseFeeStroops: number, maxFeeStroops: number }} Resolved settings.
+ */
+const resolveFeeSettings = (env = process.env) => {
+  const maxFeeStroops = Math.max(
+    positiveStroops(env.STELLAR_FEE_BUMP_MAX_FEE_STROOPS) ?? DEFAULT_MAX_FEE_CAP_STROOPS,
+    MIN_FEE_STROOPS,
+  );
+  const baseFeeStroops = Math.min(
+    Math.max(positiveStroops(env.STELLAR_BASE_FEE_STROOPS) ?? DEFAULT_BASE_FEE_STROOPS, MIN_FEE_STROOPS),
+    maxFeeStroops,
+  );
+  return { baseFeeStroops, maxFeeStroops };
+};
+
+/**
+ * Holds a fee inside [minFeeStroops, maxFeeStroops] and says which side, if
+ * either, it was held at.
+ *
+ * @returns {{ feeStroops: number, clamped: 'none'|'min'|'max' }}
+ */
+const clampFeeStroops = (feeStroops, { minFeeStroops = MIN_FEE_STROOPS, maxFeeStroops = DEFAULT_MAX_FEE_CAP_STROOPS } = {}) => {
+  const min = Math.max(positiveStroops(minFeeStroops) ?? MIN_FEE_STROOPS, 1);
+  const max = Math.max(positiveStroops(maxFeeStroops) ?? DEFAULT_MAX_FEE_CAP_STROOPS, min);
+  const fee = positiveStroops(feeStroops) ?? min;
+  if (fee > max) return { feeStroops: max, clamped: 'max' };
+  if (fee < min) return { feeStroops: min, clamped: 'min' };
+  return { feeStroops: fee, clamped: 'none' };
+};
+
+/**
+ * The 75th percentile of the fee recently *charged* per operation, from a
+ * Horizon `/fee_stats` response, or null when the response has nothing usable.
+ *
+ * Horizon reports p10 to p90 in steps of ten, then p95 and p99: it has no p75
+ * of its own. So this is the midpoint of p70 and p80, rounded up. A `p75`
+ * field is used as is if a Horizon or a proxy ever sends one, and a lone p70
+ * or p80 is used when only one is present. `fee_charged` is used rather than
+ * `max_fee` because it is what transactions actually paid to get in; bids are
+ * routinely far above it.
+ *
+ * @param {object} stats - A `/fee_stats` response body.
+ * @returns {number|null} Stroops per operation.
+ */
+const p75FromFeeStats = (stats) => {
+  const charged = stats?.fee_charged;
+  const exact = positiveStroops(charged?.p75);
+  if (exact !== null) return exact;
+  const p70 = positiveStroops(charged?.p70);
+  const p80 = positiveStroops(charged?.p80);
+  if (p70 !== null && p80 !== null) return Math.ceil((p70 + p80) / 2);
+  return p80 ?? p70;
+};
+
+/**
+ * Recommends a per-operation base fee from Horizon `/fee_stats` (#1104).
+ *
+ *  - It asks Horizon at most once per `cacheTtlMs` (15 s by default); calls
+ *    in between get the cached answer, and calls that arrive while a request
+ *    is in flight share it.
+ *  - The answer is always inside [minFeeStroops, maxFeeStroops]. During a
+ *    surge the ceiling wins: a stuck payment is better than an unbounded fee.
+ *  - When Horizon fails, times out or returns nothing usable, the answer is
+ *    Horizon's plain base fee if that can still be read, else the configured
+ *    base fee. Neither is cached, so the next call asks for fee stats again.
+ *
+ * @param {object} options
+ * @param {{ feeStats?: Function }} options.server - Horizon server (or a stub with `feeStats`).
+ * @param {number} [options.cacheTtlMs=15000]
+ * @param {number} [options.baseFeeStroops] - Fallback; defaults to STELLAR_BASE_FEE_STROOPS or 100.
+ * @param {number} [options.minFeeStroops=100]
+ * @param {number} [options.maxFeeStroops] - Ceiling; defaults to STELLAR_FEE_BUMP_MAX_FEE_STROOPS or 1,000,000.
+ * @param {() => number} [options.now]
+ */
+const createFeeStatsProvider = ({
+  server,
+  cacheTtlMs = DEFAULT_FEE_STATS_CACHE_TTL_MS,
+  baseFeeStroops = undefined,
+  minFeeStroops = MIN_FEE_STROOPS,
+  maxFeeStroops = undefined,
+  now = Date.now,
+} = {}) => {
+  const settings = resolveFeeSettings();
+  const bounds = {
+    minFeeStroops: Math.max(positiveStroops(minFeeStroops) ?? MIN_FEE_STROOPS, 1),
+    maxFeeStroops: positiveStroops(maxFeeStroops) ?? settings.maxFeeStroops,
+  };
+  if (bounds.maxFeeStroops < bounds.minFeeStroops) bounds.maxFeeStroops = bounds.minFeeStroops;
+  const fallback = clampFeeStroops(positiveStroops(baseFeeStroops) ?? settings.baseFeeStroops, bounds).feeStroops;
+  const ttl = Number.isFinite(Number(cacheTtlMs)) && Number(cacheTtlMs) >= 0 ? Number(cacheTtlMs) : DEFAULT_FEE_STATS_CACHE_TTL_MS;
+
+  let cached = null; // { at, value }
+  let inFlight = null;
+
+  // Without usable fee stats, Horizon's own base fee (the last ledger's) is
+  // still better than a constant. Only when that fails too is the configured
+  // base fee used.
+  const fallbackResult = async (reason) => {
+    if (typeof server?.fetchBaseFee === 'function') {
+      try {
+        const networkBase = positiveStroops(await server.fetchBaseFee());
+        if (networkBase !== null) {
+          const { feeStroops, clamped } = clampFeeStroops(networkBase, bounds);
+          return { feeStroops, source: 'base_fee', p75Stroops: null, clamped, reason };
+        }
+      } catch (_err) {
+        // Fall through to the configured base fee.
+      }
+    }
+    return { feeStroops: fallback, source: 'fallback', p75Stroops: null, clamped: 'none', reason };
+  };
+
+  const fetchFresh = async () => {
+    if (typeof server?.feeStats !== 'function') return fallbackResult('fee_stats_unavailable');
+    let stats;
+    try {
+      stats = await server.feeStats();
+    } catch (error) {
+      logger.warn('fee_stats_fallback', {
+        reason: 'request_failed',
+        error: error?.message || String(error),
+        fallbackFeeStroops: fallback,
+      });
+      return fallbackResult('request_failed');
+    }
+    // No percentile to read: the last ledger's base fee is still a real signal.
+    const p75 = p75FromFeeStats(stats);
+    const observed = p75 ?? positiveStroops(stats?.last_ledger_base_fee);
+    if (observed === null) {
+      logger.warn('fee_stats_fallback', { reason: 'empty_response', fallbackFeeStroops: fallback });
+      return fallbackResult('empty_response');
+    }
+    const { feeStroops, clamped } = clampFeeStroops(observed, bounds);
+    if (clamped === 'max') {
+      logger.warn('fee_stats_ceiling_reached', { observedFeeStroops: observed, maxFeeStroops: bounds.maxFeeStroops });
+    }
+    const value = { feeStroops, source: 'fee_stats', p75Stroops: p75, clamped };
+    cached = { at: now(), value };
+    return value;
+  };
+
+  /**
+   * @returns {Promise<{ feeStroops: number, source: 'fee_stats'|'cache'|'base_fee'|'fallback',
+   *   p75Stroops: number|null, clamped: 'none'|'min'|'max', reason?: string }>}
+   */
+  const getBaseFee = async () => {
+    if (cached && now() - cached.at < ttl) return { ...cached.value, source: 'cache' };
+    if (!inFlight) {
+      inFlight = fetchFresh().finally(() => {
+        inFlight = null;
+      });
+    }
+    return inFlight;
+  };
+
+  return {
+    getBaseFee,
+    /** Drop the cached answer, e.g. after a tx_insufficient_fee proves it stale. */
+    invalidate: () => {
+      cached = null;
+    },
+    bounds: () => ({ ...bounds, baseFeeStroops: fallback, cacheTtlMs: ttl }),
+  };
+};
+
+/**
  * Fetches a congestion-aware recommended per-operation base fee from Horizon.
+ * Kept for callers outside the manager; the manager uses `createFeeStatsProvider`.
  */
 const fetchRecommendedBaseFee = async (server, fallbackStroops = DEFAULT_BASE_FEE_STROOPS) => {
   if (typeof server?.feeStats === 'function') {
@@ -263,8 +449,10 @@ class FeeBumpManager {
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
     feeMultiplier = DEFAULT_FEE_MULTIPLIER,
     maxBumpAttempts = DEFAULT_MAX_BUMP_ATTEMPTS,
-    maxFeeCapStroops = DEFAULT_MAX_FEE_CAP_STROOPS,
+    maxFeeCapStroops = resolveFeeSettings().maxFeeStroops,
     minBumpStepStroops = DEFAULT_MIN_BUMP_STEP_STROOPS,
+    baseFeeStroops = undefined,
+    feeStatsCacheTtlMs = DEFAULT_FEE_STATS_CACHE_TTL_MS,
     sleep = defaultSleep,
     now = Date.now,
     onBump = null,
@@ -281,6 +469,15 @@ class FeeBumpManager {
     this.sleep = sleep;
     this.now = now;
     this.onBump = typeof onBump === 'function' ? onBump : null;
+    // Asks Horizon /fee_stats at most once per cache window, and never
+    // recommends more than the ceiling (#1104).
+    this.feeStats = createFeeStatsProvider({
+      server,
+      cacheTtlMs: feeStatsCacheTtlMs,
+      baseFeeStroops,
+      maxFeeStroops: this.maxFeeCapStroops,
+      now,
+    });
   }
 
   /**
@@ -439,8 +636,9 @@ class FeeBumpManager {
         };
       }
 
-      const recommendedBaseFee = await fetchRecommendedBaseFee(this.server, DEFAULT_BASE_FEE_STROOPS);
-      const nextFeeStroops = computeBoostedFee({
+      const recommended = await this.feeStats.getBaseFee();
+      const recommendedBaseFee = recommended.feeStroops;
+      const boostedFeeStroops = computeBoostedFee({
         previousFeeStroops: currentFeeStroops,
         recommendedBaseFeeStroops: recommendedBaseFee,
         operationCount,
@@ -448,6 +646,13 @@ class FeeBumpManager {
         minBumpStepStroops: this.minBumpStepStroops,
         maxFeeCapStroops,
       });
+      // The outer max fee is never below what the network takes for the
+      // wrapper (one base fee per inner operation, plus one), and never
+      // above the ceiling.
+      const nextFeeStroops = clampFeeStroops(boostedFeeStroops, {
+        minFeeStroops: MIN_FEE_STROOPS * (operationCount + 1),
+        maxFeeStroops: maxFeeCapStroops,
+      }).feeStroops;
 
       const feeBumpTx = buildFeeBumpEnvelope({
         innerTransaction: innerTx,
@@ -468,6 +673,8 @@ class FeeBumpManager {
         feeBumpHash: lastFeeBumpHash,
         bumpAttempt: bumpCount,
         maxFeeStroops: nextFeeStroops,
+        recommendedBaseFeeStroops: recommendedBaseFee,
+        feeSource: recommended.source,
       });
 
       if (onBump) {
@@ -562,6 +769,12 @@ module.exports = {
   computeBoostedFee,
   unwrapInnerTransaction,
   fetchRecommendedBaseFee,
+  createFeeStatsProvider,
+  p75FromFeeStats,
+  clampFeeStroops,
+  resolveFeeSettings,
+  MIN_FEE_STROOPS,
+  DEFAULT_FEE_STATS_CACHE_TTL_MS,
   DEFAULT_STALLED_LEDGER_THRESHOLD,
   DEFAULT_STALLED_TIMEOUT_MS,
   DEFAULT_MAX_BUMP_ATTEMPTS,

@@ -9,6 +9,9 @@ const conversationFsm = require('../src/whatsapp/conversationFsm');
 const {
   STATES,
   SESSION_TTL_SECONDS,
+  DEFAULT_INACTIVITY_TTL_SECONDS,
+  ESCAPE_KEYWORDS,
+  isEscapeKeyword,
   saveSession,
   getSession,
   transition,
@@ -352,5 +355,132 @@ test('conversational flow integration with processMessage across steps', async (
 
   const sessionStep3 = await getSession(phone);
   assert.equal(sessionStep3.state, STATES.AWAITING_PIN);
+});
+
+test('expires stale FSM sessions after configurable inactivity TTL (default 15 minutes) and clears draft context', async () => {
+  const mockRedis = createMockRedis();
+  assert.equal(DEFAULT_INACTIVITY_TTL_SECONDS, 900);
+
+  const savedAt = new Date('2026-11-20T10:00:00Z');
+  // Session stored with a long expiresAt, but updatedAt exceeds configurable inactivity TTL
+  await mockRedis.set(
+    `whatsapp:fsm:session:${TEST_PHONE}`,
+    JSON.stringify({
+      phoneNumber: TEST_PHONE,
+      state: STATES.AWAITING_AMOUNT,
+      context: { recipient: 'Emeka', draftNote: 'rent' },
+      updatedAt: savedAt.toISOString(),
+      expiresAt: new Date(savedAt.getTime() + 60 * 60 * 1000).toISOString(),
+    }),
+    'EX',
+    3600
+  );
+
+  // Within 15-minute default inactivity TTL -> still active
+  const active = await getSession(TEST_PHONE, {
+    redis: mockRedis,
+    now: savedAt.getTime() + 10 * 60 * 1000,
+  });
+  assert.equal(active.state, STATES.AWAITING_AMOUNT);
+  assert.equal(active.context.recipient, 'Emeka');
+
+  // After 16 minutes (> default 15 min) -> auto-expires to IDLE with empty draft context
+  const stale = await getSession(TEST_PHONE, {
+    redis: mockRedis,
+    now: savedAt.getTime() + 16 * 60 * 1000,
+  });
+  assert.equal(stale.state, STATES.IDLE);
+  assert.equal(stale.expired, true);
+  assert.deepEqual(stale.context, {});
+
+  // Configurable shorter TTL (e.g. 60 seconds)
+  await saveSession(TEST_PHONE, {
+    state: STATES.AWAITING_CONFIRMATION,
+    context: { recipient: 'Ada', amount: '20', asset: 'USDC' },
+  }, { redis: mockRedis });
+
+  const timedOutCustom = await getSession(TEST_PHONE, {
+    redis: mockRedis,
+    now: Date.now() + 90 * 1000,
+    inactivityTtlSeconds: 60,
+  });
+  assert.equal(timedOutCustom.state, STATES.IDLE);
+  assert.equal(timedOutCustom.expired, true);
+  assert.deepEqual(timedOutCustom.context, {});
+});
+
+test('global escape keywords (cancel, menu, balance, help) clear partial drafts from every state', async () => {
+  assert.deepEqual(ESCAPE_KEYWORDS, ['cancel', 'menu', 'balance', 'help']);
+  assert.equal(isEscapeKeyword('BALANCE'), true);
+  assert.equal(isEscapeKeyword('menu'), true);
+  assert.equal(isEscapeKeyword('help'), true);
+  assert.equal(isEscapeKeyword('cancel'), true);
+  assert.equal(isEscapeKeyword('send 50'), false);
+
+  const mockRedis = createMockRedis();
+  const activeStates = [STATES.AWAITING_AMOUNT, STATES.AWAITING_CONFIRMATION, STATES.AWAITING_PIN];
+
+  for (const state of activeStates) {
+    for (const keyword of ['menu', 'balance', 'help']) {
+      await saveSession(TEST_PHONE, {
+        state,
+        context: { recipient: 'Emeka', amount: '50', asset: 'USDC' },
+      }, { redis: mockRedis });
+
+      let escapedInfo = null;
+      const res = await handleFsmMessage(TEST_PHONE, keyword, {
+        notify: async () => {},
+        redis: mockRedis,
+        onEscape: async (info) => { escapedInfo = info; },
+      });
+
+      assert.equal(res.handled, false, `${keyword} should pass through to global command handler`);
+      assert.equal(res.escaped, true);
+      assert.equal(res.escapeKeyword, keyword);
+      assert.equal(res.state, STATES.IDLE);
+      assert.ok(escapedInfo && escapedInfo.keyword === keyword);
+
+      // Active draft and expired archive are both completely cleared
+      const after = await getSession(TEST_PHONE, { redis: mockRedis });
+      assert.equal(after.state, STATES.IDLE);
+      assert.deepEqual(after.context, {});
+      assert.equal(after.expired, false);
+    }
+  }
+});
+
+test('returning 3 hours later and saying "balance" clears abandoned send draft instead of hijacking command', async () => {
+  const mockRedis = createMockRedis();
+  const threeHoursAgo = Date.now() - 3 * 60 * 60 * 1000;
+
+  await mockRedis.set(
+    `whatsapp:fsm:session:${TEST_PHONE}`,
+    JSON.stringify({
+      phoneNumber: TEST_PHONE,
+      state: STATES.AWAITING_AMOUNT,
+      context: { recipient: 'Kofi', partialDraft: true },
+      updatedAt: new Date(threeHoursAgo).toISOString(),
+      expiresAt: new Date(threeHoursAgo + 10 * 60 * 1000).toISOString(),
+    }),
+    'EX',
+    600
+  );
+
+  const replies = [];
+  const res = await handleFsmMessage(TEST_PHONE, 'balance', {
+    notify: async (_to, text) => replies.push(text),
+    redis: mockRedis,
+  });
+
+  assert.equal(res.handled, false);
+  assert.equal(res.escaped, true);
+  assert.equal(res.escapeKeyword, 'balance');
+  assert.equal(res.state, STATES.IDLE);
+  assert.equal(replies.length, 0);
+
+  const after = await getSession(TEST_PHONE, { redis: mockRedis });
+  assert.equal(after.state, STATES.IDLE);
+  assert.equal(after.expired, false);
+  assert.deepEqual(after.context, {});
 });
 

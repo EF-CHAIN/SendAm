@@ -22,11 +22,42 @@ const LIMITS = Object.freeze({
 });
 
 /**
- * Sanitize and enforce max string length without throwing
+ * Sanitize and enforce max string length without throwing or splitting UTF-16 surrogate pairs
  */
 const truncate = (val, maxLen) => {
   if (val === undefined || val === null) return '';
-  return String(val).trim().slice(0, maxLen);
+  const cleaned = String(val).trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  let out = '';
+  for (const ch of cleaned) {
+    if (out.length + ch.length > maxLen) break;
+    out += ch;
+  }
+  return out.trim();
+};
+
+/**
+ * Produces a unique, length-bounded identifier against a seen set.
+ */
+const ensureUniqueId = (rawId, maxLen, seenIds, fallbackPrefix, index) => {
+  const base = truncate(rawId, maxLen) || `${fallbackPrefix}_${index + 1}`;
+  if (!seenIds.has(base)) {
+    seenIds.add(base);
+    return base;
+  }
+
+  let suffixNum = 2;
+  while (suffixNum < 10000) {
+    const suffix = `_${suffixNum}`;
+    const candidate = `${truncate(base, Math.max(1, maxLen - suffix.length))}${suffix}`;
+    if (!seenIds.has(candidate)) {
+      seenIds.add(candidate);
+      return candidate;
+    }
+    suffixNum += 1;
+  }
+
+  throw new Error(`Unable to generate unique id for "${base}"`);
 };
 
 /**
@@ -39,6 +70,10 @@ const formatHeader = (header) => {
     return text ? { type: 'text', text } : null;
   }
   if (typeof header === 'object' && header.type) {
+    if (header.type === 'text') {
+      const text = truncate(header.text, LIMITS.HEADER_TEXT_MAX_LENGTH);
+      return text ? { type: 'text', text } : null;
+    }
     return header;
   }
   return null;
@@ -69,19 +104,35 @@ const buildQuickReplyButtons = (bodyText, buttons, options = {}) => {
     throw new Error('Quick reply buttons require a non-empty body text');
   }
 
-  if (!Array.isArray(buttons) || buttons.length < LIMITS.BUTTON_MIN_COUNT || buttons.length > LIMITS.BUTTON_MAX_COUNT) {
+  if (!Array.isArray(buttons) || buttons.length < LIMITS.BUTTON_MIN_COUNT) {
     throw new Error(`Quick reply buttons must contain between ${LIMITS.BUTTON_MIN_COUNT} and ${LIMITS.BUTTON_MAX_COUNT} buttons (received ${buttons?.length ?? 0})`);
+  }
+
+  if (buttons.length > LIMITS.BUTTON_MAX_COUNT) {
+    if (options.fallbackToList) {
+      return sanitizeInteractivePayload(
+        {
+          type: 'button',
+          body: { text },
+          header: options.header,
+          footer: options.footer,
+          action: { buttons },
+        },
+        options
+      );
+    }
+    throw new Error(`Quick reply buttons must contain between ${LIMITS.BUTTON_MIN_COUNT} and ${LIMITS.BUTTON_MAX_COUNT} buttons (received ${buttons.length})`);
   }
 
   const seenIds = new Set();
   const formattedButtons = buttons.map((btn, index) => {
-    let id;
+    let rawId;
     let title;
     if (typeof btn === 'string') {
-      id = truncate(btn.toLowerCase().replace(/\s+/g, '_'), LIMITS.BUTTON_ID_MAX_LENGTH) || `btn_${index + 1}`;
+      rawId = btn.toLowerCase().replace(/\s+/g, '_');
       title = truncate(btn, LIMITS.BUTTON_TITLE_MAX_LENGTH);
     } else if (btn && typeof btn === 'object') {
-      id = truncate(btn.id, LIMITS.BUTTON_ID_MAX_LENGTH) || `btn_${index + 1}`;
+      rawId = btn.id;
       title = truncate(btn.title, LIMITS.BUTTON_TITLE_MAX_LENGTH);
     } else {
       throw new Error(`Invalid button at index ${index}: must be a string or object with { id, title }`);
@@ -91,10 +142,16 @@ const buildQuickReplyButtons = (bodyText, buttons, options = {}) => {
       throw new Error(`Button at index ${index} must have a non-empty title`);
     }
 
-    if (seenIds.has(id)) {
-      throw new Error(`Duplicate button id "${id}" at index ${index}`);
+    let id;
+    if (options.deduplicateIds) {
+      id = ensureUniqueId(rawId, LIMITS.BUTTON_ID_MAX_LENGTH, seenIds, 'btn', index);
+    } else {
+      id = truncate(rawId, LIMITS.BUTTON_ID_MAX_LENGTH) || `btn_${index + 1}`;
+      if (seenIds.has(id)) {
+        throw new Error(`Duplicate button id "${id}" at index ${index}`);
+      }
+      seenIds.add(id);
     }
-    seenIds.add(id);
 
     return {
       type: 'reply',
@@ -317,26 +374,234 @@ const buildCorridorSelectionMenu = ({
 };
 
 /**
- * Wraps an interactive payload into the complete Meta Graph API outbound message envelope.
+ * Sanitizes any WhatsApp interactive button or list payload so it strictly
+ * conforms to Meta Cloud API limits:
+ *  - Truncates body, header, footer, button/row titles, IDs, section titles, and descriptions
+ *  - Deduplicates duplicate button/row IDs (unless options.deduplicateIds === false)
+ *  - Automatically falls back from reply buttons (> 3 items) to an interactive list (up to 10 rows)
+ *  - Caps interactive lists at 10 total rows across all sections
  *
- * @param {string} to - Recipient phone number (e.g. "+2348012345678" or "2348012345678").
- * @param {object} interactivePayload - Payload produced by buildQuickReplyButtons or buildListMenu.
- * @returns {object} Complete WhatsApp outbound message payload.
+ * @param {object} interactivePayload
+ * @param {object} [options]
+ * @param {string} [options.listButtonText='Choose Option'] - Action button label when converting >3 buttons to a list.
+ * @param {string} [options.listSectionTitle='Options'] - Section title when converting >3 buttons to a list.
+ * @param {boolean} [options.deduplicateIds=true] - When true, disambiguates duplicate IDs; when false, throws on duplicates.
+ * @returns {object} Sanitized Meta interactive payload.
  */
-const buildInteractiveMessage = (to, interactivePayload) => {
-  if (!to || typeof to !== 'string') {
-    throw new Error('Recipient "to" must be a non-empty phone string');
-  }
+const sanitizeInteractivePayload = (interactivePayload, options = {}) => {
   if (!interactivePayload || typeof interactivePayload !== 'object' || !['button', 'list'].includes(interactivePayload.type)) {
     throw new Error('Invalid interactive payload: must be an interactive button or list object');
   }
+
+  const deduplicateIds = options.deduplicateIds !== false;
+  const rawBody = typeof interactivePayload.body === 'string'
+    ? interactivePayload.body
+    : interactivePayload.body?.text;
+  const text = truncate(rawBody, LIMITS.BODY_TEXT_MAX_LENGTH);
+  if (!text) {
+    throw new Error('Interactive payload requires a non-empty body text');
+  }
+
+  const header = formatHeader(interactivePayload.header);
+  const footer = formatFooter(interactivePayload.footer);
+
+  if (interactivePayload.type === 'button') {
+    const rawButtons = interactivePayload.action?.buttons;
+    if (!Array.isArray(rawButtons) || rawButtons.length === 0) {
+      throw new Error('Interactive button payload must contain at least one button');
+    }
+
+    const normalizedItems = [];
+    for (let i = 0; i < rawButtons.length; i += 1) {
+      const item = rawButtons[i];
+      let rawId;
+      let rawTitle;
+      let rawDescription;
+      if (typeof item === 'string') {
+        rawId = item.toLowerCase().replace(/\s+/g, '_');
+        rawTitle = item;
+      } else if (item && typeof item === 'object') {
+        const src = item.reply && typeof item.reply === 'object' ? item.reply : item;
+        rawId = src.id;
+        rawTitle = src.title;
+        rawDescription = src.description;
+      } else {
+        continue;
+      }
+      const titleCheck = truncate(rawTitle, LIMITS.ROW_TITLE_MAX_LENGTH);
+      if (!titleCheck) continue;
+      normalizedItems.push({ rawId, rawTitle, rawDescription, index: i });
+    }
+
+    if (normalizedItems.length === 0) {
+      throw new Error('Interactive button payload contains no valid buttons');
+    }
+
+    // Automatic fallback to interactive list when > 3 buttons
+    if (normalizedItems.length > LIMITS.BUTTON_MAX_COUNT) {
+      const seenRowIds = new Set();
+      const rows = [];
+      for (let i = 0; i < normalizedItems.length && rows.length < LIMITS.LIST_MAX_TOTAL_ROWS; i += 1) {
+        const item = normalizedItems[i];
+        let id;
+        if (deduplicateIds) {
+          id = ensureUniqueId(item.rawId, LIMITS.ROW_ID_MAX_LENGTH, seenRowIds, 'row', i);
+        } else {
+          id = truncate(item.rawId, LIMITS.ROW_ID_MAX_LENGTH) || `row_${i + 1}`;
+          if (seenRowIds.has(id)) {
+            throw new Error(`Duplicate row id "${id}" in interactive list fallback`);
+          }
+          seenRowIds.add(id);
+        }
+        const row = {
+          id,
+          title: truncate(item.rawTitle, LIMITS.ROW_TITLE_MAX_LENGTH),
+        };
+        if (item.rawDescription) {
+          const description = truncate(item.rawDescription, LIMITS.ROW_DESCRIPTION_MAX_LENGTH);
+          if (description) row.description = description;
+        }
+        rows.push(row);
+      }
+
+      const section = { rows };
+      const sectionTitle = truncate(options.listSectionTitle || 'Options', LIMITS.SECTION_TITLE_MAX_LENGTH);
+      if (sectionTitle) section.title = sectionTitle;
+
+      const listPayload = {
+        type: 'list',
+        body: { text },
+        action: {
+          button: truncate(options.listButtonText || 'Choose Option', LIMITS.LIST_BUTTON_TITLE_MAX_LENGTH) || 'Choose Option',
+          sections: [section],
+        },
+      };
+      if (header) listPayload.header = header;
+      if (footer) listPayload.footer = footer;
+      return listPayload;
+    }
+
+    const seenButtonIds = new Set();
+    const buttons = normalizedItems.map((item, idx) => {
+      let id;
+      if (deduplicateIds) {
+        id = ensureUniqueId(item.rawId, LIMITS.BUTTON_ID_MAX_LENGTH, seenButtonIds, 'btn', idx);
+      } else {
+        id = truncate(item.rawId, LIMITS.BUTTON_ID_MAX_LENGTH) || `btn_${idx + 1}`;
+        if (seenButtonIds.has(id)) {
+          throw new Error(`Duplicate button id "${id}" at index ${idx}`);
+        }
+        seenButtonIds.add(id);
+      }
+
+      return {
+        type: 'reply',
+        reply: {
+          id,
+          title: truncate(item.rawTitle, LIMITS.BUTTON_TITLE_MAX_LENGTH),
+        },
+      };
+    });
+
+    const buttonPayload = {
+      type: 'button',
+      body: { text },
+      action: { buttons },
+    };
+    if (header) buttonPayload.header = header;
+    if (footer) buttonPayload.footer = footer;
+    return buttonPayload;
+  }
+
+  // type === 'list'
+  const rawSections = interactivePayload.action?.sections;
+  if (!Array.isArray(rawSections) || rawSections.length === 0) {
+    throw new Error('Interactive list payload must contain at least one section');
+  }
+
+  const seenRowIds = new Set();
+  let remainingRows = LIMITS.LIST_MAX_TOTAL_ROWS;
+  const sections = [];
+
+  for (let secIdx = 0; secIdx < rawSections.length && remainingRows > 0; secIdx += 1) {
+    const sec = rawSections[secIdx];
+    if (!sec || typeof sec !== 'object' || !Array.isArray(sec.rows)) continue;
+
+    const rows = [];
+    for (let rowIdx = 0; rowIdx < sec.rows.length && remainingRows > 0; rowIdx += 1) {
+      const row = sec.rows[rowIdx];
+      if (!row || typeof row !== 'object') continue;
+      const title = truncate(row.title, LIMITS.ROW_TITLE_MAX_LENGTH);
+      if (!title) continue;
+
+      let id;
+      if (deduplicateIds) {
+        id = ensureUniqueId(row.id, LIMITS.ROW_ID_MAX_LENGTH, seenRowIds, 'row', rowIdx);
+      } else {
+        id = truncate(row.id, LIMITS.ROW_ID_MAX_LENGTH) || `row_${rowIdx + 1}`;
+        if (seenRowIds.has(id)) {
+          throw new Error(`Duplicate row id "${id}" in list menu`);
+        }
+        seenRowIds.add(id);
+      }
+
+      const sanitizedRow = { id, title };
+      if (row.description) {
+        const description = truncate(row.description, LIMITS.ROW_DESCRIPTION_MAX_LENGTH);
+        if (description) sanitizedRow.description = description;
+      }
+      rows.push(sanitizedRow);
+      remainingRows -= 1;
+    }
+
+    if (rows.length > 0) {
+      const formattedSection = { rows };
+      if (sec.title) {
+        const title = truncate(sec.title, LIMITS.SECTION_TITLE_MAX_LENGTH);
+        if (title) formattedSection.title = title;
+      }
+      sections.push(formattedSection);
+    }
+  }
+
+  if (sections.length === 0) {
+    throw new Error('Interactive list payload contains no valid rows');
+  }
+
+  const listPayload = {
+    type: 'list',
+    body: { text },
+    action: {
+      button: truncate(interactivePayload.action?.button || options.listButtonText || 'Select Option', LIMITS.LIST_BUTTON_TITLE_MAX_LENGTH) || 'Select Option',
+      sections,
+    },
+  };
+  if (header) listPayload.header = header;
+  if (footer) listPayload.footer = footer;
+  return listPayload;
+};
+
+/**
+ * Wraps an interactive payload into the complete Meta Graph API outbound message envelope,
+ * sanitizing it to guarantee official Meta character and item-count limits.
+ *
+ * @param {string} to - Recipient phone number (e.g. "+2348012345678" or "2348012345678").
+ * @param {object} interactivePayload - Payload produced by buildQuickReplyButtons or buildListMenu.
+ * @param {object} [options] - Optional sanitizer options.
+ * @returns {object} Complete WhatsApp outbound message payload.
+ */
+const buildInteractiveMessage = (to, interactivePayload, options = {}) => {
+  if (!to || typeof to !== 'string') {
+    throw new Error('Recipient "to" must be a non-empty phone string');
+  }
+  const sanitized = sanitizeInteractivePayload(interactivePayload, options);
 
   return {
     messaging_product: 'whatsapp',
     recipient_type: 'individual',
     to: to.replace(/^\+/, ''),
     type: 'interactive',
-    interactive: interactivePayload,
+    interactive: sanitized,
   };
 };
 
@@ -402,6 +667,7 @@ const parseInteractiveInbound = (message) => {
 
 module.exports = {
   LIMITS,
+  sanitizeInteractivePayload,
   buildQuickReplyButtons,
   buildPaymentConfirmationButtons,
   buildListMenu,

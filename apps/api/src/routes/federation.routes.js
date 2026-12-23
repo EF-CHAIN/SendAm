@@ -18,7 +18,7 @@ const parseFederationAddress = (query) => {
   if (parts.length !== 2) return null;
   const [name, domain] = parts.map((p) => p.trim());
   if (!name || !domain) return null;
-  return { name, domain: domain.toLowerCase() };
+  return { name: name.toLowerCase(), domain: domain.toLowerCase() };
 };
 
 /**
@@ -44,6 +44,10 @@ const createFederationRouter = ({
     res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
     next();
+  });
+
+  router.options('/', (_req, res) => {
+    return res.sendStatus(204);
   });
 
   router.get('/', async (req, res, next) => {

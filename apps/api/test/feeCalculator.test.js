@@ -144,6 +144,126 @@ test('falls back to the built-in schedule when no rule matches or is persisted',
   assert.ok(Number(quote.margin) > 0);
 });
 
+test('overlapping corridor, partner and global rules select the most specific rule', () => {
+  const now = Date.parse('2026-12-20T12:00:00Z');
+  const rules = [
+    { id: 'global-promo', sourceCurrency: '*', targetCurrency: '*', rateBps: 50, baseCost: '0.01', minFee: '0.02', maxFee: '25', priority: 9000, version: 9 },
+    { id: 'partner-promo', sourceCurrency: '*', targetCurrency: 'GHS', rateBps: 75, baseCost: '1', minFee: '2', maxFee: '50', priority: 9000, version: 1 },
+    { id: 'source-promo', sourceCurrency: 'NGN', targetCurrency: '*', rateBps: 100, baseCost: '2', minFee: '3', maxFee: '60', priority: 5000, version: 1 },
+    { id: 'corridor-standard', sourceCurrency: 'NGN', targetCurrency: 'GHS', rateBps: 125, baseCost: '3', minFee: '4', maxFee: '70', priority: 100, version: 1 },
+    { id: 'corridor-priority', sourceCurrency: 'NGN', targetCurrency: 'GHS', rateBps: 150, baseCost: '4', minFee: '5', maxFee: '80', priority: 800, version: 2 },
+    { id: 'corridor-lower-priority', sourceCurrency: 'NGN', targetCurrency: 'GHS', rateBps: 900, baseCost: '4', minFee: '5', maxFee: '80', priority: 799, version: 99 },
+  ];
+
+  const corridor = resolveFeeRule({ rules, sourceCurrency: 'NGN', targetCurrency: 'GHS', asset: 'NGN', now });
+  assert.equal(corridor.id, 'corridor-priority');
+  assert.equal(corridor.match, FEE_RULE_MATCH.CORRIDOR);
+  assert.equal(corridor.priority, 800);
+  assert.equal(corridor.rateBps, 150);
+
+  const withoutCorridor = rules.filter((rule) => !rule.id.startsWith('corridor-'));
+  const sourceOnly = resolveFeeRule({ rules: withoutCorridor, sourceCurrency: 'NGN', targetCurrency: 'GHS', asset: 'NGN', now });
+  assert.equal(sourceOnly.id, 'source-promo');
+  assert.equal(sourceOnly.match, FEE_RULE_MATCH.SOURCE);
+
+  const targetOnly = resolveFeeRule({
+    rules: rules.filter((rule) => ['global-promo', 'partner-promo'].includes(rule.id)),
+    sourceCurrency: 'NGN',
+    targetCurrency: 'GHS',
+    asset: 'NGN',
+    now,
+  });
+  assert.equal(targetOnly.id, 'partner-promo');
+  assert.equal(targetOnly.match, FEE_RULE_MATCH.TARGET);
+
+  const fallback = resolveFeeRule({
+    rules: rules.filter((rule) => rule.id === 'global-promo'),
+    sourceCurrency: 'GBP',
+    targetCurrency: 'KES',
+    asset: 'GBP',
+    now,
+  });
+  assert.equal(fallback.id, 'global-promo');
+  assert.equal(fallback.match, FEE_RULE_MATCH.DEFAULT);
+});
+
+test('equal specificity and priority ties resolve by newer version then source order', () => {
+  const rules = [
+    { id: 'older', sourceCurrency: 'NGN', targetCurrency: 'GHS', rateBps: 100, baseCost: '1', minFee: '2', priority: 500, version: 1 },
+    { id: 'newer-first', sourceCurrency: 'NGN', targetCurrency: 'GHS', rateBps: 200, baseCost: '1', minFee: '2', priority: 500, version: 2 },
+    { id: 'newer-second', sourceCurrency: 'NGN', targetCurrency: 'GHS', rateBps: 300, baseCost: '1', minFee: '2', priority: 500, version: 2 },
+  ];
+  const winner = resolveFeeRule({ rules, sourceCurrency: 'NGN', targetCurrency: 'GHS', asset: 'NGN' });
+  assert.equal(winner.id, 'newer-first');
+  assert.equal(winner.rateBps, 200);
+});
+
+test('percentage plus flat fee clamps at exact decimal minFee and maxFee bounds', () => {
+  const rules = [
+    { id: 'ngn-tier', sourceCurrency: 'NGN', targetCurrency: 'GHS', rateBps: 125, baseCost: '12.34', minFee: '25.00', maxFee: '500.00', priority: 10 },
+  ];
+
+  const micro = priceWithRules({ amount: '1000.00', asset: 'NGN', sourceCurrency: 'NGN', targetCurrency: 'GHS', rules });
+  assert.equal(micro.variableFee, '12.50');
+  assert.equal(micro.fee, '25.00');
+  assert.equal(micro.clamped, 'min');
+  assert.equal(micro.margin, '12.66');
+  assert.equal(micro.netAmount, '975.00');
+
+  const mid = priceWithRules({ amount: '10000.00', asset: 'NGN', sourceCurrency: 'NGN', targetCurrency: 'GHS', rules });
+  assert.equal(mid.variableFee, '125.00');
+  assert.equal(mid.fee, '137.34');
+  assert.equal(mid.clamped, null);
+  assert.equal(mid.margin, '125.00');
+  assert.equal(mid.netAmount, '9862.66');
+
+  const large = priceWithRules({ amount: '100000.00', asset: 'NGN', sourceCurrency: 'NGN', targetCurrency: 'GHS', rules });
+  assert.equal(large.variableFee, '1250.00');
+  assert.equal(large.fee, '500.00');
+  assert.equal(large.clamped, 'max');
+  assert.equal(large.margin, '487.66');
+  assert.equal(large.netAmount, '99500.00');
+});
+
+test('inactive and expired rules are ignored for selection and pricing', async () => {
+  const now = Date.parse('2026-12-20T12:00:00Z');
+  const rules = [
+    { id: 'expired-corridor', sourceCurrency: 'NGN', targetCurrency: 'GHS', rateBps: 900, baseCost: '1', minFee: '2', maxFee: '50', priority: 9000, expiresAt: '2026-12-20T11:59:59Z' },
+    { id: 'inactive-corridor', sourceCurrency: 'NGN', targetCurrency: 'GHS', rateBps: 901, baseCost: '1', minFee: '2', maxFee: '50', priority: 9000, active: false },
+    { id: 'expired-source', sourceCurrency: 'NGN', targetCurrency: '*', rateBps: 902, baseCost: '1', minFee: '2', maxFee: '50', priority: 8000, expiresAt: new Date('2026-12-19T00:00:00Z') },
+    { id: 'active-corridor', sourceCurrency: 'NGN', targetCurrency: 'GHS', rateBps: 150, baseCost: '4', minFee: '5', maxFee: '80', priority: 10 },
+    { id: 'future-corridor', sourceCurrency: 'NGN', targetCurrency: 'GHS', rateBps: 175, baseCost: '4', minFee: '5', maxFee: '80', priority: 5, expiresAt: '2026-12-20T12:00:01Z' },
+  ];
+
+  const winner = resolveFeeRule({ rules, sourceCurrency: 'NGN', targetCurrency: 'GHS', asset: 'NGN', now });
+  assert.equal(winner.id, 'active-corridor');
+  assert.equal(winner.match, FEE_RULE_MATCH.CORRIDOR);
+
+  const futureWinner = resolveFeeRule({
+    rules: rules.filter((rule) => rule.id !== 'active-corridor'),
+    sourceCurrency: 'NGN',
+    targetCurrency: 'GHS',
+    asset: 'NGN',
+    now: Date.parse('2026-12-20T12:00:00.500Z'),
+  });
+  assert.equal(futureWinner.id, 'future-corridor');
+
+  resetFeeRuleCache();
+  const db = {
+    feeRule: {
+      findMany: async () => [
+        { id: 'expired-db', sourceCurrency: 'XLM', targetCurrency: 'USDC', rateBps: 900, baseCost: '0.02', minFee: '0.10', maxFee: '10', priority: 999, version: 1, active: true, expiresAt: new Date(Date.now() - 1000) },
+        { id: 'active-db', sourceCurrency: 'XLM', targetCurrency: 'USDC', rateBps: 100, baseCost: '0.05', minFee: '0.20', maxFee: '5.00', priority: 10, version: 3, active: true },
+      ],
+    },
+  };
+  const quote = await calculateQuoteFee({ db, amount: '100.0000000', asset: 'XLM', sourceCurrency: 'XLM', targetCurrency: 'USDC' });
+  assert.equal(quote.rule.id, 'active-db');
+  assert.equal(quote.fee, '1.0500000');
+  assert.equal(quote.margin, '1.0000000');
+  resetFeeRuleCache();
+});
+
 test('admin-created rules are validated, audited and immediately usable for quoting', async () => {
   resetFeeRuleCache();
   const rows = [];

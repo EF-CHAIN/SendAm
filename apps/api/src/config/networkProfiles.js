@@ -15,6 +15,8 @@
  * @property {string} passphrase - Stellar network passphrase used for cryptographic transaction signing and hashing.
  * @property {readonly string[]} horizonHosts - Allowlist of valid Horizon hostname strings for this network.
  * @property {string} defaultHorizonUrl - Default Horizon REST API base URL for this network.
+ * @property {readonly string[]} sorobanRpcHosts - Soroban RPC hostnames known to serve this network. Not an allowlist: mainnet RPC is run by many providers.
+ * @property {readonly string[]} otherNetworkHostLabels - Hostname labels that name a different network (e.g. `testnet` on mainnet).
  * @property {string} usdcIssuer - Circle's canonical USDC issuing Stellar G-address (StrKey) on this network.
  * @property {string} eurcIssuer - Circle's canonical EURC issuing Stellar G-address (StrKey) on this network.
  * @property {string} explorerBaseUrl - Base URL for looking up transactions and accounts on StellarExpert block explorer.
@@ -60,6 +62,8 @@ const NETWORK_PROFILES = Object.freeze({
     passphrase: 'Test SDF Network ; September 2015',
     horizonHosts: Object.freeze(['horizon-testnet.stellar.org']),
     defaultHorizonUrl: 'https://horizon-testnet.stellar.org',
+    sorobanRpcHosts: Object.freeze(['soroban-testnet.stellar.org']),
+    otherNetworkHostLabels: Object.freeze(['mainnet', 'pubnet', 'futurenet']),
     usdcIssuer: TESTNET_USDC_ISSUER,
     eurcIssuer: TESTNET_EURC_ISSUER,
     explorerBaseUrl: 'https://stellar.expert/explorer/testnet',
@@ -74,6 +78,8 @@ const NETWORK_PROFILES = Object.freeze({
     passphrase: 'Public Global Stellar Network ; September 2015',
     horizonHosts: Object.freeze(['horizon.stellar.org']),
     defaultHorizonUrl: 'https://horizon.stellar.org',
+    sorobanRpcHosts: Object.freeze(['mainnet.sorobanrpc.com']),
+    otherNetworkHostLabels: Object.freeze(['testnet', 'futurenet']),
     usdcIssuer: MAINNET_USDC_ISSUER,
     eurcIssuer: MAINNET_EURC_ISSUER,
     explorerBaseUrl: 'https://stellar.expert/explorer/public',
@@ -141,6 +147,32 @@ const hostOf = (url) => {
 };
 
 /**
+ * The other profile that owns `host`, as a Horizon or a Soroban RPC host, or null.
+ *
+ * @param {Readonly<NetworkProfile>} profile - The selected profile.
+ * @param {string} host - Hostname (with port, if any) of a configured endpoint.
+ * @returns {Readonly<NetworkProfile> | null} The profile of a different network that lists the host.
+ */
+const otherNetworkOwning = (profile, host) => Object.values(NETWORK_PROFILES).find(
+  (other) => other.id !== profile.id
+    && (other.sorobanRpcHosts.includes(host) || other.horizonHosts.includes(host)),
+) || null;
+
+/**
+ * The label in `host` that names a different network than `profile`, or null.
+ * Labels are the parts between dots and dashes, so `soroban-testnet.example.org`
+ * names testnet while `contestnet.example.org` does not.
+ *
+ * @param {Readonly<NetworkProfile>} profile - The selected profile.
+ * @param {string} host - Hostname of a configured endpoint.
+ * @returns {string | null} The offending label.
+ */
+const otherNetworkLabelIn = (profile, host) => {
+  const labels = host.toLowerCase().split(':')[0].split(/[.-]/);
+  return profile.otherNetworkHostLabels.find((label) => labels.includes(label)) || null;
+};
+
+/**
  * Resolve and validate a network configuration as one coherent profile.
  *
  * Returns `{ profile, problems }`. `profile` is null when the network name
@@ -156,6 +188,9 @@ const hostOf = (url) => {
  * @param {string} [options.network] - Network identifier or alias.
  * @param {string|null} [options.horizonUrl] - Horizon server URL.
  * @param {string[]} [options.horizonUrls] - Array of fallback Horizon URLs.
+ * @param {string|null} [options.networkPassphrase] - Explicitly configured network passphrase (STELLAR_NETWORK_PASSPHRASE), if any.
+ * @param {string|null} [options.sorobanRpcUrl] - Soroban RPC URL (SOROBAN_RPC_URL), if any.
+ * @param {string[]} [options.sorobanRpcUrls] - Array of fallback Soroban RPC URLs.
  * @param {string|null} [options.usdcIssuer] - Configured USDC issuer address.
  * @param {boolean} [options.allowMainnet=false] - Whether mainnet operation is explicitly confirmed.
  * @param {boolean} [options.enableFriendbot=false] - Whether Friendbot funding is enabled.
@@ -165,6 +200,9 @@ const resolveNetworkProfile = ({
   network,
   horizonUrl = null,
   horizonUrls = [],
+  networkPassphrase = null,
+  sorobanRpcUrl = null,
+  sorobanRpcUrls = [],
   usdcIssuer = null,
   allowMainnet = false,
   enableFriendbot = false,
@@ -208,6 +246,49 @@ const resolveNetworkProfile = ({
     }
     if (profile.isMainnet && !url.startsWith('https://')) {
       problems.push(`Horizon URL ${url} must use HTTPS on ${profile.label}.`);
+    }
+  }
+
+  // A passphrase set by hand must be the selected network's, character for
+  // character. Transactions are signed over a hash of it, so a testnet
+  // passphrase against mainnet Horizon does not fail here or at submission
+  // with a clear message: it fails later as a bad signature (#1101).
+  if (typeof networkPassphrase === 'string' && networkPassphrase.trim() !== '') {
+    const configured = networkPassphrase.trim();
+    if (configured !== profile.passphrase) {
+      const owner = Object.values(NETWORK_PROFILES).find((other) => other.passphrase === configured);
+      problems.push(
+        `STELLAR_NETWORK_PASSPHRASE does not match ${profile.label}.`
+        + (owner ? ` That is the ${owner.label} passphrase.` : '')
+        + ` Expected ${JSON.stringify(profile.passphrase)}, got ${JSON.stringify(configured)}.`,
+      );
+    }
+  }
+
+  // Soroban RPC must serve the same network as Horizon and the passphrase.
+  // Mainnet RPC is run by many providers, so there is no allowlist to check
+  // against; what can be caught is an endpoint that plainly belongs to a
+  // different network, by its known host or by a network name in its host.
+  const configuredRpc = [sorobanRpcUrl, ...(Array.isArray(sorobanRpcUrls) ? sorobanRpcUrls : [])].filter(Boolean);
+  for (const url of configuredRpc) {
+    const host = hostOf(url);
+    if (!host) {
+      problems.push(`Soroban RPC URL ${JSON.stringify(url)} is not a valid URL.`);
+      continue;
+    }
+    const owner = otherNetworkOwning(profile, host);
+    const label = owner ? null : otherNetworkLabelIn(profile, host);
+    if (owner) {
+      problems.push(
+        `Soroban RPC URL ${url} belongs to ${owner.label}, but STELLAR_NETWORK selects ${profile.label}.`,
+      );
+    } else if (label) {
+      problems.push(
+        `Soroban RPC URL ${url} names "${label}" in its host, but STELLAR_NETWORK selects ${profile.label}.`,
+      );
+    }
+    if (profile.isMainnet && !url.startsWith('https://')) {
+      problems.push(`Soroban RPC URL ${url} must use HTTPS on ${profile.label}.`);
     }
   }
 

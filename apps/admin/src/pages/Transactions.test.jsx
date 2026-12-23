@@ -4,6 +4,7 @@ import { MemoryRouter } from 'react-router-dom';
 import Transactions from './Transactions';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { http, HttpResponse } from 'msw';
+import { axe } from 'jest-axe';
 import { server } from '../mocks/server';
 
 const renderPage = () => render(
@@ -27,9 +28,9 @@ describe('Transactions Component', () => {
     });
 
     expect(screen.getByText('100 USDC')).toBeInTheDocument();
-    expect(screen.getByText('Completed')).toBeInTheDocument();
+    expect(screen.getAllByText('Completed')).toHaveLength(3);
     // The total appears both in the page header badge and in the pagination bar.
-    expect(screen.getAllByText('Total: 1').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Total: 3').length).toBeGreaterThan(0);
   });
 
   it('renders empty state on a later cursor page', async () => {
@@ -225,5 +226,88 @@ describe('Transactions date range (#1175)', () => {
       to: '2026-12-19T22:59:59.999Z',
     }));
     expect(screen.getByRole('button', { name: 'Last 30 Days' })).toHaveAttribute('aria-pressed', 'true');
+  });
+});
+
+describe('Transactions formatted amounts', () => {
+  it('formats NGN and USDC decimal strings using formatAmountSafe', async () => {
+    const now = new Date().toISOString();
+    server.use(
+      http.get('*/api/admin/transactions', () =>
+        HttpResponse.json({
+          data: [
+            { _id: 'tx-ngn', type: 'withdrawal', amount: '25000', asset: 'NGN', status: 'success', createdAt: now },
+            { _id: 'tx-usdc', type: 'deposit', amount: '12.3456789', asset: 'USDC', status: 'success', createdAt: now },
+          ],
+          pagination: { limit: 50, nextCursor: null, prevCursor: null, hasMore: false, total: 2 },
+        })
+      )
+    );
+    renderPage();
+    expect(await screen.findByText('₦25,000.00')).toBeInTheDocument();
+    expect(screen.getByText('12.3456789 USDC')).toBeInTheDocument();
+  });
+});
+
+describe('Transactions payout column', () => {
+  const statuses = [
+    ['not_started', 'Not started'],
+    ['pending', 'Pending'],
+    ['processing', 'Processing'],
+    ['paid', 'Paid'],
+    ['failed', 'Failed'],
+    ['returned', 'Returned'],
+  ];
+
+  it('shows Not applicable without metadata.payout, renders all 6 statuses, falls back neutrally on unknown, and passes axe', async () => {
+    const now = new Date().toISOString();
+    const rows = [
+      { _id: 'tx-none', type: 'deposit', amount: '10', asset: 'USDC', status: 'Completed', createdAt: now },
+      ...statuses.map(([status]) => ({
+        _id: `tx-${status}`,
+        type: 'withdrawal',
+        amount: '20',
+        asset: 'USDC',
+        status: 'Completed',
+        createdAt: now,
+        metadata: { payout: { partner: 'Flutterwave', status, reference: `REF-${status}`, updatedAt: now } },
+      })),
+      {
+        _id: 'tx-unknown',
+        type: 'withdrawal',
+        amount: '30',
+        asset: 'USDC',
+        status: 'Completed',
+        createdAt: now,
+        metadata: { payout: { partner: 'OtherPartner', status: 'mystery_state', reference: 'REF-X', updatedAt: now } },
+      },
+    ];
+
+    server.use(
+      http.get('*/api/admin/transactions', () =>
+        HttpResponse.json({
+          data: rows,
+          pagination: { limit: 50, nextCursor: null, prevCursor: null, hasMore: false, total: rows.length },
+        })
+      )
+    );
+
+    const { container } = renderPage();
+    expect(await screen.findByRole('columnheader', { name: 'Payout' })).toBeInTheDocument();
+    expect(screen.getByText('Not applicable')).toBeInTheDocument();
+
+    for (const [raw, label] of statuses) {
+      const badge = container.querySelector(`[data-payout-status="${raw}"]`);
+      expect(badge).toBeInTheDocument();
+      expect(badge).toHaveTextContent(label);
+    }
+
+    const unknownBadge = container.querySelector('[data-payout-status="mystery_state"]');
+    expect(unknownBadge).toBeInTheDocument();
+    expect(unknownBadge).toHaveTextContent('mystery_state');
+    expect(unknownBadge.className).toContain('bg-gray-100');
+
+    const results = await axe(container);
+    expect(results).toHaveNoViolations();
   });
 });

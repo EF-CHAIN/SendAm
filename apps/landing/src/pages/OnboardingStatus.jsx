@@ -13,10 +13,14 @@ function computePollingInterval(elapsed) {
   return Math.min(60, BASE_POLLING_INTERVAL * Math.pow(2, steps + 1));
 }
 
+const isMockMode = () => Boolean(import.meta.env?.DEV && import.meta.env?.VITE_USE_MSW === 'true');
+
 export default function OnboardingStatus() {
   const [status, setStatus] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [signedOut, setSignedOut] = useState(false);
+  const [isSampleData, setIsSampleData] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
   const [copied, setCopied] = useState(false);
   const copyTimeoutRef = useRef(null);
@@ -60,7 +64,7 @@ export default function OnboardingStatus() {
   const isComplete = status?.stage === 'complete';
 
   useEffect(() => {
-    if (isPaused || isComplete) {
+    if (isPaused || isComplete || signedOut) {
       return;
     }
 
@@ -79,7 +83,7 @@ export default function OnboardingStatus() {
     }, 1000);
 
     return () => clearInterval(intervalTimer);
-  }, [isPaused, isComplete]);
+  }, [isPaused, isComplete, signedOut]);
 
   useEffect(() => {
     let active = true;
@@ -93,38 +97,46 @@ export default function OnboardingStatus() {
         const res = await api.get('/compliance/onboarding');
         if (!active) return;
         if (res.data?.success) {
+          setSignedOut(false);
+          setIsSampleData(false);
           setStatus(res.data.data);
         } else {
           setError(res.data?.message || 'Failed to fetch onboarding status.');
         }
       } catch (err) {
         if (!active) return;
-        // Fallback for demonstration when no active session is attached
         if (err.response?.status === 401 || err.response?.status === 403) {
-          setStatus({
-            stage: 'in_progress',
-            percentComplete: 67,
-            checkpoints: [
-              { id: 'account_created', label: 'Account created', description: 'Your WhatsApp account is registered.', complete: true },
-              { id: 'wallet_ready', label: 'Wallet ready', description: 'Your Stellar wallet has been funded and is ready to send and receive.', complete: true },
-              { id: 'pin_set', label: 'PIN set', description: 'A 4-digit PIN protects your payment confirmations.', complete: true },
-              { id: 'kyc_started', label: 'Identity verification started', description: 'You have initiated the identity verification process.', complete: true },
-              { id: 'kyc_approved', label: 'Identity verified', description: 'Your identity has been verified and your payment limits have been upgraded.', complete: false },
-              { id: 'account_active', label: 'Account in good standing', description: 'Your account has no compliance or security holds.', complete: true }
-            ],
-            nextStep: { action: 'await_review', message: "Your identity verification is under review. We'll notify you when it's approved." },
-            blockers: [],
-            kyc: { status: 'pending', tier: 0, sanctionsStatus: 'cleared' },
-            wallet: {
-              publicKey: 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFDAGOROTMPGQW5BCW5AZ',
-              funded: true,
-              fundingState: 'succeeded',
-              trustlineState: 'succeeded',
-              network: 'testnet',
-            },
-            accountActive: true,
-            computedAt: new Date().toISOString(),
-          });
+          setSignedOut(true);
+          if (isMockMode()) {
+            setIsSampleData(true);
+            setStatus({
+              stage: 'in_progress',
+              percentComplete: 67,
+              checkpoints: [
+                { id: 'account_created', label: 'Account created', description: 'Your WhatsApp account is registered.', complete: true },
+                { id: 'wallet_ready', label: 'Wallet ready', description: 'Your Stellar wallet has been funded and is ready to send and receive.', complete: true },
+                { id: 'pin_set', label: 'PIN set', description: 'A 4-digit PIN protects your payment confirmations.', complete: true },
+                { id: 'kyc_started', label: 'Identity verification started', description: 'You have initiated the identity verification process.', complete: true },
+                { id: 'kyc_approved', label: 'Identity verified', description: 'Your identity has been verified and your payment limits have been upgraded.', complete: false },
+                { id: 'account_active', label: 'Account in good standing', description: 'Your account has no compliance or security holds.', complete: true }
+              ],
+              nextStep: { action: 'await_review', message: "Your identity verification is under review. We'll notify you when it's approved." },
+              blockers: [],
+              kyc: { status: 'pending', tier: 0, sanctionsStatus: 'cleared' },
+              wallet: {
+                publicKey: 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFDAGOROTMPGQW5BCW5AZ',
+                funded: true,
+                fundingState: 'succeeded',
+                trustlineState: 'succeeded',
+                network: 'testnet',
+              },
+              accountActive: true,
+              computedAt: new Date().toISOString(),
+            });
+          } else {
+            setIsSampleData(false);
+            setStatus(null);
+          }
         } else {
           setError(err.response?.data?.message || err.message || 'Unable to connect to server.');
         }
@@ -176,7 +188,7 @@ export default function OnboardingStatus() {
         </div>
         <div className="flex items-center gap-3">
           {/* Circular Countdown Progress Indicator */}
-          {status && status.stage !== 'complete' && (
+          {status && status.stage !== 'complete' && !signedOut && (
             <div
               data-testid="polling-countdown"
               className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 shadow-sm"
@@ -254,8 +266,37 @@ export default function OnboardingStatus() {
             <p className="mt-1 text-sm">{error}</p>
           </div>
         </div>
+      ) : signedOut && !status ? (
+        <div
+          data-testid="onboarding-signed-out"
+          className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 shadow-sm text-center"
+        >
+          <MessageSquare className="w-10 h-10 text-primary mx-auto mb-4" aria-hidden="true" />
+          <h2 className="text-xl font-bold text-slate-900">View your onboarding progress in WhatsApp</h2>
+          <p className="mt-2 text-sm text-slate-600 max-w-md mx-auto">
+            This page requires an active session. Open your SendAm chat on WhatsApp to check your wallet setup, PIN, and verification status.
+          </p>
+          <a
+            href={whatsappUrl('status')}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="mt-6 inline-flex items-center gap-2 rounded-full bg-primary px-6 py-3 text-sm font-semibold text-white shadow-sm hover:bg-accent transition-colors"
+          >
+            <span>Start on WhatsApp</span>
+            <ArrowRight className="w-4 h-4" aria-hidden="true" />
+          </a>
+        </div>
       ) : status ? (
         <div className="space-y-8">
+          {isSampleData && (
+            <div
+              role="status"
+              data-testid="onboarding-sample-data-banner"
+              className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-900"
+            >
+              Sample data: showing mock onboarding progress for local development.
+            </div>
+          )}
           {/* Status Overview Card */}
           <div className="bg-white rounded-2xl border border-slate-200/80 p-6 sm:p-8 shadow-sm">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-slate-100">

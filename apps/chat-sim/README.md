@@ -84,6 +84,9 @@ Equivalent commands from inside `apps/chat-sim`:
 4. **Switch Account** clears the local session so you can start over as another number.
 5. **Attachments & Media Preview**: Use the paperclip (📎) menu to attach a **Photo** or **Document** (e.g. for identity verification or receipt submission). Selecting a file opens an inline media preview bubble with caption support before sending, rendering a photo thumbnail or document card into the chat thread.
 
+The 🎤 button next to **MIC** records a simulated voice note without holding: press once to start and
+again to send. It works from the keyboard; long-pressing **MIC** still does the same.
+
 Voice input (**MIC**) and spoken replies (**Voice TTS**) use the Web Speech API, so they work in
 the browser build only; on native builds `MIC` reports that speech recognition is unavailable.
 
@@ -122,8 +125,8 @@ dismissing without inserting anything. Simulator messages use the existing
 
 **Inbound.** There is no webhook and no signature verification. `src/api.js#sendMessage()` posts
 `{ phoneNumber, name, text }`; the API validates the body, records the message as direction `in`,
-and calls the real `processMessage`. (The composer in `src/ChatScreen.js` posts
-`{ phoneNumber, text }` and omits `name`.)
+and calls the real `processMessage`. (The composer in `src/ChatScreen.js` uses
+this helper with its default `name`.)
 
 **Outbound.** `handleMessage` passes a `notify` callback into the pipeline. Every reply the bot
 produces — including async pushes, because they all route through the same callback — is appended
@@ -136,6 +139,9 @@ as direction `out` and returned inline in the response:
 **Rendering.** `src/usePolling.js` polls `GET /api/sim/messages/:phone?since=<ISO date>` every
 3 seconds, advancing the `since` cursor to the newest `createdAt` and merging remote rows into the
 optimistic local list by matching text and sender, so sent messages are not duplicated.
+
+**Failed sends.** The message gets a red mark, the API's error message (and correlation id, when there
+is one) appears under it, and **Retry** sends the same text again.
 
 Validation behaviour, verified against `apps/api/src/controllers/sim.controller.js`:
 
