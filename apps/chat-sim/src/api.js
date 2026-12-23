@@ -88,7 +88,6 @@ export async function fetchMessages(phoneNumber, since) {
 }
 
 /**
-<<<<<<< HEAD
  * Fetches the latest real transfers for an identity (#1278), newest first.
  * @param {string} phoneNumber - The user's phone number identity
  * @returns {Promise<Array>} { id, receiptId, amount, asset, status, txHash, explorerUrl, createdAt, updatedAt }
