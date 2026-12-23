@@ -65,6 +65,34 @@ impl Upgradeable for MyContract {
 }
 ```
 
+### Two-step admin transfer
+
+`set_admin` changes the admin in one call. A mistyped address then owns the contract, nobody can sign for it, and upgrades can never be authorized again. Hand the role over in two steps instead:
+
+```rust
+use sendam_contract_common::{accept_admin, cancel_admin_transfer, get_pending_admin, propose_admin};
+
+// 1. The current admin offers the role. Nothing changes hands yet.
+pub fn propose_admin(env: Env, current_admin: Address, pending_admin: Address) -> Result<(), UpgradeError> {
+    propose_admin(&env, &current_admin, &pending_admin)
+}
+
+// 2. The offered address accepts, with its own signature. Only now does the role move.
+pub fn accept_admin(env: Env, pending_admin: Address) -> Result<(), UpgradeError> {
+    accept_admin(&env, &pending_admin)
+}
+
+// The current admin can withdraw an offer that has not been accepted.
+pub fn cancel_admin_transfer(env: Env, current_admin: Address) -> Result<(), UpgradeError> {
+    cancel_admin_transfer(&env, &current_admin)
+}
+```
+
+- Proposing again replaces an open offer; only the latest one can be accepted.
+- An address that cannot sign can never accept, so the role cannot be sent somewhere it cannot be used from.
+- `set_admin` clears an open offer, so an offer made by an outgoing admin cannot be accepted later.
+- Events: `AdminTransferProposed`, `AdminTransferAccepted`, `AdminTransferCancelled`.
+
 ## Rate Oracle Contract (`contracts/oracle/src/lib.rs`)
 
 Provides tamper-resistant, verifiable on-chain FX rate feeds for cross-border African payment corridors (`NGN/XLM`, `GHS/USDC`).
