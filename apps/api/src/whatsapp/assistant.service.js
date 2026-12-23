@@ -672,7 +672,7 @@ const handlePendingPin = async ({ phoneNumber, user, text, notify, db = defaultP
       });
       await notify(
         phoneNumber,
-        `Could not prepare a wallet for ${pending.recipientPhoneNumber}. No payment was sent. Please try again.`
+        t('wallet_prepare_failed', { recipient: pending.recipientPhoneNumber }, locale)
       );
       return true;
     }

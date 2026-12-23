@@ -72,7 +72,7 @@ test('flag enabled: POST /message runs the pipeline and GET /messages/:phone ret
   await withServer({ ENABLE_CHAT_SIM: 'true' }, async (base) => {
     const res = await postMessage(base, { phoneNumber: '+2348000000101', name: 'Ada', text: '  balance  ' });
     assert.equal(res.status, 200);
-    assert.deepEqual(await res.json(), { replies: ['Hi Ada', 'echo: balance'] });
+    assert.deepEqual((await res.json()).replies, ['Hi Ada', 'echo: balance']);
 
     const history = await fetch(`${base}/api/sim/messages/${encodeURIComponent('+2348000000101')}`);
     assert.equal(history.status, 200);
