@@ -82,6 +82,21 @@
       "tracking": "#1315"
     },
     {
+      "path": "payout/index.js",
+      "reason": "Payout-partner adapter selector (#1241); wired into webhook and payment routing in follow-up issues (#1243, #1244).",
+      "tracking": "#1243"
+    },
+    {
+      "path": "payout/payoutAdapter.js",
+      "reason": "Payout-partner adapter contract and startup shape validator (#1241); required by payout/index.js and tests.",
+      "tracking": "#1243"
+    },
+    {
+      "path": "payout/sandboxPayoutAdapter.js",
+      "reason": "Simulated sandbox payout adapter (#1241); required by payout/index.js and contract tests until payout routes land.",
+      "tracking": "#1243"
+    },
+    {
       "path": "services/anchorRegistry.service.js",
       "reason": "Anchor registry; only its own test uses it.",
       "tracking": "#1315"

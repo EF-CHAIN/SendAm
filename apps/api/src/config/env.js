@@ -259,6 +259,11 @@ module.exports = {
     sep24PollIntervalMs: Number(process.env.SEP24_POLL_INTERVAL_MS || 15000),
     sep38DefaultQuoteTtlSeconds: Number(process.env.SEP38_DEFAULT_QUOTE_TTL_SECONDS || 60),
   },
+  payout: {
+    provider: (process.env.PAYOUT_PROVIDER || 'sandbox').trim().toLowerCase(),
+    sandboxSecret: process.env.PAYOUT_SANDBOX_SECRET || null,
+    signatureToleranceSeconds: Number(process.env.PAYOUT_WEBHOOK_TOLERANCE_SEC || 300),
+  },
   pricing: {
     coinGeckoBaseUrl: process.env.COINGECKO_BASE_URL || 'https://api.coingecko.com/api/v3',
     coinGeckoApiKey: process.env.COINGECKO_API_KEY,
