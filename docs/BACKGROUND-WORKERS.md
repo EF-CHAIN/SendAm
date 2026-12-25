@@ -264,6 +264,30 @@ worker) exports `bullmq_waiting_jobs_count`, `bullmq_active_jobs_count` and
 `bullmq_job_duration_seconds` and `bullmq_job_wait_seconds` histograms
 (recorded in the worker process). `observability/grafana-dashboard.json`
 includes queue depth, active jobs, duration p95, wait p95 and Redis memory panels.
+
+**One-off cleanup of orphaned `sendam-jobs` entries.** Earlier releases
+enqueued `secret-rotation-health-check` jobs onto `sendam-jobs`, which had no
+worker. Those jobs are safe to discard once upgraded workers are running with
+the repeatable schedule on `secret-rotation-health-check`:
+
+```bash
+node -e "
+const { Queue } = require('bullmq');
+const { getRedisConnection, bullPrefix } = require('./apps/api/src/config/redis');
+const config = require('./apps/api/src/config/env');
+(async () => {
+  const prefix = bullPrefix(config.redis);
+  const q = new Queue('sendam-jobs', { connection: getRedisConnection(config), ...(prefix ? { prefix } : {}) });
+  console.log('Before:', await q.getJobCounts());
+  await q.drain(true);
+  await q.clean(0, 10000, 'failed');
+  await q.clean(0, 10000, 'completed');
+  console.log('After:', await q.getJobCounts());
+  await q.close();
+  process.exit(0);
+})();
+"
+```
 ## Redis topology, retries and the dead-letter queue
 
 **Topology.** `REDIS_URL` (standalone), `REDIS_SENTINEL_HOSTS` +

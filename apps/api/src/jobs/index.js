@@ -2,7 +2,7 @@ const { registerWhatsAppJobs } = require('./whatsapp.jobs');
 const { startDepositPoller } = require('./deposits.jobs');
 const { startAuditPoller } = require('./audit.jobs');
 const { JOB_NAME, runRotationHealthCheck, rotateCategorySecret } = require('./secret-rotation.job');
-const { registerKeyRotationJob } = require('./keyRotation.job');
+const { KEY_ROTATION_JOB_NAME, registerKeyRotationJob } = require('./keyRotation.job');
 const { startLedgerReconciliationScheduler } = require('./reconcileLedger.job');
 const { startRecurringPaymentScheduler } = require('../payment/recurringPayments');
 const { startClaimNotificationScheduler } = require('../whatsapp/pendingClaim');
@@ -20,9 +20,11 @@ const config = require('../config/env');
 const prisma = require('../common/prisma');
 const logger = require('../utils/logger');
 
+const ROTATION_HEALTH_JOB_ID = 'secret-rotation-health-check-repeatable';
+
 const registerSecretRotationJobs = () => {
   registerProcessor(JOB_NAME, async (job, _token) => {
-    const action = job.name;
+    const action = job?.data?.action || job?.name;
     if (action === 'health-check') {
       return runRotationHealthCheck();
     }
@@ -33,16 +35,19 @@ const registerSecretRotationJobs = () => {
     throw new Error(`Unknown secret rotation job action: ${action}`);
   });
 
-  const startRotationScheduler = () => {
+  const startRotationScheduler = async () => {
     const intervalMs = (config.worker?.lockDurationMs || 30000) * 2;
-    setInterval(async () => {
-      try {
-        await enqueue('sendam-jobs', JOB_NAME, { action: 'health-check' }, { jobId: `rotation-health-${Date.now()}` });
-      } catch (error) {
-        logger.warn('secret_rotation_schedule_failed', { error: error.message });
-      }
-    }, intervalMs).unref();
-    logger.info('secret_rotation_scheduler_started', { intervalMs });
+    try {
+      await enqueue(
+        JOB_NAME,
+        JOB_NAME,
+        { action: 'health-check' },
+        { jobId: ROTATION_HEALTH_JOB_ID, repeat: { every: intervalMs } },
+      );
+      logger.info('secret_rotation_scheduler_started', { intervalMs, queue: JOB_NAME, jobId: ROTATION_HEALTH_JOB_ID });
+    } catch (error) {
+      logger.warn('secret_rotation_schedule_failed', { error: error.message });
+    }
   };
 
   return { startRotationScheduler };
@@ -102,7 +107,15 @@ const registerJobs = () => {
     ledgerReconciler,
     recurringPayments,
     claimNotifications,
-    processorNames: ['whatsapp-inbound', PARTNER_WEBHOOK_QUEUE, RECEIPT_QUEUE, BATCH_SETTLEMENT_QUEUE, REVERSAL_QUEUE],
+    processorNames: [
+      'whatsapp-inbound',
+      PARTNER_WEBHOOK_QUEUE,
+      RECEIPT_QUEUE,
+      BATCH_SETTLEMENT_QUEUE,
+      REVERSAL_QUEUE,
+      JOB_NAME,
+      KEY_ROTATION_JOB_NAME,
+    ],
     stop: async () => {
       depositPoller.stop();
       auditPoller.stop();
@@ -119,5 +132,7 @@ const registerJobs = () => {
 };
 
 module.exports = {
+  ROTATION_HEALTH_JOB_ID,
+  registerSecretRotationJobs,
   registerJobs,
 };
