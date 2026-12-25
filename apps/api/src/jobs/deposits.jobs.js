@@ -28,6 +28,8 @@
 const { server: horizonServer } = require('../config/stellar');
 const prisma = require('../common/prisma');
 const { sendTextMessage } = require('../services/whatsapp.service');
+const { withOutboxTrace } = require('../services/notificationOutbox.service');
+const { injectTraceContext } = require('../observability/tracing');
 const { getExchangeRate } = require('../pricing/pricing.service');
 const logger = require('../utils/logger');
 const config = require('../config/env');
@@ -405,6 +407,7 @@ const pollWallet = async (wallet, deps) => {
 
       // Atomically write cursor AND outbox intent BEFORE sending.
       if (prismaClient.depositOutboxRecord) {
+        const outboxTrace = injectTraceContext({});
         await prismaClient.$transaction(async (tx) => {
           await persistCursorIfAhead(tx, id, newCursor);
           await tx.depositOutboxRecord.upsert({
@@ -422,6 +425,8 @@ const pollWallet = async (wallet, deps) => {
               fiatRate: effectiveFiatRate != null ? Number(effectiveFiatRate) : null,
               message,
               status: 'pending',
+              ...(outboxTrace.traceparent ? { traceparent: outboxTrace.traceparent } : {}),
+              ...(outboxTrace.tracestate ? { tracestate: outboxTrace.tracestate } : {}),
             },
             update: {},
           });
@@ -514,7 +519,7 @@ const processDepositOutbox = async ({ prismaClient = prisma, notify = sendTextMe
     const nextAttempts = record.attempts + 1;
     const notificationType = record.trusted === false ? 'unverified_asset_received' : 'deposit_received';
     try {
-      const res = await notify(record.phoneNumber, record.message, {
+      const res = await withOutboxTrace(record, 'outbox.deliver deposit', () => notify(record.phoneNumber, record.message, {
         notification: {
           userId: record.userId || null,
           type: notificationType,
@@ -522,7 +527,7 @@ const processDepositOutbox = async ({ prismaClient = prisma, notify = sendTextMe
           referenceId: record.walletId,
           idempotencyKey: `whatsapp:deposit:${record.stellarPaymentId}:${notificationType}`,
         },
-      });
+      }));
       const providerMsgId = res && typeof res === 'object' ? (res.messageId || res.id || null) : null;
       await prismaClient.depositOutboxRecord.update({
         where: { id: record.id },
