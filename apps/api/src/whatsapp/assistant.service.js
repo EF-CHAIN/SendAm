@@ -24,7 +24,7 @@ const {
 const { matchContacts } = require('../services/contactMatcher');
 const { sendMetaMessage } = require('../services/whatsappMedia');
 const { parseVoiceReceiptCommand, sendVoiceReceipt } = require('../voice/voiceReceipt');
-const { parseRegionalIntent } = require('../voice/intentParser');
+const { parseRegionalIntent, CURRENCY_MAP } = require('../voice/intentParser');
 const {
   processPinVerification,
   generateEphemeralPinToken,
@@ -205,7 +205,7 @@ const parsePaymentIntent = (text) => {
   }
 
   const sendMatch = textWithoutMemo.match(
-    /(?:send|pay|transfer)\s+([\d.]+)\s*((?!to\b)[a-zA-Z]{2,5})?\s+(?:to\s+)?(.+)/i
+    /(?:send|pay|transfer)\s+([\d.]+)\s+(.+)/i
   );
   if (!sendMatch) {
     const regional = parseRegionalIntent(normalized);
@@ -219,10 +219,44 @@ const parsePaymentIntent = (text) => {
     }
     return null;
   }
+
+  const amount = sendMatch[1];
+  const rest = sendMatch[2].trim();
+  const wordMatch = rest.match(/^([a-zA-Z]+)\s+(.+)$/);
+
+  let asset = NATIVE_ASSET;
+  let recipient = rest.replace(/^to\s+/i, '').trim();
+
+  if (wordMatch && wordMatch[1].toLowerCase() !== 'to') {
+    const candidate = wordMatch[1];
+    const afterCandidate = wordMatch[2].trim();
+    const key = candidate.toLowerCase();
+    const mapped = Object.prototype.hasOwnProperty.call(CURRENCY_MAP, key)
+      ? CURRENCY_MAP[key]
+      : null;
+
+    if (mapped) {
+      asset = mapped;
+      recipient = afterCandidate.replace(/^to\s+/i, '').trim();
+    } else if (candidate.length >= 2 && candidate.length <= 5) {
+      asset = candidate.toUpperCase();
+      recipient = afterCandidate.replace(/^to\s+/i, '').trim();
+    } else if (!/^to\b/i.test(afterCandidate)) {
+      asset = NATIVE_ASSET;
+      recipient = rest;
+    } else {
+      return null;
+    }
+  }
+
+  if (!recipient) {
+    return null;
+  }
+
   return {
-    amount: sendMatch[1],
-    asset: sendMatch[2] ? sendMatch[2].toUpperCase() : NATIVE_ASSET,
-    recipient: sendMatch[3].trim(),
+    amount,
+    asset,
+    recipient,
     ...(memo ? { memo, memoType } : {}),
   };
 };
