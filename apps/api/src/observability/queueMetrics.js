@@ -22,6 +22,8 @@ const KNOWN_QUEUES = Object.freeze([
   'whatsapp-inbound',
   'whatsapp-outbound-retry',
   'sendam-jobs',
+  'secret-rotation-health-check',
+  'wallet-key-rotation',
   'partner-webhooks',
   'receipts',
   'batch-settlements',
