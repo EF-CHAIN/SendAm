@@ -28,6 +28,34 @@ const paymentIntents = [
     input: '  send   0.125   xlm   to   GDESTINATION  ',
     expected: { amount: '0.125', asset: 'XLM', recipient: 'GDESTINATION' },
   },
+  {
+    input: 'send 5000 naira to +2348000000002',
+    expected: { amount: '5000', asset: 'NGN', recipient: '+2348000000002' },
+  },
+  {
+    input: 'send 50 dollars to Ada',
+    expected: { amount: '50', asset: 'USD', recipient: 'Ada' },
+  },
+  {
+    input: 'send 50 cedis to Kofi',
+    expected: { amount: '50', asset: 'GHS', recipient: 'Kofi' },
+  },
+  {
+    input: 'send 50 shillings to Kofi',
+    expected: { amount: '50', asset: 'KES', recipient: 'Kofi' },
+  },
+  {
+    input: 'send 10 USDC to +2348000000002',
+    expected: { amount: '10', asset: 'USDC', recipient: '+2348000000002' },
+  },
+  {
+    input: 'send 5 xlm mama',
+    expected: { amount: '5', asset: 'XLM', recipient: 'mama' },
+  },
+  {
+    input: 'send 50 Emmanuel Okafor',
+    expected: { amount: '50', asset: 'XLM', recipient: 'Emmanuel Okafor' },
+  },
 ];
 
 for (const { input, expected } of paymentIntents) {
@@ -36,7 +64,7 @@ for (const { input, expected } of paymentIntents) {
   });
 }
 
-for (const input of ['hello', 'balance', '']) {
+for (const input of ['hello', 'balance', '', 'send 50 foobarbaz to Ada']) {
   test(`parsePaymentIntent rejects non-command "${input}"`, () => {
     assert.equal(parsePaymentIntent(input), null);
   });
