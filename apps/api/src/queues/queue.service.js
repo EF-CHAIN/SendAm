@@ -4,7 +4,13 @@ const { getContext, runWithContext, correlationIdFrom } = require('../observabil
 const { increment, observeDuration, setGauge } = require('../observability/metrics');
 const { captureException } = require('../observability/errors');
 const {
-  TRACE_CONTEXT_FIELD, extractTraceContext, injectTraceContext, withSpan,
+  TRACE_CONTEXT_FIELD,
+  TRACE_HEADERS_FIELD,
+  extractJobTraceContext,
+  injectTraceContext,
+  normalizeTraceCarrier,
+  parseTraceparent,
+  withSpan,
 } = require('../observability/tracing');
 const { SpanKind } = require('@opentelemetry/api');
 const {
@@ -63,8 +69,17 @@ const registerProcessor = (name, processor, { concurrency, lockDuration } = {}) 
   setGauge('sendam_worker_last_successful_processing_timestamp_seconds', 0, { queue: name });
   const observedProcessor = async (job, token) => {
     const correlationId = correlationIdFrom(job.data?.correlationId || String(job.id || ''));
+    const jobCarrier = normalizeTraceCarrier(job?.headers || job?.opts?.headers || job?.data) || {};
+    const jobTraceId = parseTraceparent(jobCarrier.traceparent)?.traceId;
     trackInFlight(name, 1);
-    return runWithContext({ correlationId, jobId: job.id, queue: name }, async () => {
+    return runWithContext({
+      correlationId,
+      jobId: job.id,
+      queue: name,
+      ...(jobTraceId ? { traceId: jobTraceId } : {}),
+      ...(jobCarrier.traceparent ? { traceparent: jobCarrier.traceparent } : {}),
+      ...(jobCarrier.tracestate ? { tracestate: jobCarrier.tracestate } : {}),
+    }, async () => {
       const started = process.hrtime.bigint();
       increment('sendam_queue_jobs_total', { queue: name, status: 'active' });
       const enqueuedAt = Number(job.timestamp);
@@ -81,7 +96,7 @@ const registerProcessor = (name, processor, { concurrency, lockDuration } = {}) 
           () => processor(job, token),
           {
             kind: SpanKind.CONSUMER,
-            parent: extractTraceContext(job.data?.[TRACE_CONTEXT_FIELD]),
+            parent: extractJobTraceContext(job),
             attributes: { 'messaging.system': 'bullmq', 'messaging.destination.name': name, 'messaging.message.id': String(job.id ?? '') },
           },
         );
@@ -159,10 +174,13 @@ const enqueue = async (name, jobName, data, options = {}) => {
   const queue = getQueue(name);
   const correlationId = getContext().correlationId || correlationIdFrom(options.jobId);
   const traceContext = injectTraceContext({});
+  const hasTrace = Object.keys(traceContext).length > 0;
+  const mergedHeaders = hasTrace ? { ...(data?.[TRACE_HEADERS_FIELD] || {}), ...traceContext } : data?.[TRACE_HEADERS_FIELD];
   const correlatedData = {
     ...data,
     correlationId,
-    ...(Object.keys(traceContext).length ? { [TRACE_CONTEXT_FIELD]: traceContext } : {}),
+    ...(mergedHeaders ? { [TRACE_HEADERS_FIELD]: mergedHeaders } : {}),
+    ...(hasTrace ? { [TRACE_CONTEXT_FIELD]: traceContext } : {}),
   };
   if (queue) {
     const job = await queue.add(jobName, correlatedData, {
@@ -190,7 +208,12 @@ const enqueue = async (name, jobName, data, options = {}) => {
       reason: connection ? 'redis-not-ready' : 'redis-unconfigured',
       status: getRedisStatus().status,
     });
-    setImmediate(() => processor({ name: jobName, data: correlatedData, id: options.jobId }).catch((error) => {
+    setImmediate(() => processor({
+      name: jobName,
+      data: correlatedData,
+      headers: mergedHeaders || {},
+      id: options.jobId,
+    }).catch((error) => {
       logger.error('inline_queue_job_failed', { queue: name, jobName, error });
     }));
     return { id: options.jobId || `inline-${Date.now()}` };

@@ -12,7 +12,16 @@
 // invisible.
 
 const crypto = require('node:crypto');
+const { SpanKind } = require('@opentelemetry/api');
 const logger = require('../utils/logger');
+const { runWithContext } = require('../observability/context');
+const {
+  extractTraceContext,
+  injectTraceContext,
+  normalizeTraceCarrier,
+  parseTraceparent,
+  withSpan,
+} = require('../observability/tracing');
 
 /** Terminal-ish states a row can hold. */
 const STATUS = Object.freeze({
@@ -86,8 +95,9 @@ class NotificationPersistenceError extends Error {
  * A row that already exists for the same idempotency key is returned as-is —
  * that is what makes a retry safe.
  */
-const reserveOutboundNotification = async (db, { notification, to, body }) => {
+const reserveOutboundNotification = async (db, { notification, to, body, traceContext }) => {
   const idempotencyKey = buildIdempotencyKey(notification, to, body);
+  const carrier = normalizeTraceCarrier(traceContext || notification?.traceContext) || injectTraceContext({});
 
   try {
     return await db.notification.create({
@@ -101,6 +111,8 @@ const reserveOutboundNotification = async (db, { notification, to, body }) => {
         referenceType: notification.referenceType || null,
         referenceId: notification.referenceId || null,
         idempotencyKey,
+        ...(carrier.traceparent ? { traceparent: carrier.traceparent } : {}),
+        ...(carrier.tracestate ? { tracestate: carrier.tracestate } : {}),
         lastStatusAt: new Date(),
       },
     });
@@ -228,6 +240,19 @@ const reconcileUnresolvedSends = async (db, options = {}) => {
   return flagged;
 };
 
+const extractOutboxTraceContext = (record) => extractTraceContext(record);
+
+const withOutboxTrace = async (record, spanName, fn, options = {}) => {
+  const carrier = normalizeTraceCarrier(record) || {};
+  const traceId = parseTraceparent(carrier.traceparent)?.traceId;
+  const parent = extractOutboxTraceContext(record);
+  return runWithContext({
+    ...(traceId ? { traceId } : {}),
+    ...(carrier.traceparent ? { traceparent: carrier.traceparent } : {}),
+    ...(carrier.tracestate ? { tracestate: carrier.tracestate } : {}),
+  }, () => withSpan(spanName, fn, { kind: SpanKind.CONSUMER, ...options, parent }));
+};
+
 module.exports = {
   STATUS,
   DURABLE_REQUIRED_TYPES,
@@ -241,4 +266,6 @@ module.exports = {
   findUnresolvedSends,
   markUnresolved,
   reconcileUnresolvedSends,
+  extractOutboxTraceContext,
+  withOutboxTrace,
 };

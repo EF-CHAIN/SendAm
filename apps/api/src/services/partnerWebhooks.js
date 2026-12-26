@@ -20,8 +20,17 @@
 
 const crypto = require('node:crypto');
 const net = require('node:net');
+const { SpanKind } = require('@opentelemetry/api');
 const logger = require('../utils/logger');
+const { outboundHeaders, runWithContext } = require('../observability/context');
 const { increment, observeDuration } = require('../observability/metrics');
+const {
+  extractJobTraceContext,
+  injectTraceContext,
+  normalizeTraceCarrier,
+  parseTraceparent,
+  withSpan,
+} = require('../observability/tracing');
 
 const QUEUE_NAME = 'partner-webhooks';
 const JOB_NAME = 'partner.webhook';
@@ -116,7 +125,7 @@ const resolveWebhookConfig = (partner, { cryptoService } = {}) => {
   return { url: webhook.url, secret: svc.decrypt(webhook.secretEncrypted) };
 };
 
-const buildDeliveryRequest = ({ secret, eventType, deliveryId, payload, now = Date.now() }) => {
+const buildDeliveryRequest = ({ secret, eventType, deliveryId, payload, now = Date.now(), traceHeaders }) => {
   const timestamp = String(Math.floor(now / 1000));
   const body = JSON.stringify({
     id: deliveryId,
@@ -124,6 +133,11 @@ const buildDeliveryRequest = ({ secret, eventType, deliveryId, payload, now = Da
     created: Number(timestamp),
     data: payload,
   });
+  const propagated = {
+    ...outboundHeaders(),
+    ...injectTraceContext({}),
+    ...(normalizeTraceCarrier(traceHeaders) || {}),
+  };
   return {
     body,
     headers: {
@@ -133,6 +147,7 @@ const buildDeliveryRequest = ({ secret, eventType, deliveryId, payload, now = Da
       [DELIVERY_HEADER]: deliveryId,
       [TIMESTAMP_HEADER]: timestamp,
       [SIGNATURE_HEADER]: signPayload(secret, timestamp, body),
+      ...propagated,
     },
   };
 };
@@ -219,22 +234,42 @@ const processPartnerWebhookJob = async (job, deps = {}) => {
     return { delivered: false, skipped: true };
   }
 
-  const { body, headers } = buildDeliveryRequest({ secret: target.secret, eventType, deliveryId, payload, now: now() });
+  const jobCarrier = normalizeTraceCarrier(job?.headers || job?.opts?.headers || job?.data) || {};
+  const jobTraceId = parseTraceparent(jobCarrier.traceparent)?.traceId;
+  const activeTraceId = parseTraceparent(injectTraceContext({}).traceparent)?.traceId;
+  const deliveryParent = (jobTraceId && activeTraceId === jobTraceId) ? undefined : extractJobTraceContext(job);
   const started = now();
   let responseStatus = null;
   let errorMessage = null;
-  try {
-    const response = await httpClient.post(url, body, {
-      headers,
-      timeout: REQUEST_TIMEOUT_MS,
-      maxRedirects: 0,
-      validateStatus: () => true,
-      transformRequest: [(data) => data],
+  await runWithContext({
+    ...(jobTraceId ? { traceId: jobTraceId } : {}),
+    ...(jobCarrier.traceparent ? { traceparent: jobCarrier.traceparent } : {}),
+    ...(jobCarrier.tracestate ? { tracestate: jobCarrier.tracestate } : {}),
+  }, () => withSpan('partner_webhook.deliver', async (span) => {
+    span.setAttribute('partner.id', String(partnerId || ''));
+    span.setAttribute('webhook.event_type', String(eventType || ''));
+    span.setAttribute('webhook.delivery_id', String(deliveryId || ''));
+    const { body, headers } = buildDeliveryRequest({
+      secret: target.secret,
+      eventType,
+      deliveryId,
+      payload,
+      now: now(),
     });
-    responseStatus = response.status;
-  } catch (error) {
-    errorMessage = String(error.code || error.message).slice(0, 200);
-  }
+    try {
+      const response = await httpClient.post(url, body, {
+        headers,
+        timeout: REQUEST_TIMEOUT_MS,
+        maxRedirects: 0,
+        validateStatus: () => true,
+        transformRequest: [(data) => data],
+      });
+      responseStatus = response.status;
+      span.setAttribute('http.status_code', responseStatus);
+    } catch (error) {
+      errorMessage = String(error.code || error.message).slice(0, 200);
+    }
+  }, { kind: SpanKind.CLIENT, parent: deliveryParent }));
   const latencyMs = now() - started;
 
   if (responseStatus !== null && responseStatus >= 200 && responseStatus < 300) {

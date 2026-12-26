@@ -18,11 +18,23 @@
 //   - @stellar/stellar-sdk: `submitTransaction` and `fetchBaseFee` spans via
 //     instrumentStellarServerTracing().
 
-const { context, propagation, trace, SpanKind, SpanStatusCode } = require('@opentelemetry/api');
+const {
+  context,
+  createTraceState,
+  isSpanContextValid,
+  isValidSpanId,
+  isValidTraceId,
+  propagation,
+  trace,
+  SpanKind,
+  SpanStatusCode,
+} = require('@opentelemetry/api');
 const logger = require('../utils/logger');
 
 const TRACER_NAME = 'sendam-api';
 const TRACE_CONTEXT_FIELD = 'traceContext';
+const TRACE_HEADERS_FIELD = 'headers';
+const TRACEPARENT_RE = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/i;
 
 const truthy = (value) => String(value || '').trim().toLowerCase() === 'true';
 const falsy = (value) => String(value || '').trim().toLowerCase() === 'false';
@@ -31,6 +43,27 @@ const isTracingEnabled = (env = process.env) => {
   if (truthy(env.OTEL_SDK_DISABLED) || falsy(env.OTEL_TRACING_ENABLED)) return false;
   if (truthy(env.OTEL_TRACING_ENABLED)) return true;
   return Boolean(env.OTEL_EXPORTER_OTLP_ENDPOINT || env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT);
+};
+
+const parseTraceparent = (header) => {
+  if (typeof header !== 'string') return null;
+  const match = TRACEPARENT_RE.exec(header.trim());
+  if (!match) return null;
+  const version = match[1].toLowerCase();
+  if (version === 'ff') return null;
+  const traceId = match[2].toLowerCase();
+  const spanId = match[3].toLowerCase();
+  const traceFlags = parseInt(match[4], 16);
+  if (!isValidTraceId(traceId) || !isValidSpanId(spanId)) return null;
+  return { version, traceId, spanId, traceFlags };
+};
+
+const formatTraceparent = (spanContext) => {
+  if (!spanContext || !isValidTraceId(spanContext.traceId) || !isValidSpanId(spanContext.spanId)) {
+    return null;
+  }
+  const flags = Number(spanContext.traceFlags ?? 0) & 0xff;
+  return `00-${spanContext.traceId.toLowerCase()}-${spanContext.spanId.toLowerCase()}-${flags.toString(16).padStart(2, '0')}`;
 };
 
 // Loaded lazily so a process with tracing disabled never pays the import cost.
@@ -96,16 +129,77 @@ const shutdownTracing = async () => {
 
 const getTracer = () => trace.getTracer(TRACER_NAME);
 
+const normalizeTraceCarrier = (carrier) => {
+  if (typeof carrier === 'string') {
+    return parseTraceparent(carrier) ? { traceparent: carrier.trim().toLowerCase() } : null;
+  }
+  if (!carrier || typeof carrier !== 'object') return null;
+  const candidate = carrier[TRACE_HEADERS_FIELD] && typeof carrier[TRACE_HEADERS_FIELD] === 'object'
+    ? carrier[TRACE_HEADERS_FIELD]
+    : (carrier[TRACE_CONTEXT_FIELD] && typeof carrier[TRACE_CONTEXT_FIELD] === 'object'
+      ? carrier[TRACE_CONTEXT_FIELD]
+      : carrier);
+  const out = {};
+  for (const [k, v] of Object.entries(candidate)) {
+    if (typeof v !== 'string') continue;
+    const lower = k.toLowerCase();
+    if (lower === 'traceparent' || lower === 'tracestate') out[lower] = v.trim();
+  }
+  return out.traceparent ? out : null;
+};
+
 /** Serialize the active trace context (`traceparent`, `tracestate`) into a plain object. */
-const injectTraceContext = (carrier = {}) => {
-  propagation.inject(context.active(), carrier);
+const injectTraceContext = (carrier = {}, sourceContext = context.active()) => {
+  propagation.inject(sourceContext, carrier);
+  if (!carrier.traceparent) {
+    const sc = trace.getSpanContext(sourceContext);
+    if (sc && isSpanContextValid(sc)) {
+      carrier.traceparent = formatTraceparent(sc);
+      const ts = sc.traceState?.serialize?.();
+      if (ts) carrier.tracestate = ts;
+    } else {
+      const stored = require('./context').getContext();
+      if (stored?.traceparent && parseTraceparent(stored.traceparent)) {
+        carrier.traceparent = stored.traceparent;
+        if (stored.tracestate) carrier.tracestate = stored.tracestate;
+      }
+    }
+  }
   return carrier;
 };
 
 /** Rebuild a context from a carrier produced by injectTraceContext. */
-const extractTraceContext = (carrier) => (
-  carrier && typeof carrier === 'object' ? propagation.extract(context.active(), carrier) : context.active()
-);
+const extractTraceContext = (carrier, baseContext = context.active()) => {
+  const normalized = normalizeTraceCarrier(carrier);
+  if (!normalized) return baseContext;
+  const parsed = parseTraceparent(normalized.traceparent);
+  if (!parsed) return baseContext;
+
+  const extracted = propagation.extract(baseContext, normalized);
+  const extractedSc = trace.getSpanContext(extracted);
+  if (extractedSc && isSpanContextValid(extractedSc) && extractedSc.traceId === parsed.traceId) {
+    return extracted;
+  }
+
+  const remoteSpanContext = {
+    traceId: parsed.traceId,
+    spanId: parsed.spanId,
+    traceFlags: parsed.traceFlags,
+    isRemote: true,
+    ...(normalized.tracestate ? { traceState: createTraceState(normalized.tracestate) } : {}),
+  };
+  return trace.setSpan(baseContext, trace.wrapSpanContext(remoteSpanContext));
+};
+
+const extractJobTraceContext = (job, baseContext = context.active()) => {
+  if (!job || typeof job !== 'object') return baseContext;
+  const candidate = job.headers
+    || job.opts?.headers
+    || job.data?.[TRACE_HEADERS_FIELD]
+    || job.data?.[TRACE_CONTEXT_FIELD]
+    || job.data;
+  return extractTraceContext(candidate, baseContext);
+};
 
 /**
  * Run `fn` inside a new span. The span records exceptions and ends whether
@@ -114,8 +208,9 @@ const extractTraceContext = (carrier) => (
 const withSpan = async (name, fn, { attributes, kind = SpanKind.INTERNAL, parent } = {}) => {
   const parentContext = parent || context.active();
   const span = getTracer().startSpan(name, { kind, attributes }, parentContext);
+  const activeCtx = trace.setSpan(parentContext, span);
   try {
-    return await context.with(trace.setSpan(parentContext, span), () => fn(span));
+    return await context.with(activeCtx, () => fn(span));
   } catch (error) {
     span.recordException({ name: error?.name, message: logger.sanitize(String(error?.message || '')) });
     span.setStatus({ code: SpanStatusCode.ERROR, message: logger.sanitize(String(error?.message || '')) });
@@ -158,11 +253,16 @@ const instrumentStellarServerTracing = (server) => {
 
 module.exports = {
   TRACE_CONTEXT_FIELD,
+  TRACE_HEADERS_FIELD,
+  extractJobTraceContext,
   extractTraceContext,
+  formatTraceparent,
   getTracer,
   injectTraceContext,
   instrumentStellarServerTracing,
   isTracingEnabled,
+  normalizeTraceCarrier,
+  parseTraceparent,
   shutdownTracing,
   startTracing,
   withSpan,
