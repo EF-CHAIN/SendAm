@@ -53,6 +53,14 @@ const paymentIntents = [
     expected: { amount: '5', asset: 'XLM', recipient: 'mama' },
   },
   {
+    input: 'send 10USDC to Ada',
+    expected: { amount: '10', asset: 'USDC', recipient: 'Ada' },
+  },
+  {
+    input: 'send 5000naira to Ada',
+    expected: { amount: '5000', asset: 'NGN', recipient: 'Ada' },
+  },
+  {
     input: 'send 50 Emmanuel Okafor',
     expected: { amount: '50', asset: 'XLM', recipient: 'Emmanuel Okafor' },
   },

@@ -205,7 +205,7 @@ const parsePaymentIntent = (text) => {
   }
 
   const sendMatch = textWithoutMemo.match(
-    /(?:send|pay|transfer)\s+([\d.]+)\s+(.+)/i
+    /(?:send|pay|transfer)\s+([\d.]+)(?:\s+|(?=[a-zA-Z]+\s))(.+)/i
   );
   if (!sendMatch) {
     const regional = parseRegionalIntent(normalized);
