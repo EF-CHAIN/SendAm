@@ -1,9 +1,12 @@
 const { test, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 
 const config = require('../src/config/env');
 const {
   fetchAggregatedRate,
+  fetchBinanceP2p,
+  PROVIDERS,
   median,
   disagreementBps,
   filterOutliers,
@@ -35,6 +38,62 @@ beforeEach(() => {
 
 afterEach(() => {
   Object.assign(config.pricing, originalPricing);
+});
+
+// Load the real config in isolation, independent of the developer's local .env.
+function exclusions(value) {
+  const env = { ...process.env, DOTENV_CONFIG_QUIET: 'true', DOTENV_CONFIG_PATH: 'no-local-env' };
+  if (value === undefined) delete env.PRICING_P2P_EXCLUDED_CURRENCIES;
+  else env.PRICING_P2P_EXCLUDED_CURRENCIES = value;
+  const output = execFileSync(process.execPath, ['-e',
+    "process.stdout.write(JSON.stringify(require('../src/config/env').pricing.p2pExcludedCurrencies))",
+  ], { cwd: __dirname, env, encoding: 'utf8' });
+  return JSON.parse(output);
+}
+
+test('default NGN exclusion skips both directions and keeps only eligible providers in provenance', async () => {
+  config.pricing.binanceP2pEnabled = true;
+  config.pricing.p2pExcludedCurrencies = exclusions();
+  const now = new Date();
+  let calls = 0;
+  const post = () => { calls += 1; };
+  for (const [sourceCurrency, targetCurrency] of [['ngn', 'USDC'], ['GHS', 'NGN']]) {
+    const quote = await fetchAggregatedRate({
+      sourceCurrency, targetCurrency, now, post,
+      providers: [
+        provider('exchange', async () => ({ provider: 'exchange', rate: '2', fetchedAt: now })),
+        provider(PROVIDERS.BINANCE_P2P, fetchBinanceP2p),
+      ],
+    });
+    assert.deepEqual(quote.providers.map((p) => p.provider), ['exchange']);
+    assert.deepEqual(quote.raw.providers.map((p) => p.provider), ['exchange']);
+    assert.equal(quote.providerCount, 1);
+  }
+  assert.equal(calls, 0);
+});
+
+test('P2P still quotes GHS and respects custom exclusions, empty overrides and the global switch', async () => {
+  const seen = [];
+  const post = async (_url, { fiat }) => {
+    seen.push(fiat);
+    return { data: { data: [{ adv: { price: '2' } }] } };
+  };
+  const fetchPair = (sourceCurrency, targetCurrency) =>
+    fetchBinanceP2p({ sourceCurrency, targetCurrency, post });
+  config.pricing.binanceP2pEnabled = true;
+  config.pricing.p2pExcludedCurrencies = exclusions();
+  assert.equal((await fetchPair('GHS', 'USDC')).provider, PROVIDERS.BINANCE_P2P);
+  assert.deepEqual(seen, ['GHS', 'USD']);
+  config.pricing.p2pExcludedCurrencies = exclusions(' kes, ,gHs ');
+  assert.equal(await fetchPair('GHS', 'USDC'), null);
+  assert.equal(await fetchPair('EUR', 'KES'), null);
+  assert.equal(seen.length, 2);
+  config.pricing.p2pExcludedCurrencies = exclusions('');
+  assert.equal((await fetchPair('NGN', 'USDC')).provider, PROVIDERS.BINANCE_P2P);
+  assert.deepEqual(seen, ['GHS', 'USD', 'NGN', 'USD']);
+  config.pricing.binanceP2pEnabled = false;
+  assert.equal(await fetchPair('NGN', 'USDC'), null);
+  assert.equal(seen.length, 4);
 });
 
 test('median handles odd and even samples and ignores invalid values', () => {
