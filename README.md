@@ -275,6 +275,12 @@ POST /webhook
 
 ## Environment Variables
 
+For FX quotes, `PRICING_P2P_EXCLUDED_CURRENCIES` defaults to `NGN`. List
+comma-separated currency codes (for example `NGN,KES`) to skip Binance
+P2P whenever either side of a pair matches. An explicitly empty value
+removes currency exclusions. `BINANCE_P2P_ENABLED=false` disables the
+provider for all pairs. The quote's `providers` array lists the sources used.
+
 Use `apps/api/.env.example` as the source of truth. The local `apps/api/.env` has been expanded with blank keys for Redis, R2, pricing, KYC, ramps, and voice providers so secrets can be filled in later.
 
 > The REST wallet API (`/api/wallet/*`) requires an authenticated REST session (`requireRestSession`) and is disabled in production unless `ENABLE_WALLET_REST_API=true`. Outside production it defaults to enabled for local testing. WhatsApp is the real, signature-verified surface.

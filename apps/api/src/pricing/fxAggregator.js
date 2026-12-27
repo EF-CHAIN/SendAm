@@ -45,7 +45,7 @@ const FX_ERROR_CODES = Object.freeze({
 
 // Stablecoins are treated as interchangeable for rate composition on the P2P
 // feed only. The peg assumption is already used elsewhere in pricing
-// (USDC -> USD) and is what lets the P2P source contribute to NGN/USDC quotes.
+// (USDC -> USD) and lets the P2P source contribute to eligible fiat/USDC quotes.
 const STABLECOINS = new Set(['USDT', 'USDC']);
 const COINGECKO_ASSET_IDS = Object.freeze({
   XLM: 'stellar',
@@ -430,6 +430,9 @@ const fetchBinanceP2pFiatPrice = async ({ fiat, post = axios.post }) => {
 
 const fetchBinanceP2p = async ({ sourceCurrency, targetCurrency, post }) => {
   if (config.pricing?.binanceP2pEnabled === false) return null;
+  const excluded = config.pricing.p2pExcludedCurrencies;
+  if (excluded.includes(normalizeCurrency(sourceCurrency))
+    || excluded.includes(normalizeCurrency(targetCurrency))) return null;
 
   const sourceStable = STABLECOINS.has(sourceCurrency);
   const targetStable = STABLECOINS.has(targetCurrency);

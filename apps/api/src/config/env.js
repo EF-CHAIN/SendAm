@@ -287,6 +287,10 @@ module.exports = {
     fxAlertToken: process.env.PRICING_FX_ALERT_TOKEN || process.env.ERROR_MONITOR_TOKEN,
     fxAlertCooldownMs: Number(process.env.PRICING_FX_ALERT_COOLDOWN_MS || 60000),
     binanceP2pEnabled: process.env.BINANCE_P2P_ENABLED !== 'false',
+    p2pExcludedCurrencies: (process.env.PRICING_P2P_EXCLUDED_CURRENCIES ?? 'NGN')
+      .split(',')
+      .map((currency) => currency.trim().toUpperCase())
+      .filter(Boolean),
     binanceP2pBaseUrl: process.env.BINANCE_P2P_BASE_URL || 'https://p2p.binance.com',
     binanceP2pTimeoutMs: Number(process.env.BINANCE_P2P_TIMEOUT_MS || 3000),
     maxRate: process.env.PRICING_PROVIDER_MAX_RATE || '1000000000',
