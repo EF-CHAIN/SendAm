@@ -15,6 +15,17 @@ const stellarHorizonUrls = (process.env.HORIZON_URLS || '')
   .filter(Boolean);
 const stellarAllowMainnet = String(process.env.STELLAR_ALLOW_MAINNET || '').toLowerCase() === 'true';
 
+// Smile ID partner ID (#1212): the documented name is SMILE_ID_PARTNER_ID.
+// Earlier releases only read the misspelled SMILE_ID_PARTLNER_ID; keep it as
+// a one-release fallback and warn once at config load if it is the only one set.
+const smileIdPartnerId = process.env.SMILE_ID_PARTNER_ID || process.env.SMILE_ID_PARTLNER_ID;
+if (!process.env.SMILE_ID_PARTNER_ID && process.env.SMILE_ID_PARTLNER_ID) {
+  require('../utils/logger').warn(
+    'SMILE_ID_PARTLNER_ID is deprecated; set SMILE_ID_PARTNER_ID instead.',
+    { deprecatedEnvVar: 'SMILE_ID_PARTLNER_ID', replacementEnvVar: 'SMILE_ID_PARTNER_ID' },
+  );
+}
+
 const { profile: stellarProfile, problems: stellarNetworkProblems } = resolveNetworkProfile({
   network: rawStellarNetwork,
   horizonUrl: process.env.STELLAR_HORIZON_URL || null,
@@ -312,7 +323,7 @@ module.exports = {
     // `{ip}` returning ip-api.com-shaped JSON. Sends user IPs to that service.
     riskIpLookupUrl: process.env.RISK_IP_LOOKUP_URL || null,
     smileId: {
-      partnerId: process.env.SMILE_ID_PARTLNER_ID,
+      partnerId: smileIdPartnerId,
       apiKey: process.env.SMILE_ID_API_KEY,
       callbackUrl: process.env.SMILE_ID_CALLBACK_URL,
       baseUrl: process.env.SMILE_ID_BASE_URL || (
